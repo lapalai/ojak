@@ -173,16 +173,19 @@ pub(crate) fn original<'a>(
         }
     }
     let original = *chain.last().expect("first is in the chain");
-    if holds_capacity(&original.state)
-        || sessions.iter().any(|session| {
+    let blocking: Vec<&Session> = sessions
+        .iter()
+        .filter(|session| {
             session.tool == original.tool
                 && session.native_session_id == original.native_session_id
                 && holds_capacity(&session.state)
         })
-    {
+        .collect();
+    if !blocking.is_empty() {
+        let busy = "원래 세션이 실행 중이거나 종료 확인 중입니다.";
         return Err(ApiError::new(
             "SESSION_BUSY",
-            "원래 세션이 실행 중이거나 종료 확인 중입니다.",
+            crate::uncertain_release_hint(&blocking).map_or_else(|| busy.to_owned(), |hint| format!("{busy} {hint}")),
         ));
     }
     Ok(Some(original))

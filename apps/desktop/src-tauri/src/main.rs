@@ -573,6 +573,7 @@ async fn rpc(method: String, params: Value) -> Result<Value, ApiError> {
         "account.apiKeyAdd",
         "account.update",
         "account.remove",
+        "lease.reclaim",
         "resetCredits.read",
         "resetCredits.redeem",
     ]

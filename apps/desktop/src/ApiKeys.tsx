@@ -83,7 +83,7 @@ export function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: 
   useEffect(() => { if (creditId !== null && creditAccount === null) setCreditId(null); }, [creditId, creditAccount]);
   const remove = (account: Account) => {
     void removeAction.run(
-      async () => { const result = await rpc<{ id: string }>("account.remove", { id: account.id }); setRemoving(null); await onReload(); return result; },
+      async () => { try { return await rpc<{ id: string }>("account.remove", { id: account.id }); } finally { setRemoving(null); await onReload(); } },
       () => t("apiKey.remove.done", { name: privacyText(account.label, masked) }),
     );
   };

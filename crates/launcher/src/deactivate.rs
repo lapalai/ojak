@@ -12,6 +12,7 @@ use aam_protocol::{call, ApiError, Paths};
 use serde_json::json;
 
 const OCCUPIED: [&str; 5] = ["PREPARED", "STARTING", "ACTIVE", "SUSPECT", "ORPHANED"];
+const API_KEY_NOTE: &str = "등록한 API 키는 시스템 보안 저장소에 남아 있어요. 지우려면 `aam account api-key remove <계정>`을 실행하세요.";
 
 /// 되돌리는 단계와 설명. `--dry-run`과 실제 실행이 같은 목록을 쓴다.
 /// broker 블록을 서비스보다 먼저 지운다. 서비스가 먼저 사라지면 omp가 죽은 broker를 계속 본다.
@@ -115,6 +116,7 @@ fn execute(admission: &mut dyn Admission, mut step: impl FnMut(&str) -> Result<(
         report.push(format!("✓ {text}"));
     }
     report.push("Ojak 사용을 중지했습니다. 새 터미널과 새 omp 세션부터 원래 형태로 동작합니다. 계정·프로필·로그와 omp 로그인은 보존했습니다.".to_owned());
+    report.push(API_KEY_NOTE.to_owned());
     Ok(report.join("\n"))
 }
 
@@ -164,5 +166,11 @@ mod tests {
         assert_eq!(error.code, "SHELL_CONFLICT");
         assert_eq!(ran, vec!["omp-bridge", "omp-broker", "omp-observer", "shell"]);
         assert_eq!(fake.log, vec!["close", "reopen:p"]);
+    }
+
+    #[test]
+    fn report_says_api_keys_stay_in_the_keychain() {
+        let report = execute(&mut Fake::default(), |_| Ok(())).unwrap();
+        assert!(report.lines().last().unwrap().contains("aam account api-key remove"));
     }
 }

@@ -361,6 +361,27 @@ fn agent_receipt_path(paths: &Paths) -> PathBuf { paths.home.join("omp-broker-ag
 #[cfg(unix)]
 fn load_agent_receipt(paths: &Paths) -> Option<AgentReceipt> { serde_json::from_slice(&fs::read(agent_receipt_path(paths)).ok()?).ok() }
 
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum AgentDisposition { Absent, Owned, Foreign }
+
+/// plist가 앱 소유인지. 앱이 만드는 내용과 같거나, 소유 기록의 digest와 같을 때만 소유로 본다.
+#[cfg(unix)]
+fn agent_disposition(installed: Option<&str>, generated: Option<&str>, recorded_digest: Option<&str>) -> AgentDisposition {
+    let Some(text) = installed else { return AgentDisposition::Absent };
+    if generated == Some(text) || recorded_digest == Some(digest(text.as_bytes()).as_str()) { AgentDisposition::Owned } else { AgentDisposition::Foreign }
+}
+
+/// LaunchAgent를 내리고 등록이 사라질 때까지 기다린다. bootout은 비동기라 기다려야 다음 bootstrap이 성공한다.
+#[cfg(unix)]
+fn boot_out_agent() {
+    let _ = launchctl(&["bootout".into(), agent_target()]);
+    for _ in 0..50 {
+        if !launchctl(&["print".into(), agent_target()]).unwrap_or(false) { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// 기존 로그인을 유지한 채 broker를 준비한다. 계정 복사·재로그인은 하지 않는다.
 /// 앱이 만들지 않은 LaunchAgent는 내리거나 지우지 않는다.
 #[cfg(unix)]
@@ -372,9 +393,8 @@ fn ensure_broker(paths: &Paths) -> Result<(), ApiError> {
     }
     let installed = fs::read_to_string(&plist_path).ok();
     // 소유 기록이 있거나, 내용이 앱이 생성하는 것과 정확히 같으면 앱 소유로 본다.
-    let owned = installed.as_deref() == Some(contents.as_str())
-        || load_agent_receipt(paths).is_some_and(|receipt| Some(receipt.plist_digest.as_str()) == installed.as_deref().map(|text| digest(text.as_bytes())).as_deref());
-    if installed.is_some() && !owned {
+    let recorded = load_agent_receipt(paths).map(|receipt| receipt.plist_digest);
+    if agent_disposition(installed.as_deref(), Some(contents.as_str()), recorded.as_deref()) == AgentDisposition::Foreign {
         return Err(ApiError::new("BROKER_AGENT_CONFLICT", "앱 소유가 아닌 broker LaunchAgent가 이미 있어 변경하지 않습니다. 해당 LaunchAgent를 직접 정리한 뒤 다시 시도해 주세요."));
     }
     let created = installed.is_none();
@@ -383,12 +403,7 @@ fn ensure_broker(paths: &Paths) -> Result<(), ApiError> {
             fs::create_dir_all(parent).map_err(|_| ApiError::new("BROKER_AGENT_FAILED", "LaunchAgents 폴더를 만들지 못했습니다."))?;
         }
         if installed.is_some() {
-            let _ = launchctl(&["bootout".into(), agent_target()]);
-            // bootout은 비동기다. 등록이 사라질 때까지 기다려야 bootstrap이 성공한다.
-            for _ in 0..50 {
-                if !launchctl(&["print".into(), agent_target()]).unwrap_or(false) { break; }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            boot_out_agent();
         }
         atomic_write(&plist_path, contents.as_bytes())?;
         fs::create_dir_all(&paths.home).map_err(|_| ApiError::new("BROKER_STATE_FAILED", "broker 상태 폴더를 만들지 못했습니다."))?;
@@ -472,9 +487,46 @@ pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
     status(paths)
 }
 
+/// 연결 해제 뒤 앱이 만든 broker LaunchAgent를 내리고 지운다. 사람에게 알릴 말이 있으면 돌려준다.
+/// 소유 기록의 digest나 앱이 만드는 내용과 같은 plist만 지운다. 바뀐 파일·symlink·소유 기록 없는 파일은 그대로 둔다.
+#[cfg(unix)]
+fn retire_agent(plist_path: &Path, receipt_path: &Path, generated: Option<&str>, recorded: Option<&str>, bootout: &mut dyn FnMut()) -> Option<String> {
+    if fs::symlink_metadata(plist_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Some("broker LaunchAgent 파일이 바로가기라 그대로 뒀어요. 필요 없다면 직접 정리해 주세요.".into());
+    }
+    let installed = fs::read_to_string(plist_path).ok();
+    match agent_disposition(installed.as_deref(), generated, recorded) {
+        AgentDisposition::Absent => None,
+        AgentDisposition::Foreign => Some("앱이 만들지 않았거나 만든 뒤 바뀐 broker LaunchAgent(ai.aam.omp-broker)는 그대로 뒀어요. 필요 없다면 직접 정리해 주세요.".into()),
+        AgentDisposition::Owned => {
+            bootout();
+            if fs::remove_file(plist_path).is_err() {
+                return Some("broker LaunchAgent 파일을 지우지 못해 소유 기록을 남겨 뒀어요. 다시 해제하면 이어서 정리해요.".into());
+            }
+            let _ = fs::remove_file(receipt_path);
+            None
+        }
+    }
+}
+
+/// 연결 해제 뒤 broker LaunchAgent 정리. macOS에서만 한다. Windows는 서비스가 감독 기록을 따라가므로 그대로 둔다.
+#[cfg(unix)]
+fn retire_broker_agent(paths: &Paths) {
+    let Ok(plist_path) = agent_plist_path() else { return };
+    let generated = agent_plist(paths).ok();
+    let recorded = load_agent_receipt(paths).map(|receipt| receipt.plist_digest);
+    if let Some(notice) = retire_agent(&plist_path, &agent_receipt_path(paths), generated.as_deref(), recorded.as_deref(), &mut boot_out_agent) {
+        let _ = writeln!(std::io::stderr(), "{notice}");
+    }
+}
+
+#[cfg(windows)]
+fn retire_broker_agent(_paths: &Paths) {}
+
 pub fn disconnect(paths: &Paths) -> Result<Status, ApiError> {
     let (path, current) = read_config()?;
-    let Some((start, end)) = connected_block(&current)? else { return status(paths); };
+    // 설정은 이미 풀렸어도(이전 해제가 에이전트 정리 전에 멈췄을 수 있다) 앱이 만든 agent는 남기지 않는다.
+    let Some((start, end)) = connected_block(&current)? else { retire_broker_agent(paths); return status(paths); };
     let receipt = load_receipt(paths).ok_or_else(|| ApiError::new("CONFIG_CONFLICT", "AAM 연결 소유권 기록이 없어 설정을 변경하지 않습니다."))?;
     // 마커가 남아 있으면 적용 당시와 동일해야 한다. 마커가 사라진 경우는 우리가 적용한 값 자체를 근거로 삼는다.
     if managed_block(&current)?.is_some() && receipt.applied_digest != digest(current.as_bytes()) {
@@ -482,7 +534,20 @@ pub fn disconnect(paths: &Paths) -> Result<Status, ApiError> {
     }
     atomic_write(&path, without_block(&current, (start, end)).as_bytes())?;
     let _ = fs::remove_file(receipt_path(paths));
+    retire_broker_agent(paths);
     status(paths)
+}
+
+/// Ojak 로그인을 끈다. 끈 자격 증명은 omp가 더 쓰지 않고 snapshot에도 나오지 않는다. 비밀은 읽거나 남기지 않는다.
+pub(crate) fn disable_credential(id: u64, cause: &str) -> Result<(), ApiError> {
+    let body = serde_json::json!({ "cause": cause }).to_string();
+    broker_request("POST", &format!("/v1/credential/{id}/disable"), Some(&body)).map(|_| ())
+}
+
+/// broker snapshot 원문(JSON). 호출자는 필요한 필드만 읽고 저장하지 않는다.
+pub(crate) fn snapshot_json() -> Result<serde_json::Value, ApiError> {
+    let body = broker_request("GET", "/v1/snapshot", None)?;
+    serde_json::from_slice(&body).map_err(|_| ApiError::new("BROKER_PROTOCOL_MISMATCH", "OMP broker snapshot을 해석하지 못했습니다."))
 }
 
 #[cfg(test)]
@@ -583,4 +648,65 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+}
+
+#[cfg(all(test, unix))]
+mod agent_tests {
+    use super::*;
+    fn dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aam-agent-{}", aam_protocol::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn ownership_needs_generated_content_or_recorded_digest() {
+        let text = "<plist>mine</plist>";
+        let recorded = digest(text.as_bytes());
+        assert_eq!(agent_disposition(None, Some(text), Some(recorded.as_str())), AgentDisposition::Absent);
+        assert_eq!(agent_disposition(Some(text), Some(text), None), AgentDisposition::Owned);
+        assert_eq!(agent_disposition(Some(text), None, Some(recorded.as_str())), AgentDisposition::Owned);
+        assert_eq!(agent_disposition(Some("<plist>edited</plist>"), Some(text), Some(recorded.as_str())), AgentDisposition::Foreign);
+        assert_eq!(agent_disposition(Some(text), None, None), AgentDisposition::Foreign);
+    }
+    #[test]
+    fn foreign_agent_is_left_alone_and_reported() {
+        let dir = dir();
+        let (plist, receipt) = (dir.join("agent.plist"), dir.join("receipt.json"));
+        fs::write(&plist, "<plist>user's</plist>").unwrap();
+        fs::write(&receipt, "{}").unwrap();
+        let mut booted = false;
+        let notice = retire_agent(&plist, &receipt, Some("<plist>mine</plist>"), Some(digest(b"<plist>mine</plist>").as_str()), &mut || booted = true);
+        assert!(notice.is_some());
+        assert!(!booted);
+        assert!(plist.exists() && receipt.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn owned_agent_is_booted_out_and_removed_with_its_receipt() {
+        let dir = dir();
+        let (plist, receipt) = (dir.join("agent.plist"), dir.join("receipt.json"));
+        let text = "<plist>mine</plist>";
+        fs::write(&plist, text).unwrap();
+        fs::write(&receipt, "{}").unwrap();
+        let mut booted = false;
+        assert!(retire_agent(&plist, &receipt, None, Some(digest(text.as_bytes()).as_str()), &mut || booted = true).is_none());
+        assert!(booted);
+        assert!(!plist.exists() && !receipt.exists());
+        // 이미 없으면 아무것도 하지 않는다.
+        booted = false;
+        assert!(retire_agent(&plist, &receipt, None, None, &mut || booted = true).is_none());
+        assert!(!booted);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn symlinked_agent_is_never_followed() {
+        let dir = dir();
+        let (target, link, receipt) = (dir.join("target.plist"), dir.join("link.plist"), dir.join("receipt.json"));
+        fs::write(&target, "<plist>mine</plist>").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut booted = false;
+        assert!(retire_agent(&link, &receipt, Some("<plist>mine</plist>"), None, &mut || booted = true).is_some());
+        assert!(!booted && target.exists() && link.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

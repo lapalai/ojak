@@ -133,7 +133,7 @@ Windows와 macOS 모두 `tauri-plugin-single-instance`를 다른 플러그인보
 | sessions · Create | ✅ | SessionsView New session (SessionsView.tsx:29) / same-settings (SessionsView.tsx:59) → LaunchDialog (App.tsx:120) → route.explain preview (dialogs.tsx:117) → lau |
 | sessions · Read | ✅ | Managed sessions from snapshot.sessions (SessionsView.tsx:20) + omp bridge sessions via useBridge (SessionsView.tsx:15-18, state.ts:314); detail inspector dl wi |
 | sessions · Update | 🚧 | Only resume: button gated to tool==='claude' && nativeSessionId && state==='EXITED' (SessionsView.tsx:58) → LaunchDialog with resumeSessionId (App.tsx:47, dialo |
-| sessions · Delete | ❌ | No stop/terminate/dismiss action in SessionsView.tsx; no session.* RPC in allowlist (src-tauri/src/main.rs:553-566). Sessions end only when the terminal process e |
+| sessions · Delete | 🚧 | Only [자리 해제] for SUSPECT/ORPHANED rows via `lease.reclaim`; no stop/terminate action. Earlier note: no other session.* RPC in allowlist (src-tauri/src/main.rs:553-566). Sessions end only when the terminal process e |
 | policy/project rules · Create | ✅ | ProjectRoutesEditor 'add rule' opens draft form (AllocationSettings.tsx:234) → submit appends route (AllocationSettings.tsx:217) → rpc policy.update {projectRoutes} with ex |
 | policy/project rules · Read | ✅ | snapshot.policy rendered in AllocationSettings.tsx: criteria/revision badge, order list, preferred accounts, routes table; sidebar aut |
 | policy/project rules · Update | ✅ | Edit route (AllocationSettings.tsx:210 → save :193); allocationMode select, safetyReserve (saveReserve :94), priority move (move :81), sidebar automatic toggle ( |

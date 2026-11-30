@@ -524,8 +524,7 @@ pub(crate) fn resolve_target(path: &Path) -> Result<PathBuf, ApiError> {
 fn newer(available: &str, installed: &str) -> bool {
     match (fork_version(available), fork_version(installed)) {
         (Some(available), Some(installed)) => available > installed,
-        // 설치본이 Ojak 포크 표식이 없으면(일반 배포판) 포크를 올려 준다.
-        (Some(_), None) => true,
+        // 설치본이 원본 omp면 이 채널의 대상이 아니다. 원본은 `omp update`로 올리고, 수정본으로 바꾸려면 `--force`를 쓴다.
         _ => false,
     }
 }
@@ -868,7 +867,8 @@ mod tests {
         assert!(newer("18.15.0-ojak.2", "18.15.0-ojak.1"));
         assert!(!newer("18.15.0-ojak.1", "18.15.0-ojak.1"));
         assert!(!newer("18.12.0-ojak.9", "18.15.0-ojak.1"));
-        assert!(newer("18.15.0-ojak.1", "18.15.0"));
+        assert!(!newer("18.15.0-ojak.1", "18.15.0"));
+        assert!(!newer("18.15.0-ojak.1", "18.12.0"));
         assert!(!newer("18.15.0", "18.12.0-ojak.1"));
     }
 

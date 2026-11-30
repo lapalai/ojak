@@ -487,9 +487,10 @@ impl Probe {
         if line.is_empty()
             || line.len() > 160
             || !line.chars().any(|c| c.is_ascii_digit())
+            // `omp/19.4.0`처럼 이름과 버전을 `/`로 잇는 CLI도 있다.
             || !line
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || " .-_()[]".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || " .-_()[]/".contains(c))
         {
             return Err(ApiError::new(
                 "PROBE_SCHEMA",
@@ -772,9 +773,11 @@ mod tests {
         let (cli, counter) = (dir.join("cli"), dir.join("counter"));
         counting_cli(&cli, &counter, "tool 1.0.0");
         assert_eq!(version_of(&cli, &dir).as_deref(), Some("tool 1.0.0"));
+        counting_cli(&cli, &counter, "omp/19.1.0-ojak.1");
+        assert_eq!(version_of(&cli, &dir).as_deref(), Some("omp/19.1.0-ojak.1"));
         counting_cli(&cli, &counter, "tool 1.0.1");
         assert_eq!(version_of(&cli, &dir).as_deref(), Some("tool 1.0.1"));
-        assert_eq!(probes(&counter), 2);
+        assert_eq!(probes(&counter), 3);
         fs::remove_dir_all(&dir).unwrap();
     }
 

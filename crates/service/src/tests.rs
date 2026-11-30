@@ -3,6 +3,7 @@ mod allocation;
 mod api_credit;
 mod credits;
 mod expiry_balanced;
+mod lease_reclaim;
 mod routing;
 mod takeover;
 use super::*;
@@ -2013,21 +2014,33 @@ fn codex_conversation_id_is_recorded_on_release_and_can_continue_elsewhere() {
 fn snapshot_marks_a_tool_outdated_only_against_a_known_newer_version() {
     let fixture = Fixture::new();
     let tool = |id: &str, version: Option<&str>, installed: bool| ToolStatus { id: id.into(), version: version.map(str::to_owned), installed, ..Default::default() };
-    {
+    let omp_state = |omp: ToolStatus| {
         let store = fixture.service.lock().unwrap();
         set_metadata(&store.connection, "tools", &vec![
             tool("claude", Some("2.1.328 (Claude Code)"), true),
             tool("codex", Some("codex-cli 0.154.0"), true),
-            tool("omp", None, false),
+            omp,
         ]).unwrap();
         set_metadata(&store.connection, tool_versions::METADATA_KEY, &tool_versions::Latest {
             checked_at: now_ms(),
-            versions: [("codex".to_owned(), "0.170.0".to_owned()), ("omp".to_owned(), "18.22.2-ojak.1".to_owned())].into(),
+            versions: [
+                ("codex".to_owned(), "0.170.0".to_owned()),
+                ("omp".to_owned(), "18.22.2-ojak.1".to_owned()),
+                (tool_versions::OMP_UPSTREAM.to_owned(), "19.4.0".to_owned()),
+            ].into(),
         }).unwrap();
-    }
-    let tools = fixture.service.snapshot().unwrap().tools;
-    let state = |id: &str| tools.iter().find(|tool| tool.id == id).map(|tool| (tool.latest_version.clone(), tool.outdated)).unwrap();
-    assert_eq!(state("codex"), (Some("0.170.0".into()), true));
-    assert_eq!(state("claude"), (None, false));
-    assert_eq!(state("omp"), (Some("18.22.2-ojak.1".into()), false));
+        drop(store);
+        let tools = fixture.service.snapshot().unwrap().tools;
+        let state = |id: &str| tools.iter().find(|tool| tool.id == id).map(|tool| (tool.latest_version.clone(), tool.outdated)).unwrap();
+        assert_eq!(state("codex"), (Some("0.170.0".into()), true));
+        assert_eq!(state("claude"), (None, false));
+        state("omp")
+    };
+    // 설치되지 않았거나 버전을 모르면 기존(수정본) 채널을 보여 주되 오래됐다고 하지 않는다.
+    assert_eq!(omp_state(tool("omp", None, false)), (Some("18.22.2-ojak.1".into()), false));
+    // Ojak 수정본은 Ojak 호환판과 비교한다.
+    assert_eq!(omp_state(tool("omp", Some("omp/18.15.0-ojak.1"), true)), (Some("18.22.2-ojak.1".into()), true));
+    // 원본 omp는 원본 최신과 비교한다. 뒤처진 수정본 채널을 최신이라고 권하지 않는다.
+    assert_eq!(omp_state(tool("omp", Some("omp/19.3.0"), true)), (Some("19.4.0".into()), true));
+    assert_eq!(omp_state(tool("omp", Some("omp/19.4.0"), true)), (Some("19.4.0".into()), false));
 }

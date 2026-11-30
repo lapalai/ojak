@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Cable, Download, RefreshCw, Server } from "lucide-react";
+import { AlertCircle, ArrowUpRight, Cable, Download, RefreshCw, Server } from "lucide-react";
 import { exportDiagnostics, hostConnections, rpc, ompBridgeAction, ompBrokerAction, ompModelCheck, stopService, toApiError } from "./api";
 import type { OmpBridgeStatus, OmpBrokerStatus, OmpModelCheck } from "./api";
 import { ActionFeedback, Badge, Busy, Dot, ErrorMessage, Modal, Switch } from "./components";
@@ -8,6 +8,8 @@ import { loginProviderOf } from "./login";
 import type { LoginProvider, LoginRequest } from "./login";
 import { absoluteTime, bucketState, canonicalProvider, nextReset, occupiedStates, privacyText, providerNames, relativeTime, toolNames, useAction } from "./state";
 import { ApiKeyPanel } from "./ApiKeys";
+import { ompLoginNotRemoved, removeWarnings } from "./account-remove";
+import type { RemoveResult } from "./account-remove";
 import type { Account, AccountQuotaSummary, ApiError, HostConnections, Snapshot, ToolStatus } from "./types";
 import { canRelogin, choiceLabel } from "./overview";
 import { hostNote, t } from "./i18n";
@@ -129,6 +131,7 @@ function ToolPanel({ tool, snapshot, masked, online, shimInstalled, onAdd, onRel
   const [login, setLogin] = useState<LoginRequest | null>(null);
   const [removing, setRemoving] = useState<Account | null>(null);
   const [removeOmpLogin, setRemoveOmpLogin] = useState(false);
+  const [ompLoginFailed, setOmpLoginFailed] = useState(false);
   const rowAction = useAction();
   const removeAction = useAction();
   const status = snapshot.tools.find(item => item.id === tool);
@@ -144,11 +147,20 @@ function ToolPanel({ tool, snapshot, masked, online, shimInstalled, onAdd, onRel
     void rowAction.run(async () => { await rpc<Account>("account.update", { id: account.id, enabled }); await onReload(); }, () => enabled ? t("policy.included") : t("policy.excluded"));
   };
   const remove = (account: Account) => {
+    const requestedOmpLogin = removeOmpLogin;
     void removeAction.run(
-      async () => { const result = await rpc<{ id: string; removedRoutes: number }>("account.remove", { id: account.id, ompLogin: removeOmpLogin }); setRemoving(null); setRemoveOmpLogin(false); await onReload(); return result; },
-      result => t(result.removedRoutes > 0 ? "account.remove.doneRoutes" : "account.remove.done", { name: accountName(account), count: result.removedRoutes }),
+      async () => {
+        setOmpLoginFailed(false);
+        const result = await rpc<RemoveResult>("account.remove", { id: account.id, ompLogin: requestedOmpLogin });
+        setRemoving(null); setRemoveOmpLogin(false);
+        setOmpLoginFailed(ompLoginNotRemoved(requestedOmpLogin, result));
+        await onReload();
+        return result;
+      },
+      result => ompLoginNotRemoved(requestedOmpLogin, result) ? undefined : t(result.removedRoutes > 0 ? "account.remove.doneRoutes" : "account.remove.done", { name: accountName(account), count: result.removedRoutes }),
     );
   };
+  const removeWarning = removing ? removeWarnings(removing, snapshot.accounts, snapshot.policy) : null;
   return <div className="panel">
     <header><Dot provider={tool === "claude" ? "anthropic" : "openai"} /><h2>{toolNames[tool]}</h2><Badge tone={launchable ? "good" : status?.installed ? "warning" : "neutral"}>{!status?.installed ? t("tool.notInstalled") : launchable ? t("status.connected") : accounts.length ? t("tool.noLaunchable") : t("tool.noAccounts")}</Badge></header>
     <OutdatedNotice tool={status} />
@@ -156,10 +168,11 @@ function ToolPanel({ tool, snapshot, masked, online, shimInstalled, onAdd, onRel
       const state = accountState(account, snapshot.policy.staleAfterSeconds, snapshot.quotaSummaries?.find(summary => summary.accountIds.includes(account.id)));
       const needsLogin = canRelogin(account);
       const name = privacyText(account.label, masked);
-      return <tr key={account.id}><td>{account.email ? masked ? t("privacy.emailHidden") : account.email : t("account.noEmail")}</td><td className="muted" title={privacyText(account.reason, masked)}>{name}</td><td className="num"><Badge tone={state.tone}>{state.label}</Badge>{needsLogin && <button type="button" className="button" disabled={!online || !status?.installed} aria-label={t("account.reloginAria", { name })} onClick={() => relogin(account)}>{t("account.relogin")}</button>}<Switch checked={account.enabled} disabled={!online || rowAction.pending} label={t("policy.includeLabel", { name })} onChange={enabled => toggle(account, enabled)} /><button type="button" className="button" disabled={!online || removeAction.pending} aria-label={t("account.remove.aria", { name })} onClick={() => { removeAction.clear(); setRemoving(account); }}>{t("account.remove")}</button></td></tr>;
+      return <tr key={account.id}><td>{account.email ? masked ? t("privacy.emailHidden") : account.email : t("account.noEmail")}</td><td className="muted" title={privacyText(account.reason, masked)}>{name}</td><td className="num"><Badge tone={state.tone}>{state.label}</Badge>{needsLogin && <button type="button" className="button" disabled={!online || !status?.installed} aria-label={t("account.reloginAria", { name })} onClick={() => relogin(account)}>{t("account.relogin")}</button>}<Switch checked={account.enabled} disabled={!online || rowAction.pending} label={t("policy.includeLabel", { name })} onChange={enabled => toggle(account, enabled)} /><button type="button" className="button" disabled={!online || removeAction.pending} aria-label={t("account.remove.aria", { name })} onClick={() => { removeAction.clear(); setOmpLoginFailed(false); setRemoving(account); }}>{t("account.remove")}</button></td></tr>;
     })}</tbody></table> : <div className="empty">{t("connect.noAccounts")}</div>}
     <ActionFeedback error={rowAction.error} message={rowAction.message} />
     {!removing && <ActionFeedback error={removeAction.error} message={removeAction.message} />}
+    {!removing && ompLoginFailed && !removeAction.error && <div className="feedback" style={{ color: "var(--warning)", background: "var(--warning-tint)", borderColor: "transparent" }} role="alert"><AlertCircle size={16} /><span>{t("account.remove.ompLoginFailed")}</span></div>}
     {status?.reason && <p className="gate-reason">{privacyText(status.reason, masked)}</p>}
     <div className="row-actions"><span className="hint">{shimInstalled ? <>{t("tool.shimInstalledBefore")}<code>{tool}</code>{t("tool.shimInstalledAfter")}</> : shimInstalled === false ? <>{t("tool.shimMissingBefore")}<code>{tool}</code>{t("tool.shimMissingAfter")}</> : status?.installed ? t("tool.version", { version: status.version || t("common.unknown") }) : t("tool.installFirst")}</span><button type="button" className="button" disabled={!online || !status?.installed} onClick={() => onAdd(tool)}>{t("tool.addAccount")}</button></div>
     {login && <ProviderLoginDialog request={login} accounts={snapshot.accounts} online={online} onReload={onReload} onClose={() => setLogin(null)} />}
@@ -170,6 +183,8 @@ function ToolPanel({ tool, snapshot, masked, online, shimInstalled, onAdd, onRel
           <li>{t("account.remove.files")}</li>
           <li>{t("account.remove.routes")}</li>
           <li>{t("account.remove.noAutoAdd")}</li>
+          {removeWarning && removeWarning.apiKeysLeft > 0 && <li><strong>{t("account.remove.apiKeysLeft", { count: removeWarning.apiKeysLeft })}</strong></li>}
+          {removeWarning?.billingDate && <li><strong>{t("account.remove.billingDate")}</strong></li>}
         </ul>
         <label className="grant-confirm"><input type="checkbox" checked={removeOmpLogin} onChange={event => setRemoveOmpLogin(event.target.checked)} /><span>{t("account.remove.ompLogin")}</span></label>
         <p className="field-help">{t("account.remove.reconnect")}</p>

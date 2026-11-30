@@ -93,6 +93,9 @@ pub(crate) fn missing_ojak_logins(logged_in: &[String], running: &[String]) -> V
 
 /// Anthropic 프롬프트 캐시 수명과 맞춘 세션 고정 유지 시간.
 const STICKY_MS: i64 = 60 * 60_000;
+/// 고정된 대화를 다른 계정으로 옮길 수 있는 최소 휴지 시간. 공급자 프롬프트 캐시의 기본 유지 시간(5분)과 같아서,
+/// 이만큼 쉰 대화는 옮겨도 따뜻한 캐시를 잃지 않는다.
+const STICKY_MOVE_IDLE_MS: i64 = 5 * 60_000;
 /// 동시 세션 분산에 쓰는 "사용 중" 판정 시간.
 const ACTIVE_MS: i64 = 15 * 60_000;
 /// omp와 같은 기준: 5시간 한도를 이만큼 쓴 계정은 뒤로 미룬다.
@@ -537,12 +540,15 @@ fn claude_api_reasons(accounts: &[Account], paid: &PaidPolicy, candidates: &[(Ca
 /// 요청에 쓸 계정을 고른다. 고를 수 없으면 `None`.
 /// 순서: 세션 고정 → 안전 여유량이 남은 계정 우선 → (5시간 과열 여부, 동시 사용 세션 수, 주간 소진 급한 정도, 5시간 사용률).
 /// 여유량 안쪽 계정은 여유 있는 계정이 하나도 없을 때만 새 세션을 받는다. 이미 고정된 세션은 소진 전까지 유지한다.
+/// 예외: 고정 계정이 구독 계정이고 안전 여유량 안쪽이며(리셋 전 사용 후보 제외) 다른 구독 계정이 여유 있고,
+/// 대화가 `STICKY_MOVE_IDLE_MS` 이상 쉬었을 때만 새 선택으로 옮긴다. 보조 요청(`turn == false`)은 옮기지 않고 고정 계정을 따른다.
 /// 예외(소비 균형 한정): 가장 빡빡한 긴 주기 한도가 곧 리셋돼 남은 양이 어차피 사라질 여유량 안쪽 계정은 여유 있는 계정과 같은 풀에서, 리셋이 이른 순으로 먼저 받는다(`scheduler::use_before_reset`).
 pub(crate) fn choose(
     candidates: &[Candidate],
     provider: &str,
     model: &str,
     session: Option<&str>,
+    turn: bool,
     stickies: &HashMap<String, Sticky>,
     blocks: &[Block],
     tried: &[String],
@@ -632,8 +638,18 @@ pub(crate) fn choose(
         if now - sticky.last_used < STICKY_MS {
             // 진행 중인 대화는 프롬프트 캐시를 지키려고 안전 여유량 안쪽이어도 같은 계정에 둔다. 소진·차단·장애로
             // eligible에서 빠졌을 때만 옮긴다(그때는 어차피 캐시를 잃는다). 여유량은 새 대화의 순위에만 쓴다.
+            // 예외: 캐시 수명만큼 쉰 대화는 옮겨도 잃을 캐시가 없으므로, 여유량 안쪽 구독 계정에서 여유 있는 다른 구독 계정으로 옮긴다.
+            // 보조 요청은 고정을 갱신하지 않으므로 이 경로를 타지 않는다.
             if let Some(index) = eligible.iter().chain(proactive.iter()).copied().find(|index| candidates[*index].key == sticky.key) {
-                return Some(index);
+                let movable = turn
+                    && now - sticky.last_used >= STICKY_MOVE_IDLE_MS
+                    && !candidates[index].api_credit
+                    && in_reserve(&candidates[index].buckets, model, reserve)
+                    && rush(index).is_none()
+                    && roomy.iter().any(|other| *other != index && !candidates[*other].api_credit);
+                if !movable {
+                    return Some(index);
+                }
             }
         }
     }
@@ -703,6 +719,12 @@ pub(crate) fn choose(
             .then(left.api_used.total_cmp(&right.api_used))
             .then(left.key.cmp(&right.key))
     })
+}
+
+/// 로그인이 없을 때의 401 안내. Claude API 전환 설정은 anthropic에만 있으므로 다른 공급자에는 말하지 않는다.
+fn auth_required_message(provider: &str) -> String {
+    let hint = if provider == "anthropic" { "구독 로그인 또는 Claude API 전환 설정을 확인해 주세요." } else { "로그인을 확인해 주세요." };
+    format!("Ojak: {provider}에 사용할 수 있는 로그인이 없어요. {hint}")
 }
 
 /// 한도 응답을 받았을 때 막을 시각과, 그 시각이 Ojak의 추정인지. 관측 사용량에 소진된 한도가 있으면 그 리셋까지,
@@ -1672,7 +1694,7 @@ impl Bridge {
         };
         if request.header("x-ojak-admission") != Some("1") {
             return respond(client, 409, &json!({
-                "error": "작업 보존·재전송 방지 기능이 있는 omp 수정본과 Ojak 확장이 필요해요. 요청은 보내지 않았어요.",
+                "error": "설치된 Ojak omp 확장이 오래됐어요. Ojak 앱을 열거나 `aam omp-bridge connect`로 확장을 갱신한 뒤 omp를 다시 시작해 주세요. 요청은 보내지 않았어요.",
                 "code": "BRIDGE_CLIENT_UPGRADE_REQUIRED"
             }));
         }
@@ -1881,8 +1903,11 @@ impl Bridge {
             let named = body.get("modelId").and_then(Value::as_str).unwrap_or_default();
             return respond(client, 400, &json!({ "error": format!("Ojak이 처리하지 않는 모델이에요: {named}") }));
         };
+        // omp 19.2부터 본문 options에 `model`·`cwd`가 실리지 않는다. 확장이 헤더로 알려 주면 그 값을 쓴다.
+        let turn = turn || request.header("x-ojak-turn") == Some("1");
         let tools = body.pointer("/context/tools").and_then(Value::as_array).map_or(0, Vec::len);
-        let cwd = body.pointer("/options/cwd").and_then(Value::as_str).map(str::to_owned);
+        let cwd = body.pointer("/options/cwd").and_then(Value::as_str).map(str::to_owned)
+            .or_else(|| request.header("x-ojak-cwd").and_then(percent_decoded));
         let upstream_body = for_gateway(body, &provider, &model);
         // 원본 바이트(`raw`)와 파싱한 `Value`(`for_gateway`가 소비)가 모두 해제된 뒤에야 예약을 줄인다.
         // 스트림이 이어지는 동안은 재시도용 게이트웨이 본문 하나만 쥔다.
@@ -1935,7 +1960,7 @@ impl Bridge {
                     }
                     if unauthenticated {
                         return respond(client, 401, &json!({
-                            "error": format!("Ojak: {provider}에 사용할 수 있는 로그인이 없어요. 구독 로그인 또는 Claude API 전환 설정을 확인해 주세요."),
+                            "error": auth_required_message(&provider),
                             "code": "UPSTREAM_AUTH_REQUIRED"
                         }));
                     }
@@ -1958,7 +1983,7 @@ impl Bridge {
             // 이 배정을 보고 다른 계정으로 분산되게 하기 위함이다. 한도 응답이면 다음 반복에서 덮어쓴다.
             let chosen = {
                 let mut state = self.state();
-                let chosen = choose(&pool, &provider, &model, session.as_deref(), &state.sessions, &state.blocks, &tried, reserve, now);
+                let chosen = choose(&pool, &provider, &model, session.as_deref(), turn, &state.sessions, &state.blocks, &tried, reserve, now);
                 if let (Some(index), Some(id), true) = (chosen, &session, turn) {
                     if id.len() <= 128 {
                         let sticky = state.sessions.entry(id.clone()).or_insert_with(|| Sticky {
@@ -2733,6 +2758,24 @@ impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
+}
+
+/// `encodeURIComponent`로 보낸 헤더 값을 되돌린다. 깨진 escape나 UTF-8이 아니면 `None`이다(추정하지 않는다).
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn head_end(bytes: &[u8]) -> Option<usize> {
@@ -3589,9 +3632,9 @@ mod tests {
         let other = candidate("b", vec![bucket("5h", None, 10.0, DAY / 5, now), bucket("7d", None, 40.0, 5 * DAY, now)]);
         let pool = [fable_spent, other];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), Some(1));
         // Opus는 Fable 전용 한도의 영향을 받지 않으며, 리셋이 더 가까운 계정을 먼저 쓴다.
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     #[test]
@@ -3602,31 +3645,31 @@ mod tests {
         let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
         let none = HashMap::new();
         // 옵트인이 없으면(paid_fallback 없음) 소진 계정은 그대로 제외된다.
-        assert_eq!(choose(&[spent("paid", None)], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("paid", None)], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 구독 한도가 남은 계정이 있으면 크레딧·추가 사용량 계정은 고르지 않는다.
         let pool = [spent("paid", Some(fresh)), roomy.clone()];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(1));
         // 구독 계정이 하나도 없으면 마지막 수단으로 고른다.
-        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 그 계정에 세션이 붙은 뒤 구독 한도가 회복되면 다음 요청부터 구독 계정으로 옮긴다.
         let mut stickies = HashMap::new();
         stickies.insert("s".to_owned(), Sticky { key: "paid".into(), model: "gpt-6-astra".into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
         // 같은 계정의 한도가 리셋되면(새 관측) 크레딧 계정이어도 구독 계정으로 돌아온다.
         let recovered = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now)]) };
-        assert_eq!(choose(&[recovered], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[recovered], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
         // 소진 관측이 낡았거나(관측 시각이 오래됨) 리셋 시각이 지났으면 크레딧 fallback을 고르지 않는다.
         let mut old = bucket("7d", None, 100.0, DAY, now - 2 * fresh);
         old.observed_at = now - 2 * fresh;
         let stale = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![old]) };
-        assert_eq!(choose(&[stale], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[stale], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 한도가 남았지만 일시 차단된 구독 계정이 있으면 기다리지 크레딧으로 넘어가지 않는다.
         let blocks = [Block { key: "roomy".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &blocks, &[], 0.0, now), None);
         // 모델 전용 한도 소진은 공용 크레딧이 대신 받지 않는다.
         let model_only = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("spark", Some("fable"), 100.0, DAY, now)]) };
-        assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -3640,20 +3683,20 @@ mod tests {
             ..candidate(key, vec![bucket("7d", None, 100.0, DAY, now)])
         };
         // 사용자가 제외한 계정 하나뿐이면 크레딧이 있어도 고르지 않는다.
-        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 제외한 계정과 쓸 수 있는 소진 계정이 섞여 있으면 활성 계정만 고른다(순서와 무관하게).
         let pool = [spent("off", false), spent("on", true)];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(1));
         let reversed = [spent("on", true), spent("off", false)];
-        assert_eq!(choose(&reversed, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&reversed, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 제외한 계정에 세션이 붙어 있어도 그 계정으로 계속 보내지 않는다.
         let mut stickies = HashMap::new();
         stickies.insert("s".to_owned(), Sticky { key: "off".into(), model: "gpt-6-astra".into(), cwd: None, last_used: now, requests: 2 });
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
-        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), None);
         // 추가 사용량(Claude)도 같다.
         let claude_off = Candidate { enabled: false, paid_fallback: Some(fresh), ..candidate("off", vec![bucket("7d", None, 100.0, DAY, now)]) };
-        assert_eq!(choose(&[claude_off], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[claude_off], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -3665,12 +3708,12 @@ mod tests {
         ];
         let mut stickies = HashMap::new();
         stickies.insert("s1".into(), Sticky { key: "a".into(), model: "claude-opus-5-5".into(), cwd: None, last_used: now - 60_000, requests: 3 });
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &[], &[], 0.0, now), Some(0));
         let blocks = [Block { key: "a".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &blocks, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &blocks, &[], 0.0, now), Some(1));
         // 고정이 오래되면 다시 순위를 매긴다.
         stickies.get_mut("s1").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -3679,28 +3722,28 @@ mod tests {
         let pool = [candidate("a", vec![]), candidate("b", vec![])];
         let fable_block = [Block { key: "a".into(), scope: Some("fable".into()), until: now + 60_000, observed_at: now, reason: "q".into(), quota: true, estimate: false }];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &fable_block, &[], 0.0, now), Some(1));
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &fable_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &fable_block, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &fable_block, &[], 0.0, now), Some(0));
         // Codex는 chat 한도와 spark 한도가 따로다.
         let chat_block = [Block { key: "a".into(), scope: block_scope("openai-codex", "gpt-6-astra"), until: now + 60_000, observed_at: now, reason: "q".into(), quota: true, estimate: false }];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &chat_block, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &chat_block, &[], 0.0, now), Some(1));
         // Codex 모델 수용량 초과는 그 모델만 막는다. 같은 계정의 다른 모델(sol)은 계속 받는다.
         assert!(model_capacity_limit("openai-codex", b"{\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity\"}"));
         assert!(!model_capacity_limit("openai-codex", b"{\"error\":\"slow down\"}"));
         let astra_block = [Block { key: "a".into(), scope: Some("model:gpt-6.2-astra".into()), until: now + 60_000, observed_at: now, reason: "r".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-astra", None, &none, &astra_block, &[], 0.0, now), None);
-        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-sol", None, &none, &astra_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-astra", None, true, &none, &astra_block, &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-sol", None, true, &none, &astra_block, &[], 0.0, now), Some(0));
         // 공급자 수동 배정: 새 대화는 고정 계정이 받을 수 있으면 그 계정. 소진·차단이면 다른 계정으로 넘어간다.
         let mut pinned_pool = vec![candidate("a", vec![]), candidate("b", vec![])];
         pinned_pool[1].pinned = true;
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(1));
         let pinned_block = [Block { key: "b".into(), scope: None, until: now + 60_000, observed_at: now, reason: "q".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, &none, &pinned_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, true, &none, &pinned_block, &[], 0.0, now), Some(0));
         // 진행 중인 대화(sticky)는 고정을 바꿔도 원래 계정을 유지한다.
         let mut kept = HashMap::new();
         kept.insert("s1".to_owned(), Sticky { key: "a".into(), model: String::new(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", Some("s1"), &kept, &[], &[], 0.0, now), Some(0));
-        assert_eq!(choose(&pool, "openai-codex", "gpt-5.3-codex-spark", None, &none, &chat_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &kept, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-5.3-codex-spark", None, true, &none, &chat_block, &[], 0.0, now), Some(0));
     }
 
     #[test]
@@ -3713,12 +3756,12 @@ mod tests {
         let mut stickies = HashMap::new();
         stickies.insert("other".into(), Sticky { key: "a".into(), model: "m".into(), cwd: None, last_used: now, requests: 1 });
         // a가 소진 급한 계정이지만 이미 다른 세션이 쓰고 있어 새 세션은 b로 간다.
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("new"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("new"), true, &stickies, &[], &[], 0.0, now), Some(1));
         let hot = [
             candidate("a", vec![bucket("5h", None, 90.0, DAY / 5, now), bucket("7d", None, 30.0, DAY, now)]),
             candidate("b", vec![bucket("5h", None, 20.0, DAY / 5, now), bucket("7d", None, 30.0, 3 * DAY, now)]),
         ];
-        assert_eq!(choose(&hot, "anthropic", "claude-opus-5-5", None, &HashMap::new(), &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&hot, "anthropic", "claude-opus-5-5", None, true, &HashMap::new(), &[], &[], 0.0, now), Some(1));
     }
 
     fn block(key: &str, scope: Option<String>, until: i64, quota: bool, estimate: bool) -> Block {
@@ -3985,26 +4028,72 @@ mod tests {
         let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now), bucket("fable", Some("fable"), 60.0, 5 * DAY, now)]);
         let pool = [tight.clone(), roomy.clone()];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 여유 있는 계정이 없으면 여유량 안쪽 계정이라도 쓴다.
-        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 진행 중인 대화는 캐시를 지키려고 여유량 안쪽이어도 같은 계정에 둔다.
         let mut stickies = HashMap::new();
         stickies.insert("s".into(), Sticky { key: "tight".into(), model: "claude-fable-5-1".into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 고정 계정의 해당 모델 한도가 소진되면 그때 옮긴다.
         let spent = candidate("tight", vec![bucket("7d", None, 78.0, DAY, now), bucket("fable", Some("fable"), 100.0, DAY, now)]);
-        assert_eq!(choose(&[spent, roomy.clone()], "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[spent, roomy.clone()], "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         // 고정이 끝난 대화는 새 대화처럼 여유 있는 계정을 고른다.
         stickies.get_mut("s").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         stickies.get_mut("s").unwrap().last_used = now;
         // 여유 있는 계정이 없으면 고정을 유지한다.
-        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 배정에서 뺀 계정은 omp에서도 쓰지 않는다.
         let off = Candidate { enabled: false, ..roomy };
-        assert_eq!(choose(&[off], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), None);
+        assert_eq!(choose(&[off], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), None);
+    }
+
+    /// 쉰 지 5분(캐시 수명) 이상 된 대화만, 여유량 안쪽 구독 계정에서 여유 있는 다른 구독 계정으로 옮긴다.
+    #[test]
+    fn idle_conversation_moves_off_reserve_account_only_when_cache_is_cold_and_roomy_alternative_exists() {
+        let now = 1_000_000_000_000;
+        let model = "claude-opus-5-5";
+        let tight = candidate("tight", vec![bucket("7d", None, 95.0, 3 * DAY, now)]);
+        let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
+        let pool = [tight.clone(), roomy.clone()];
+        let sticky = |key: &str, idle: i64| {
+            let mut stickies = HashMap::new();
+            stickies.insert("s".to_owned(), Sticky { key: key.into(), model: model.into(), cwd: None, last_used: now - idle, requests: 5 });
+            stickies
+        };
+        // 5분 이상 쉬었고 여유 있는 대안이 있으면 새 선택(roomy)으로 옮긴다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", STICKY_MOVE_IDLE_MS), &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+        // 5분 미만이면 캐시가 따뜻하므로 머문다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", STICKY_MOVE_IDLE_MS - 1), &[], &[], 10.0, now), Some(0));
+        // 여유 있는 대안이 없으면(여유량 안쪽 계정뿐, 또는 대안이 소진·차단) 머문다.
+        assert_eq!(choose(&[tight.clone()], "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        let tight_two = candidate("tight2", vec![bucket("7d", None, 92.0, 3 * DAY, now)]);
+        assert_eq!(choose(&[tight.clone(), tight_two], "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        let blocks = [Block { key: "roomy".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &blocks, &[], 10.0, now), Some(0));
+        // 안전 여유량이 0이면 여유량 안쪽이라는 개념이 없으므로 옮기지 않는다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 0.0, now), Some(0));
+        // 여유 있는 계정에 붙은 대화는 오래 쉬어도 그대로다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("roomy", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+        // 리셋 전 사용 후보(소비 균형)는 여유량 안쪽이어도 옮기지 않는다.
+        let window = 48 * 3_600_000;
+        let rush = Candidate { balanced: true, use_before_reset_ms: window, ..candidate("near", vec![bucket("7d", None, 96.0, DAY * 2 / 3, now)]) };
+        let roomy_balanced = Candidate { balanced: true, use_before_reset_ms: window, ..roomy.clone() };
+        assert_eq!(choose(&[rush, roomy_balanced], "anthropic", model, Some("s"), true, &sticky("near", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        // 보조 요청(turn=false)은 옮기지 않고 고정 계정을 따른다. 같은 조건의 turn 요청은 옮긴다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), false, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+    }
+
+    #[test]
+    fn auth_required_message_mentions_claude_api_only_for_anthropic() {
+        let claude = auth_required_message("anthropic");
+        assert!(claude.contains("Claude API 전환 설정"));
+        let codex = auth_required_message("openai-codex");
+        assert!(codex.contains("openai-codex") && codex.contains("로그인을 확인해 주세요") && !codex.contains("Claude"));
     }
 
     /// 소비 균형의 "리셋 전 사용": 주간 96% 사용·리셋 임박 계정은 안전 여유량 안쪽이어도 새 대화를 먼저 받는다.
@@ -4022,69 +4111,69 @@ mod tests {
             let near_index = pool.iter().position(|candidate| candidate.key == "near").unwrap();
             let roomy_index = 1 - near_index;
             // 소비 균형: 남은 4%를 먼저 쓴다. 안전 여유량이 0이면 규칙이 필요 없고 기존 소비 균형 점수(여유 있는 계정)가 이긴다.
-            assert_eq!(choose(&pool, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(near_index));
-            assert_eq!(choose(&pool, "anthropic", model, None, &none, &[], &[], 0.0, now), Some(roomy_index));
+            assert_eq!(choose(&pool, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(near_index));
+            assert_eq!(choose(&pool, "anthropic", model, None, true, &none, &[], &[], 0.0, now), Some(roomy_index));
             // 스마트·소비 순서: `balanced:false`·창 0이면 기존 안전 여유량 규칙 그대로 roomy.
             let plain = pool.clone().map(|candidate| Candidate { balanced: false, use_before_reset_ms: 0, ..candidate });
-            assert_eq!(choose(&plain, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(roomy_index));
+            assert_eq!(choose(&plain, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(roomy_index));
             // 창이 0이면(= 이 규칙 꺼짐) `balanced`여도 안전 여유량을 지킨다.
             let off = pool.clone().map(|candidate| Candidate { use_before_reset_ms: 0, ..candidate });
-            assert_eq!(choose(&off, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(roomy_index));
+            assert_eq!(choose(&off, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(roomy_index));
         }
         // 리셋이 창(48시간) 밖이면 여유량을 지킨다. 창 안쪽 경계는 포함이다.
         let far = rush("near", vec![bucket("7d", None, 96.0, 6 * DAY, now)]);
-        assert_eq!(choose(&[far, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[far, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let edge = rush("near", vec![bucket("7d", None, 96.0, window, now)]);
-        assert_eq!(choose(&[edge, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[edge, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         let beyond = rush("near", vec![bucket("7d", None, 96.0, window + 1, now)]);
-        assert_eq!(choose(&[beyond, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[beyond, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         // 소진된 계정은 절대 고르지 않는다.
         let spent = rush("near", vec![bucket("7d", None, 100.0, DAY / 2, now)]);
-        assert_eq!(choose(&[spent.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[spent], "anthropic", model, None, &none, &[], &[], 10.0, now), None);
+        assert_eq!(choose(&[spent.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[spent], "anthropic", model, None, true, &none, &[], &[], 10.0, now), None);
         // 요청 모델의 전용 한도가 소진이면 공용 한도가 곧 리셋돼도 그 모델은 받지 않는다.
         let model_spent = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("fable", Some("fable"), 100.0, 2 * DAY, now)]);
-        assert_eq!(choose(&[model_spent.clone(), roomy.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[model_spent.clone(), roomy.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(1));
         // 5시간 한도가 뜨겁거나(85%+) 안전 여유량 안쪽이면 이 규칙으로 앞서지 못한다. 덜 쓴 5시간 한도는 상관없다.
         let hot = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("5h", None, 90.0, DAY / 10, now)]);
-        assert_eq!(choose(&[hot, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[hot, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let warm = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("5h", None, 60.0, DAY / 10, now)]);
-        assert_eq!(choose(&[warm, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[warm, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 차단·장애·배정에서 뺀 계정, 이미 시도한 계정은 후보가 아니다.
         let blocks = [block("near", None, now + 60_000, false, false)];
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, &none, &blocks, &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &blocks, &[], 10.0, now), Some(1));
         let down = Candidate { healthy: false, ..near.clone() };
-        assert_eq!(choose(&[down, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[down, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let excluded = Candidate { enabled: false, ..near.clone() };
-        assert_eq!(choose(&[excluded, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &["near".into()], 10.0, now), Some(1));
+        assert_eq!(choose(&[excluded, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &["near".into()], 10.0, now), Some(1));
         // 리셋이 더 이른 계정이 먼저다. 등록 순서와 무관하다.
         let sooner = rush("sooner", vec![bucket("7d", None, 97.0, DAY / 4, now)]);
-        assert_eq!(choose(&[near.clone(), sooner.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[sooner.clone(), near.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), sooner.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[sooner.clone(), near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 진행 중인 대화는 그대로다: roomy에 붙은 대화는 near가 리셋 임박이어도 옮기지 않고, near에 붙은 대화도 그대로 near다.
         let mut stickies = HashMap::new();
         stickies.insert("s".into(), Sticky { key: "roomy".into(), model: model.into(), cwd: None, last_used: now, requests: 4 });
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         stickies.get_mut("s").unwrap().key = "near".into();
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 고정이 끝난 대화는 새 대화처럼 규칙을 적용받는다.
         stickies.get_mut("s").unwrap().key = "roomy".into();
         stickies.get_mut("s").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 공급자 수동 배정 계정은 새 대화에서 여전히 먼저다.
         let pinned = Candidate { pinned: true, ..roomy.clone() };
-        assert_eq!(choose(&[near.clone(), pinned], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), pinned], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         // 구독 한도가 남은 계정이 있으면 유료 경로(추가 사용량·API 키)는 이 규칙으로 열리지 않는다.
         let paid = Candidate { paid_fallback: Some(900_000), ..near.clone() };
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
-        assert_eq!(choose(&[paid, roomy.clone(), api.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
-        assert_eq!(choose(&[near.clone(), api.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[paid, roomy.clone(), api.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), api.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 선제 API 후보가 일정보다 앞서 있어도 리셋 직전 구독 잔량이 먼저다. 규칙이 해당 없으면(창 밖) 기존대로 API가 받는다.
         let proactive = proactive_key(KEY_A, 1.2, 100.0);
-        assert_eq!(choose(&[near.clone(), proactive.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), proactive.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         let far = rush("near", vec![bucket("7d", None, 96.0, 6 * DAY, now)]);
-        assert_eq!(choose(&[far, proactive], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[far, proactive], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
     }
 
     #[test]
@@ -4351,12 +4440,12 @@ mod tests {
         let rows = five_hour_rows(now, 30_000);
         let (buckets, _, _, _) = account_view(&gateway, &rows, None, &PaidPolicy::default(), now);
         assert!(buckets.iter().all(|bucket| !scheduler::short_window(bucket)), "{buckets:?}");
-        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 새 관측이 없는(공식 관측이 낡은) 계정의 5시간 한도는 그대로 남아 막는다.
         let rows = five_hour_rows(now, 2 * 3_600_000);
         let (buckets, _, _, _) = account_view(&gateway, &rows, None, &PaidPolicy::default(), now);
         assert!(buckets.iter().any(|bucket| scheduler::short_window(bucket)));
-        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), None);
         // 새 관측도 5시간 한도를 보고하면(다른 ID) 5시간 창은 여전히 있는 것이다.
         let mut rows = five_hour_rows(now, 30_000);
         rows[0].buckets.push(bucket("5h-official", None, 10.0, DAY / 10, now));
@@ -4373,14 +4462,14 @@ mod tests {
         let hot = candidate("max-hot", vec![bucket("5h", None, 88.0, DAY / 5, now), bucket("7d", None, 30.0, 3 * DAY, now)]);
         assert_eq!(primary_used(&weekly_only.buckets, "claude-opus-5-5"), 0.0);
         // 5시간 한도가 없다고 후보에서 빠지거나 미확인이 되지 않는다.
-        assert_eq!(choose(&[weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 단기 압박이 없는 것으로 본다: 85% 넘게 쓴 5시간 한도 계정보다 먼저, 덜 쓴 계정보다도 앞선다.
-        assert_eq!(choose(&[hot.clone(), weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[calm, weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[hot.clone(), weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[calm, weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
         // 소비 균형 모드도 같다.
         let balanced = |candidate: Candidate| Candidate { balanced: true, use_before_reset_ms: 48 * 3_600_000, ..candidate };
-        assert_eq!(choose(&[balanced(hot), balanced(weekly_only.clone())], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[balanced(weekly_only)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[balanced(hot), balanced(weekly_only.clone())], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[balanced(weekly_only)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
     }
 
     // ───────────── 연결 예산·내부 broker listener (loopback, 임시 AAM_HOME, 실제 CLI 없음) ─────────────
@@ -5171,6 +5260,15 @@ mod tests {
     }
 
     #[test]
+    fn cwd_header_decodes_only_well_formed_utf8_escapes() {
+        assert_eq!(percent_decoded("%2FUsers%2Fme%2F%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8%20a").as_deref(), Some("/Users/me/프로젝트 a"));
+        assert_eq!(percent_decoded("plain").as_deref(), Some("plain"));
+        for broken in ["%", "%2", "%zz", "%ff"] {
+            assert_eq!(percent_decoded(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn client_json_preserves_scalars_and_literal_escapes_while_replacing_unpaired_surrogates() {
         for (input, expected) in [
             (r#""\ud835""#, "\u{fffd}"),
@@ -5600,18 +5698,18 @@ mod tests {
         let roomy = candidate("sub", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
         for pool in [vec![api.clone(), roomy.clone()], vec![roomy.clone(), api.clone()]] {
             let sub = pool.iter().position(|candidate| !candidate.api_credit).unwrap();
-            assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(sub));
-            assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 20.0, now), Some(sub));
+            assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(sub));
+            assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 20.0, now), Some(sub));
         }
         // 안전 여유량 안쪽(90% 사용)뿐인 구독도 키보다 먼저다.
         let reserve_only = candidate("sub", vec![bucket("7d", None, 90.0, 5 * DAY, now)]);
         let pool = [api.clone(), reserve_only];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 20.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 20.0, now), Some(1));
         // 버킷이 비어 있는(관측 없는) 구독도 일반 후보다.
         let unknown = candidate("sub", Vec::new());
-        assert_eq!(choose(&[api.clone(), unknown], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[api.clone(), unknown], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // Claude API 옵트인이 있으면 구독이 없어도 API 전용으로 쓸 수 있다.
-        assert_eq!(choose(&[api], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[api], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
 
@@ -5625,18 +5723,18 @@ mod tests {
         let claude = api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH));
         // 구독이 남아 있으면 OpenAI 키는 고르지 않는다.
         let roomy = candidate("openai-codex|sub", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[openai.clone(), roomy.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[openai.clone(), roomy.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 모든 Codex 구독이 신선한 관측으로 소진되면 OpenAI 키가 받는다.
         let spent_sub = candidate("openai-codex|sub", vec![bucket("7d", None, 100.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
         // Claude 키는 Codex 요청에 쓰지 않는다.
-        assert_eq!(choose(&[spent_sub.clone(), claude.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_sub.clone(), claude.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), None);
         // OpenAI 키는 Claude 요청에 쓰지 않는다.
         let spent_claude = candidate("anthropic|sub", vec![bucket("7d", None, 100.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[spent_claude, openai.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_claude, openai.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 단가를 모르는 모델은 쓰지 않는다. 일부 구독만 소진이면 기다린다.
-        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", "gpt-9-unknown", None, &none, &[], &[], 0.0, now), None);
-        assert_eq!(choose(&[spent_sub, roomy, openai], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", "gpt-9-unknown", None, true, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_sub, roomy, openai], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -5658,12 +5756,12 @@ mod tests {
         let heavy = Candidate { api_used: 120.0, ..api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH)) };
         let light = Candidate { api_used: 5.0, ..api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH)) };
         let pool = [spent("sub", now), heavy.clone(), light.clone()];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         let swapped = [spent("sub", now), light, heavy];
-        assert_eq!(choose(&swapped, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&swapped, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         let mut stuck = HashMap::new();
         stuck.insert("s".to_owned(), Sticky { key: "anthropic|apikey:aaaaaaaaaaaa".into(), model: OPUS.into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&swapped, "anthropic", OPUS, Some("s"), &stuck, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&swapped, "anthropic", OPUS, Some("s"), true, &stuck, &[], &[], 0.0, now), Some(2));
     }
 
     fn balanced(candidate: Candidate) -> Candidate {
@@ -5688,23 +5786,23 @@ mod tests {
         let busy = balanced(candidate("sub", vec![bucket("7d", None, 10.0, DAY, now)]));
         let api = proactive_key(KEY_A, 1.2, 100.0);
         // 구독이 일정보다 적게 남았고 API가 일정보다 덜 썼으면 API가 새 대화를 받는다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 구독이 더 많이 남아 있으면(리셋이 임박한 90% 잔여) 구독이 먼저다.
-        assert_eq!(choose(&[busy.clone(), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[busy.clone(), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 같은 입력이라도 소비 균형이 아니거나(모드), 키의 선제 사용이 닫혀 있으면(허용 기간 아님·미확인·월 상한 등) 구독만 쓴다.
         let off_mode = Candidate { balanced: false, ..slow.clone() };
         let api_off_mode = Candidate { balanced: false, ..api.clone() };
-        assert_eq!(choose(&[off_mode, api_off_mode], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[off_mode, api_off_mode], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         let closed = Candidate { proactive: None, ..api.clone() };
-        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // API가 일정보다 느리게 쓰이는 경우(pace < 1)는 쓰지 않는다.
         let behind = proactive_key(KEY_A, 0.9, 100.0);
-        assert_eq!(choose(&[slow.clone(), behind], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), behind], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 단가를 모르는 모델은 미확인 사용이 되므로 선제 사용을 하지 않는다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", "mystery-model-9", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", "mystery-model-9", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 구독 후보에 한도 관측이 없으면 비교할 수 없어 API로 넘기지 않는다.
         let unknown = balanced(candidate("sub", Vec::new()));
-        assert_eq!(choose(&[unknown, api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[unknown, api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     /// OpenAI 풀의 키도 일정보다 덜 썼으면 새 Codex 대화를 구독보다 먼저 받는다. 선제 사용에서도 공급자는 섞이지 않는다.
@@ -5714,10 +5812,10 @@ mod tests {
         let none = HashMap::new();
         let codex = balanced(candidate("openai-codex|sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
         let openai = pooled_key("openai|openai-apikey:aaaaaaaaaaaa", "pool-o", 1.2, 60.0);
-        assert_eq!(choose(&[codex.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
-        assert_eq!(choose(&[codex, proactive_key(KEY_A, 1.2, 100.0)], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[codex.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[codex, proactive_key(KEY_A, 1.2, 100.0)], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(0));
         let claude = balanced(candidate("sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
-        assert_eq!(choose(&[claude, openai], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[claude, openai], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     /// 선제 사용의 동시 입장은 남은 예산이 (진행 중인 API 대화 수 + 1) × 최소 예산 이상일 때만 새 대화를 받는다.
@@ -5728,30 +5826,30 @@ mod tests {
         let slow = balanced(candidate("sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
         let almost_out = proactive_key(KEY_A, 1.2, 4.0);
         let none = HashMap::new();
-        assert_eq!(choose(&[slow.clone(), almost_out], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), almost_out], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 이미 API 대화 하나가 진행 중이면 남은 $9로는 새 대화를 열지 않는다(최소 $5 × 2).
         let api = proactive_key(KEY_A, 1.2, 9.0);
         let mut running = HashMap::new();
         running.insert("api-1".to_owned(), Sticky { key: KEY_A.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("new"), &running, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("new"), true, &running, &[], &[], 0.0, now), Some(0));
         // 남은 $10이면 열린다.
         let enough = proactive_key(KEY_A, 1.2, 10.0);
-        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("new"), &running, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("new"), true, &running, &[], &[], 0.0, now), Some(1));
         // 진행 중인 API 대화는 예산이 빠듯해도(선제 사용이 열려 있는 한) 같은 키를 유지한다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("api-1"), &running, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("api-1"), true, &running, &[], &[], 0.0, now), Some(1));
         // 선제 사용이 닫히면(만료·소진·미확인) 진행 중이던 대화도 구독으로 옮긴다.
         let closed = Candidate { proactive: None, ..api.clone() };
-        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, Some("api-1"), &running, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, Some("api-1"), true, &running, &[], &[], 0.0, now), Some(0));
         // 진행 중인 구독 대화는 API가 더 앞서도 옮기지 않는다.
         let mut on_sub = HashMap::new();
         on_sub.insert("s".to_owned(), Sticky { key: "sub".into(), model: OPUS.into(), cwd: None, last_used: now, requests: 4 });
-        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("s"), &on_sub, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("s"), true, &on_sub, &[], &[], 0.0, now), Some(0));
         // 공급자 수동 배정 계정은 새 대화에서 API보다 먼저다.
         let pinned = Candidate { pinned: true, ..slow.clone() };
-        assert_eq!(choose(&[pinned, enough.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[pinned, enough.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 구독이 한도를 다 쓴 뒤의 기존 fallback은 소비 균형 모드에서도 같은 후보 규칙(`paid_fallback`)으로 열린다.
         let spent_sub = balanced(spent("sub", now));
-        assert_eq!(choose(&[spent_sub, api_key_candidate(KEY_B, Some(FRESH))], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub, api_key_candidate(KEY_B, Some(FRESH))], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
     }
 
     /// 풀이 여럿이면 만료 대비 가장 덜 쓴(pace가 큰) 풀의 키가 새 대화를 먼저 받고, 진행 중 대화 예약은 풀마다 따로 센다:
@@ -5764,19 +5862,19 @@ mod tests {
         // 이번 달 사용액은 A가 더 적지만, B 풀이 만료 대비 더 많이 남았으므로(pace 3.0 > 1.5) B가 먼저다.
         let a = Candidate { api_used: 1.0, ..pooled_key(KEY_A, "pool-a", 1.5, 100.0) };
         let b = Candidate { api_used: 50.0, ..pooled_key(KEY_B, "pool-b", 3.0, 100.0) };
-        assert_eq!(choose(&[slow.clone(), a.clone(), b.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
-        assert_eq!(choose(&[slow.clone(), b.clone(), a.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), a.clone(), b.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&[slow.clone(), b.clone(), a.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // A 풀에 진행 중 대화가 두 개 있어도 B 풀($9 남음)은 자기 풀의 진행 대화(0개)만 예약하므로 새 대화를 받는다.
         let tight_b = pooled_key(KEY_B, "pool-b", 3.0, 9.0);
         let mut running_a = HashMap::new();
         for id in ["a-1", "a-2"] {
             running_a.insert(id.to_owned(), Sticky { key: KEY_A.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
         }
-        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b.clone()], "anthropic", OPUS, Some("new"), &running_a, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b.clone()], "anthropic", OPUS, Some("new"), true, &running_a, &[], &[], 0.0, now), Some(2));
         // 같은 풀의 진행 중 대화는 예약에 들어간다: B 풀 대화 하나가 진행 중이면 $9로는 새 대화를 열지 않고 A로 간다.
         let mut running_b = HashMap::new();
         running_b.insert("b-1".to_owned(), Sticky { key: KEY_B.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b], "anthropic", OPUS, Some("new"), &running_b, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b], "anthropic", OPUS, Some("new"), true, &running_b, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -5787,15 +5885,15 @@ mod tests {
         let sub = candidate("sub", vec![bucket("7d", None, 10.0, DAY, now)]);
         let pool = [sub.clone(), api.clone()];
         let limit = Block { key: "sub".into(), scope: Some("sonnet".into()), until: now + DAY, observed_at: now - 2 * FRESH, reason: "limit".into(), quota: true, estimate: false };
-        let choose_for = |model: &str, blocks: &[Block]| choose(&pool, "anthropic", model, None, &HashMap::new(), blocks, &[], 0.0, now);
+        let choose_for = |model: &str, blocks: &[Block]| choose(&pool, "anthropic", model, None, true, &HashMap::new(), blocks, &[], 0.0, now);
         assert_eq!(choose_for(model, &[limit.clone()]), Some(1));
         assert_eq!(choose_for(OPUS, &[limit.clone()]), Some(0));
         assert_eq!(choose_for(model, &[Block { quota: false, ..limit.clone() }]), None);
         assert_eq!(choose_for(model, &[Block { until: now, ..limit.clone() }]), Some(0));
         assert_eq!(choose_for(model, &[Block { observed_at: now + 60_000, ..limit.clone() }]), None);
-        assert_eq!(choose(&[Candidate { healthy: false, ..sub }, api.clone()], "anthropic", model, None, &HashMap::new(), &[limit.clone()], &[], 0.0, now), None);
-        assert_eq!(choose(&[Candidate { paid_fallback: None, ..api.clone() }], "anthropic", model, None, &HashMap::new(), &[], &[], 0.0, now), None);
-        assert_eq!(choose(&[api], "anthropic", "unknown-model", None, &HashMap::new(), &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[Candidate { healthy: false, ..sub }, api.clone()], "anthropic", model, None, true, &HashMap::new(), &[limit.clone()], &[], 0.0, now), None);
+        assert_eq!(choose(&[Candidate { paid_fallback: None, ..api.clone() }], "anthropic", model, None, true, &HashMap::new(), &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[api], "anthropic", "unknown-model", None, true, &HashMap::new(), &[], &[], 0.0, now), None);
     }
     #[test]
     fn api_key_requires_confirmed_exhaustion_for_active_subscriptions() {
@@ -5803,47 +5901,47 @@ mod tests {
         let none = HashMap::new();
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
         let pool = [spent("a", now), spent("b", now), api.clone()];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         // 이미 시도한 키는 다시 고르지 않는다.
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &["anthropic|apikey:aaaaaaaaaaaa".into()], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &["anthropic|apikey:aaaaaaaaaaaa".into()], 0.0, now), None);
         // 정책이 꺼져 있거나(paid_fallback 없음) 상한에 닿았으면(`candidates`가 enabled=false로 내림) 키가 없는 것과 같다.
         let off = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", None);
-        assert_eq!(choose(&[spent("a", now), off], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("a", now), off], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         let limited = Candidate { enabled: false, ..api.clone() };
-        assert_eq!(choose(&[spent("a", now), limited], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("a", now), limited], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 단가를 모르는 모델은 키로 보내지 않는다.
-        assert_eq!(choose(&pool, "anthropic", "claude-future-9", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", "claude-future-9", None, true, &none, &[], &[], 0.0, now), None);
         // 관측이 낡았거나(소진 관측이 신선도 밖) 리셋이 지났으면 아니다.
         let mut old = bucket("7d", None, 100.0, DAY, now - 2 * FRESH);
         old.observed_at = now - 2 * FRESH;
-        assert_eq!(choose(&[candidate("a", vec![old]), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", vec![old]), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 요청 모델 전용 소진도 독립된 API 키로 전환할 수 있다. 구독 extra usage의 기준과는 다르다.
         let model_only = candidate("a", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("fable", Some("fable"), 100.0, DAY, now)]);
-        assert_eq!(choose(&[model_only.clone(), api.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[model_only.clone(), api.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), Some(1));
         // 같은 계정이어도 모델 전용 한도가 걸리지 않는 모델이면 구독이 받는다.
-        assert_eq!(choose(&[model_only, api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[model_only, api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 일부만 소진: 남은 구독이 받는다.
-        assert_eq!(choose(&[spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 소진됐지만 일시 차단된 구독이 섞인 경우 / gateway가 죽은 구독이 있는 경우는 키가 아니라 기다린다.
         let blocks = [Block { key: "b".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
         let waiting = [spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()];
-        assert_eq!(choose(&waiting, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&waiting, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), None);
         let blocked_spent = [spent("a", now), spent("b", now), api.clone()];
         // 소진된 구독에 429 차단이 걸려 있어도 신선한 소진 관측이 있으면 소진으로 본다(차단은 소진을 뒤집지 않는다).
-        assert_eq!(choose(&blocked_spent, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), Some(2));
+        assert_eq!(choose(&blocked_spent, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), Some(2));
         let down = [spent("a", now), Candidate { healthy: false, ..spent("b", now) }, api.clone()];
-        assert_eq!(choose(&down, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&down, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 배정에서 뺀 구독은 소진 판정에 넣지 않는다. 활성 구독이 모두 소진이면 키로 넘어간다.
         let excluded = [Candidate { enabled: false, ..candidate("off", vec![bucket("7d", None, 10.0, DAY, now)]) }, spent("a", now), api.clone()];
-        assert_eq!(choose(&excluded, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&excluded, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         // 모든 구독을 직접 끈 경우에도 별도 API 옵트인은 유지된다.
         let all_off = [Candidate { enabled: false, ..spent("off", now) }, api.clone()];
-        assert_eq!(choose(&all_off, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&all_off, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 키가 막혔거나 gateway가 죽었으면 쓰지 않는다.
         let key_blocks = [Block { key: api.key.clone(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: true, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &key_blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &key_blocks, &[], 0.0, now), None);
         let key_down = [spent("a", now), Candidate { healthy: false, ..api.clone() }];
-        assert_eq!(choose(&key_down, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&key_down, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -5852,10 +5950,10 @@ mod tests {
         let none = HashMap::new();
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
         let extra = Candidate { paid_fallback: Some(FRESH), ..spent("extra", now) };
-        assert_eq!(choose(&[api.clone(), extra, spent("b", now)], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[api.clone(), extra, spent("b", now)], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 추가 사용량 계정이 막혔거나 한 번 시도했다면 그다음에야 키다.
         let extra = Candidate { paid_fallback: Some(FRESH), ..spent("extra", now) };
-        assert_eq!(choose(&[api, extra, spent("b", now)], "anthropic", OPUS, None, &none, &[], &["extra".into()], 0.0, now), Some(0));
+        assert_eq!(choose(&[api, extra, spent("b", now)], "anthropic", OPUS, None, true, &none, &[], &["extra".into()], 0.0, now), Some(0));
     }
 
     #[test]
@@ -5866,13 +5964,13 @@ mod tests {
         stickies.insert("s".to_owned(), Sticky { key: api.key.clone(), model: OPUS.into(), cwd: None, last_used: now, requests: 4 });
         // 구독이 전부 소진인 동안은 키에 고정을 유지한다.
         let exhausted_pool = [spent("a", now), api.clone()];
-        assert_eq!(choose(&exhausted_pool, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&exhausted_pool, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
         // 구독 한도가 회복(새 관측)되면 고정과 무관하게 구독이 이긴다.
         let recovered = [candidate("a", vec![bucket("7d", None, 20.0, 5 * DAY, now)]), api.clone()];
-        assert_eq!(choose(&recovered, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&recovered, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
         // 안전 여유량 안쪽으로만 회복돼도 키보다 구독이다.
         let in_reserve_pool = [candidate("a", vec![bucket("7d", None, 90.0, 5 * DAY, now)]), api];
-        assert_eq!(choose(&in_reserve_pool, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 20.0, now), Some(0));
+        assert_eq!(choose(&in_reserve_pool, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 20.0, now), Some(0));
     }
 
     #[test]
@@ -5884,9 +5982,9 @@ mod tests {
             api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH)),
             api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH)),
         ];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         let blocks = [Block { key: "anthropic|apikey:aaaaaaaaaaaa".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), Some(1));
     }
 
     #[test]

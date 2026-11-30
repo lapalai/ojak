@@ -628,7 +628,8 @@ pub(crate) fn tools(connection: &Connection) -> Result<Vec<ToolStatus>, ApiError
     let mut tools: Vec<ToolStatus> = metadata(connection, "tools")?.unwrap_or_default();
     let latest: crate::tool_versions::Latest = metadata(connection, crate::tool_versions::METADATA_KEY)?.unwrap_or_default();
     for tool in &mut tools {
-        tool.latest_version = latest.versions.get(&tool.id).cloned();
+        // 원본 omp는 원본 최신과, Ojak 수정본은 Ojak 호환판과 비교한다.
+        tool.latest_version = latest.versions.get(crate::tool_versions::channel(&tool.id, tool.version.as_deref())).cloned();
         tool.outdated = tool.installed && crate::tool_versions::outdated(tool.version.as_deref(), tool.latest_version.as_deref());
     }
     Ok(tools)

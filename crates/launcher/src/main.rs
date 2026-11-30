@@ -96,6 +96,11 @@ enum Action {
         #[command(subcommand)]
         action: ObserverAction,
     },
+    #[command(about = "자리를 잡고 있는 대화를 다루어요.")]
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
     #[command(about = "밖에서 시작한 대화를, 확인된 계정으로 넘겨요.")]
     Takeover {
         #[command(subcommand)]
@@ -200,6 +205,8 @@ enum AccountAction {
     Remove {
         #[arg(long)]
         account: String,
+        #[arg(long, help = "omp에 남은 이 계정의 로그인도 함께 꺼요")]
+        omp_login: bool,
     },
     #[command(name = "api-key", about = "Claude Console 또는 OpenAI Platform API 키를 등록하거나 지워요.")]
     ApiKey {
@@ -301,6 +308,14 @@ enum TakeoverAction {
     #[command(about = "넘겨 둔 대화를 해제해요. 이미 만든 대화는 그대로 둬요.")]
     Release {
         tool: String,
+        session: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    #[command(about = "프로세스가 끝났는데 자리를 잡고 있는 대화를 풀어요. 프로세스가 아직 있거나 확인되지 않으면 거절해요.")]
+    Release {
         session: String,
     },
 }
@@ -480,6 +495,21 @@ fn run_installer(paths: &Paths, action: &str, directory: &Path, resolved_file: O
     install::installer(paths, action, &directory)
 }
 
+/// `account.remove` 결과에서 사용자가 알아야 할 추가 안내. 필드가 없으면(옛 서비스 응답) 해당 안내는 만들지 않는다.
+fn account_remove_notes(value: &Value, omp_login_requested: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let keys = value.get("apiKeysLeft").and_then(Value::as_u64).unwrap_or(0);
+    if value.get("lastSubscription").and_then(Value::as_bool) == Some(true) && keys > 0 {
+        notes.push(format!(
+            "마지막 구독 계정을 지웠어요. API 키 {keys}개가 아직 등록돼 있어요. API 전환을 켜 두었다면 이후 요청은 이 키로 결제돼요. 키를 지우려면 aam account api-key remove <계정 ID>를 실행해 주세요."
+        ));
+    }
+    if omp_login_requested && value.get("ompLoginsRemoved").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        notes.push("omp 로그인은 끄지 않았어요. 이 계정과 같은 omp 로그인을 찾지 못했어요. aam omp-broker status로 확인해 주세요.".into());
+    }
+    notes
+}
+
 fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
     match action {
         #[cfg(windows)]
@@ -636,12 +666,19 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
             println!("API 키 계정을 지웠어요. Console의 키는 그대로예요.");
         }
         Action::Account {
-            action: AccountAction::Remove { account },
+            action: AccountAction::Remove { account, omp_login },
         } => {
-            let value = call(paths, "account.remove", json!({"id": account}))?;
+            let value = call(paths, "account.remove", json!({"id": account, "ompLogin": omp_login}))?;
             let count = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
             let trashed = if value.get("profileTrashed").and_then(Value::as_bool) == Some(true) { "Ojak 프로필 폴더는 AAM_HOME/trash로 옮겼어요. " } else { "" };
             println!("계정 연결을 끊었어요. {trashed}함께 지운 omp 관측 행: {}개, 프로젝트 고정 규칙: {}개", count("removedObservations"), count("removedRoutes"));
+            for note in account_remove_notes(&value, omp_login) {
+                println!("{note}");
+            }
+        }
+        Action::Session { action: SessionAction::Release { session } } => {
+            call(paths, "lease.reclaim", json!({"sessionId": session}))?;
+            println!("대화 {}의 자리를 해제했어요.", aam_launcher::session_tail(&session));
         }
         Action::Account {
             action: AccountAction::SettingsPreview { tool },
@@ -675,7 +712,7 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
                     IntegrationAction::Uninstall => install::integration_uninstall(paths)?,
                     IntegrationAction::RefreshExtensions => {
                         if install::is_current_launcher(paths)? {
-                            // 브릿지(작업 보존)의 omp 수정본 요건이 안 맞아도 사용량 관측 확장 갱신은 별개로 한다. 둘 다 시도한 뒤 첫 오류를 알린다.
+                            // 브릿지 확장 갱신이 실패해도 사용량 관측 확장 갱신은 별개로 한다. 둘 다 시도한 뒤 첫 오류를 알린다.
                             let bridge = omp_bridge::refresh_installed();
                             let observer = omp_observer::run("refresh").map_err(|failure| ApiError::new("EXTENSION_FAILED", failure.to_string()));
                             bridge?;
@@ -1029,6 +1066,33 @@ mod usage_tests {
         assert!(!error.message.contains(token), "{}", error.message);
         assert!(error.message.contains("명령") || error.message.contains("옵션") || error.message.contains("인수"), "{}", error.message);
         assert!(error.message.contains("--help"), "{}", error.message);
+    }
+
+    #[test]
+    fn session_release_takes_one_session_id() {
+        let parsed = parse_management(&["aam", "session", "release", "11111111-2222-4333-8444-555555555555"].map(OsString::from)).unwrap();
+        assert!(matches!(parsed, ManagementParse::Run(Cli { command: Action::Session { action: SessionAction::Release { .. } } })));
+        assert!(parse_management(&["aam", "session", "release"].map(OsString::from)).is_err());
+    }
+
+    #[test]
+    fn account_remove_warns_about_remaining_api_keys_only_after_the_last_subscription() {
+        let last = json!({"apiKeysLeft": 2, "lastSubscription": true, "ompLoginsRemoved": 0});
+        let notes = account_remove_notes(&last, false);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("API 키 2개") && notes[0].contains("aam account api-key remove"), "{notes:?}");
+        assert!(account_remove_notes(&json!({"apiKeysLeft": 2, "lastSubscription": false}), false).is_empty());
+        assert!(account_remove_notes(&json!({"apiKeysLeft": 0, "lastSubscription": true}), false).is_empty());
+        // 옛 서비스 응답에는 필드가 없다.
+        assert!(account_remove_notes(&json!({"id": "a"}), false).is_empty());
+    }
+
+    #[test]
+    fn account_remove_says_when_the_requested_omp_login_was_not_turned_off() {
+        let none = json!({"ompLoginsRemoved": 0});
+        assert!(account_remove_notes(&none, true).iter().any(|note| note.contains("omp 로그인은 끄지 않았어요")));
+        assert!(account_remove_notes(&none, false).is_empty());
+        assert!(account_remove_notes(&json!({"ompLoginsRemoved": 1}), true).is_empty());
     }
 }
 

@@ -107,48 +107,6 @@ pub(crate) fn omp() -> Result<PathBuf, ApiError> {
     Ok(std::env::var_os("OMP_NATIVE_BIN").map(PathBuf::from).unwrap_or(fallback))
 }
 
-/// 포크 빌드 버전 `X.Y.Z-ojak.N`의 N. 일반 배포판에는 이 표식이 없다.
-/// 이 값은 설정을 바꾸기 전의 사전 점검일 뿐이다. 실제 차단선은 확장(`persistSession` 없으면 요청 전 중단)과
-/// 서비스(`X-Ojak-Admission` 없으면 거절)에 그대로 있다.
-fn fork_revision(version: &str) -> Option<u64> {
-    let (base, revision) = version.trim().split_once("-ojak.")?;
-    if base.is_empty() || !base.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())) {
-        return None;
-    }
-    revision.split('+').next()?.parse().ok()
-}
-
-/// 포크 빌드 N은 작업 보존 계약 번호가 아니다(ojak.2는 업데이트 경로만 바꿨다). manifest의 `admissionContract`가
-/// 이 계약을 처음 제공한 N이며, 그 이상인 포크는 기반 버전과 무관하게 통과한다. 표식 없는 일반 배포판은 통과하지 못한다.
-fn client_meets(installed: &str, contract_since: u64) -> bool {
-    fork_revision(installed).is_some_and(|have| have >= contract_since)
-}
-
-/// The coupled client fork owns persistence and the no-replay fence. Check it
-/// before replacing a working extension or enabling the new bridge protocol.
-fn require_admission_client() -> Result<(), ApiError> {
-    let manifest: Value = serde_json::from_str(include_str!("../../../integrations/client-forks/manifest.json"))
-        .map_err(|_| error("CLIENT_BUILD_METADATA_INVALID", "클라이언트 수정본 빌드 정보를 읽지 못했어요."))?;
-    let client = manifest.get("clients").and_then(Value::as_array)
-        .and_then(|clients| clients.iter().find(|client| client.get("directory").and_then(Value::as_str) == Some("oh-my-pi")))
-        .ok_or_else(|| error("CLIENT_BUILD_METADATA_INVALID", "필요한 omp 수정본 정보가 없어요."))?;
-    let recommended = client.get("version").and_then(Value::as_str)
-        .ok_or_else(|| error("CLIENT_BUILD_METADATA_INVALID", "필요한 omp 수정본 버전 정보가 없어요."))?;
-    let contract = client.get("admissionContract").and_then(Value::as_u64).filter(|n| *n >= 1)
-        .ok_or_else(|| error("CLIENT_BUILD_METADATA_INVALID", "omp 수정본의 작업 보존 계약 정보가 없어요."))?;
-    let output = std::process::Command::new(omp()?).arg("--version").output()
-        .map_err(|_| error("OMP_ADMISSION_CLIENT_REQUIRED", "작업 보존 기능이 있는 omp 수정본을 먼저 설치해 주세요."))?;
-    let installed = std::str::from_utf8(&output.stdout).ok().map(str::trim).and_then(|text| text.strip_prefix("omp/"));
-    if output.status.success() && installed.is_some_and(|version| client_meets(version, contract)) {
-        return Ok(());
-    }
-    let current = installed.filter(|version| !version.is_empty() && version.len() <= 32 && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)));
-    Err(ApiError::new("OMP_ADMISSION_CLIENT_REQUIRED", match current {
-        Some(version) => format!("지금 omp {version}에는 작업 보존·자동 재개 기능이 없어요. Ojak 수정본(-ojak.N 표식, 권장 {recommended})이 필요해요. 계정·한도 조회는 계속 동작하고, 기존 확장과 연결 설정은 변경하지 않았어요."),
-        None => format!("작업 보존·자동 재개에는 omp 수정본(권장 {recommended})이 필요해요. 기존 확장과 연결 설정은 변경하지 않았어요."),
-    }))
-}
-
 /// omp 자신의 설정 명령으로 값을 읽는다. 값이 없으면 `Null`.
 fn config_get(key: &str) -> Result<Value, ApiError> {
     let output = std::process::Command::new(omp()?)
@@ -383,9 +341,6 @@ fn extension_state() -> Result<(PathBuf, bool), ApiError> {
 
 pub fn refresh_installed() -> Result<bool, ApiError> {
     let directory = omp_extension::extension_directory(&ACCOUNTS).map_err(extension_error)?;
-    if omp_extension::inspect(&ACCOUNTS, &directory).map_err(extension_error)?.is_some() {
-        require_admission_client()?;
-    }
     omp_extension::refresh_installed(&ACCOUNTS, &directory).map_err(extension_error)
 }
 
@@ -402,7 +357,6 @@ pub fn status(paths: &Paths) -> Result<Status, ApiError> {
 }
 
 pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
-    require_admission_client()?;
     let snapshot = call(paths, "status.read", json!({}))?;
     if !omp_broker::status(paths)?.connected {
         return Err(error("BROKER_REQUIRED", "omp에 Ojak 모델을 등록하려면 로그인 연결 서비스가 필요해요. 먼저 `aam omp-broker connect`를 실행해 주세요. 계정에 다시 로그인할 필요는 없어요."));
@@ -482,7 +436,34 @@ pub fn disconnect(paths: &Paths) -> Result<Status, ApiError> {
     detach_model_roles(paths)?;
     omp_extension::uninstall(&ACCOUNTS, &directory).map_err(extension_error)?;
     write_settings(paths, false)?;
+    // 브릿지를 끈 뒤에 로그인을 끈다. 켜 둔 채 끄면 서비스가 다시 올릴 수 있다. broker 설정·토큰은 이 뒤에 해제된다.
+    disable_ojak_logins();
     status(paths)
+}
+
+/// broker snapshot에서 Ojak 공급자(이전 `aam-*` 포함) 로그인의 id만 고른다. 원래 공급자 로그인은 고르지 않는다.
+fn ojak_login_ids(snapshot: &Value) -> Vec<u64> {
+    let is_ojak = |provider: &str| OJAK_PROVIDERS.contains(&provider) || RENAMED.iter().any(|(old, _)| *old == provider);
+    snapshot.get("credentials").and_then(Value::as_array).into_iter().flatten()
+        .filter(|row| row.get("provider").and_then(Value::as_str).is_some_and(is_ojak))
+        .filter_map(|row| row.get("id").and_then(Value::as_u64))
+        .collect()
+}
+
+/// 해제하면 Ojak 로그인(브릿지 토큰을 자격 증명으로 갖는다)을 broker에서 끈다. broker에 닿지 않으면 알리기만 한다.
+fn disable_ojak_logins() {
+    let snapshot = match omp_broker::snapshot_json() {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            eprintln!("omp 로그인 연결에 닿지 못해 broker의 Ojak 로그인(ojak-*)은 그대로 뒀어요. omp에서 /logout으로 직접 지울 수 있어요.");
+            return;
+        }
+    };
+    let ids = ojak_login_ids(&snapshot);
+    let failed = ids.iter().filter(|id| omp_broker::disable_credential(**id, "disconnected from Ojak").is_err()).count();
+    if failed > 0 {
+        eprintln!("broker의 Ojak 로그인 {failed}개를 끄지 못했어요. omp에서 /logout으로 직접 지울 수 있어요.");
+    }
 }
 
 #[cfg(test)]
@@ -587,25 +568,19 @@ mod tests {
     }
 
     #[test]
-    fn admission_contract_follows_the_fork_marker_not_the_base_version() {
-        // manifest가 선언한 계약 1부터 통과한다. 권장 빌드(ojak.2)보다 낮은 ojak.1도 같은 계약이라 통과한다.
-        for ok in ["18.12.0-ojak.1", "18.12.0-ojak.2", "18.12.6-ojak.1", "19.0.0-ojak.3", " 18.12.6-ojak.1+build5\n"] {
-            assert!(client_meets(ok, 1), "{ok}");
-        }
-        // 표식 없는 일반 배포판(더 새로워도), 계약 이전 빌드, 형식이 깨진 값은 통과하지 못한다.
-        for rejected in ["18.12.6", "18.12.0", "18.12.0-ojak.0", "18.12.6-ojak.", "18.12.6-ojak.x", "-ojak.1", "18.x.6-ojak.1", "18.12.6-rc.1-ojak.1", "18.12.0-ojakx.1"] {
-            assert!(!client_meets(rejected, 1), "{rejected}");
-        }
-        // 계약이 올라가면 이전 포크는 거절된다.
-        assert!(!client_meets("18.12.6-ojak.1", 2));
-        assert!(client_meets("18.12.6-ojak.2", 2));
-    }
-
-    #[test]
-    fn shipped_manifest_declares_a_contract_its_recommended_build_meets() {
-        let manifest: Value = serde_json::from_str(include_str!("../../../integrations/client-forks/manifest.json")).unwrap();
-        let omp = manifest["clients"].as_array().unwrap().iter().find(|c| c["directory"] == "oh-my-pi").unwrap();
-        let contract = omp["admissionContract"].as_u64().unwrap();
-        assert!(client_meets(omp["version"].as_str().unwrap(), contract));
+    fn only_ojak_and_legacy_logins_are_selected_for_disable() {
+        let snapshot = json!({"credentials": [
+            {"id": 1, "provider": "anthropic"},
+            {"id": 2, "provider": "ojak-claude"},
+            {"id": 3, "provider": "aam-codex"},
+            {"id": 4, "provider": "openai-codex"},
+            {"id": 5, "provider": "ojak-zai"},
+            {"id": 6, "provider": "ojak-claude"},
+            {"provider": "ojak-grok"},
+            {"id": 8, "provider": "zai"}
+        ]});
+        assert_eq!(ojak_login_ids(&snapshot), vec![2, 3, 5, 6]);
+        assert!(ojak_login_ids(&json!({})).is_empty());
+        assert!(ojak_login_ids(&json!({"credentials": []})).is_empty());
     }
 }
