@@ -769,6 +769,8 @@ struct Gateway {
     api_credit: bool,
     /// 공식 CLI 계정 gateway가 spawn될 때 쓴 내부 listener 포트. broker 계정은 0.
     native_port: u16,
+    /// 이 기기에 로그인이 없고 기기 허브가 access token을 내주는 계정. spawn할 때의 허브 연결을 담는다.
+    hub: Option<HubBinding>,
     port: u16,
     child: Option<(Child, GatewayJob)>,
     spawned_at: i64,
@@ -801,6 +803,56 @@ impl Gateway {
     }
 }
 
+/// 기기 허브 연결 하나(`AAM_HOME/hub-client.json`). 토큰은 로그·상태·오류에 넣지 않는다.
+#[derive(Clone, PartialEq, Eq)]
+struct HubClient {
+    url: String,
+    device_id: String,
+    token: String,
+}
+
+/// 허브가 내주는 계정 하나에 묶인 gateway의 연결 정보. 허브 주소·기기·계정이 바뀌면 gateway를 다시 띄운다.
+#[derive(Clone, PartialEq, Eq)]
+struct HubBinding {
+    url: String,
+    device_id: String,
+    account: String,
+}
+
+/// 허브가 알려 준 계정 하나. 이메일이 든 identity는 화면 표시와 gateway 계정 풀에만 쓰고 로그에는 `account_key`만 남긴다.
+#[derive(Clone, PartialEq, Eq)]
+struct HubAccount {
+    id: String,
+    provider: String,
+    identity: String,
+}
+
+/// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
+#[derive(Clone, PartialEq, Eq)]
+enum Origin {
+    /// 이 기기의 omp broker.
+    Broker,
+    /// 이 기기의 공식 CLI 프로필 또는 등록된 API 키(계정 ID).
+    Native(String),
+    /// 기기 허브.
+    Hub(HubBinding),
+}
+impl Origin {
+    fn native(&self) -> Option<&String> {
+        match self {
+            Self::Native(id) => Some(id),
+            _ => None,
+        }
+    }
+    fn of(gateway: &Gateway) -> Self {
+        match (&gateway.hub, &gateway.native_account) {
+            (Some(hub), _) => Self::Hub(hub.clone()),
+            (None, Some(id)) => Self::Native(id.clone()),
+            (None, None) => Self::Broker,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     gateways: Vec<Gateway>,
@@ -810,6 +862,8 @@ struct State {
     /// 성공한 broker 조회의 인증 공급자. None은 아직 인증 상태를 확인하지 못했다는 뜻이다.
     authenticated_providers: Option<BTreeSet<String>>,
     broker_known: Option<BrokerIdentities>,
+    /// 허브에서 마지막으로 받은 계정 목록과 그때의 연결. 허브에 잠깐 닿지 못해도 떠 있는 gateway를 유지하는 데 쓴다.
+    hub_known: Option<(HubClient, Vec<HubAccount>)>,
     native_errors: BTreeMap<String, String>,
     /// 서비스가 마지막으로 broker를 띄운 시각과 그 프로세스(Windows 작업 스케줄러 대체 경로).
     #[cfg(windows)]
@@ -832,6 +886,8 @@ pub struct GatewayStatus {
     pub email: String,
     /// `logs/bridge.log`의 계정 칸과 같은 값. identity sha256의 앞 12 hex.
     pub account_key: String,
+    /// 이 계정의 로그인이 있는 곳: `broker`(이 기기의 omp) · `native`(이 기기의 공식 CLI) · `api`(등록한 API 키) · `hub`(기기 허브).
+    pub source: &'static str,
     pub port: u16,
     pub running: bool,
 }
@@ -1289,9 +1345,9 @@ impl Bridge {
                 return;
             }
         };
-        let mut desired: BTreeMap<(String, String), Option<String>> = snapshot.oauth.iter()
+        let mut desired: BTreeMap<(String, String), Origin> = snapshot.oauth.iter()
             .filter(|(provider, _)| ALIASES.iter().any(|(_, original)| original == provider))
-            .cloned().map(|key| (key, None)).collect();
+            .cloned().map(|key| (key, Origin::Broker)).collect();
         let mut native_ids = BTreeSet::new();
         let mut native_errors = BTreeMap::new();
         let mut api_ids = BTreeSet::new();
@@ -1314,7 +1370,7 @@ impl Bridge {
                 match source.ready() {
                     Ok(()) => {
                         api_ids.insert(id.clone());
-                        desired.insert((api_provider.id().to_owned(), identity), Some(id));
+                        desired.insert((api_provider.id().to_owned(), identity), Origin::Native(id));
                     }
                     Err(error) => {
                         // Keychain에 키가 없거나 등록된 키와 다르면 쓸 수 없는 계정이다. 잠금 같은 일시 실패는 표시만 하고 계정은 건드리지 않는다.
@@ -1365,7 +1421,7 @@ impl Bridge {
             native_ids.insert(id.clone());
             match source.ready() {
                 Ok(()) => {
-                    desired.insert(key, Some(id));
+                    desired.insert(key, Origin::Native(id));
                 }
                 Err(error) => {
                     let (_, message) = native::failure(&error.code);
@@ -1376,13 +1432,42 @@ impl Bridge {
                     if keep_gateway_on_failure(&error.code, binding_changed, has_gateway) {
                         // 일시 오류만으로 살아 있는 gateway와 그 stream을 끊지 않는다. 요청은 계속 source가 최신 상태로 검증한다.
                         failures.push(format!("{provider}: {message} 기존 연결은 유지해요."));
-                        desired.insert(key, Some(id));
+                        desired.insert(key, Origin::Native(id));
                     } else {
                         failures.push(format!("{provider}: {message}"));
                         native_errors.insert(provider.to_owned(), error.code);
                     }
                 }
             }
+        }
+        // 기기 허브: 이 기기에 로그인이 없는 계정만 채운다. 같은 (공급자, identity)가 이 기기에 있으면 그쪽이 이긴다.
+        let hub = read_hub_client(&self.paths);
+        let mut hub_ok = false;
+        if let Some(client) = &hub {
+            let known = self.state().hub_known.clone().filter(|(seen, _)| seen == client).map(|(_, accounts)| accounts);
+            let accounts = match hub_accounts(client) {
+                Ok(accounts) => {
+                    hub_ok = true;
+                    self.state().hub_known = Some((client.clone(), accounts.clone()));
+                    accounts
+                }
+                Err(HubFailure::Unauthorized) => {
+                    self.state().hub_known = None;
+                    failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
+                    Vec::new()
+                }
+                Err(HubFailure::Unreachable) => {
+                    failures.push("기기 허브에 닿지 못했어요. Tailscale 연결을 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                    known.unwrap_or_default()
+                }
+            };
+            for account in accounts.into_iter().filter(|account| ALIASES.iter().any(|(_, original)| *original == account.provider)) {
+                desired.entry((account.provider, account.identity)).or_insert_with(|| Origin::Hub(HubBinding {
+                    url: client.url.clone(), device_id: client.device_id.clone(), account: account.id,
+                }));
+            }
+        } else {
+            self.state().hub_known = None;
         }
         self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| native_ids.contains(id));
         self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| api_ids.contains(id));
@@ -1394,10 +1479,10 @@ impl Bridge {
         state.native_errors = native_errors;
         let mut providers = snapshot.providers.clone();
         // API 키 gateway는 구독 로그인이 아니므로 "이 공급자에 로그인이 있다"는 근거로 세지 않는다.
-        providers.extend(desired.iter().filter(|(_, id)| !id.as_ref().is_some_and(|id| api_ids.contains(id))).map(|((provider, _), _)| provider.clone()));
-        state.authenticated_providers = (state.broker_known.is_some() || !native_ids.is_empty()).then(|| providers.clone());
+        providers.extend(desired.iter().filter(|(_, origin)| !origin.native().is_some_and(|id| api_ids.contains(id))).map(|((provider, _), _)| provider.clone()));
+        state.authenticated_providers = (state.broker_known.is_some() || !native_ids.is_empty() || hub_ok).then(|| providers.clone());
         retain_gateways(&mut state.gateways, &desired, native_port);
-        for ((provider, identity), native_account) in &desired {
+        for ((provider, identity), origin) in &desired {
             if state.gateways.iter().any(|gateway| &gateway.provider == provider && &gateway.identity == identity) {
                 continue;
             }
@@ -1412,9 +1497,10 @@ impl Bridge {
                 identity: identity.clone(),
                 email,
                 org,
-                native_account: native_account.clone(),
-                api_credit: native_account.as_ref().is_some_and(|id| api_ids.contains(id)),
-                native_port: native_account.as_ref().map_or(0, |_| native_port),
+                native_account: origin.native().cloned(),
+                api_credit: origin.native().is_some_and(|id| api_ids.contains(id)),
+                native_port: origin.native().map_or(0, |_| native_port),
+                hub: match origin { Origin::Hub(binding) => Some(binding.clone()), _ => None },
                 port,
                 child: None,
                 spawned_at: 0,
@@ -1512,6 +1598,12 @@ impl Bridge {
                 provider: gateway.provider.clone(),
                 email: gateway.email.clone(),
                 account_key: account_key(&gateway.identity),
+                source: match Origin::of(gateway) {
+                    Origin::Hub(_) => "hub",
+                    Origin::Native(_) if gateway.api_credit => "api",
+                    Origin::Native(_) => "native",
+                    Origin::Broker => "broker",
+                },
                 port: gateway.port,
                 running: gateway.running(),
             })
@@ -2525,6 +2617,12 @@ fn parse_broker_identities(body: &Value) -> Result<BrokerIdentities, String> {
 /// gateway가 쓸 broker URL과 토큰. 공식 CLI 계정은 서비스의 내부 loopback listener를 가리킨다.
 /// 내부 포트를 아직 열지 못했으면 공개 포트로 대신하지 않고 실패한다.
 fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), String> {
+    if let Some(binding) = &gateway.hub {
+        // 허브 주소와 기기 토큰은 spawn할 때 다시 읽는다. 연결을 끊었거나 다른 허브로 바꿨으면 이 gateway는 뜨지 않는다.
+        let client = read_hub_client(paths).filter(|client| client.url == binding.url && client.device_id == binding.device_id)
+            .ok_or("기기 허브 연결 정보가 바뀌었어요.")?;
+        return Ok((format!("{}/hub/v1/native/{}", client.url, binding.account), client.token));
+    }
     if let Some(id) = &gateway.native_account {
         if gateway.native_port == 0 {
             return Err("공식 CLI 인증 연결 포트가 아직 준비되지 않았어요.".into());
@@ -2538,11 +2636,11 @@ fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), 
 }
 
 /// 이번 동기화의 desired와 맞지 않거나 내부 포트가 바뀐 gateway는 멈추고 뺀다.
-fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, String), Option<String>>, native_port: u16) {
+fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, String), Origin>, native_port: u16) {
     gateways.retain_mut(|gateway| {
         let keep = desired
             .get(&(gateway.provider.clone(), gateway.identity.clone()))
-            .is_some_and(|source| source == &gateway.native_account)
+            .is_some_and(|origin| origin == &Origin::of(gateway))
             && (gateway.native_account.is_none() || gateway.native_port == native_port);
         if !keep {
             gateway.stop();
@@ -3447,6 +3545,67 @@ fn get_json(port: u16, path: &str, token: &str) -> io::Result<Value> {
     http_get(port, path, token)
 }
 
+enum HubFailure {
+    /// 허브가 이 기기 키를 거절했다(폐기 또는 다른 허브).
+    Unauthorized,
+    /// 닿지 못했거나 응답을 읽지 못했다. 일시 장애로 본다.
+    Unreachable,
+}
+
+/// 허브 주소는 `http://<IP>:<포트>`만 받는다. 호스트 이름·https·경로·loopback 아닌 형식 오류는 연결하지 않는다.
+/// 전송 암호화는 Tailscale(WireGuard)이 맡는다.
+fn hub_address(url: &str) -> Option<std::net::SocketAddr> {
+    let address: std::net::SocketAddr = url.strip_prefix("http://")?.parse().ok()?;
+    (address.port() != 0 && !address.ip().is_unspecified()).then_some(address)
+}
+
+/// `AAM_HOME/hub-client.json`. 없거나 형식이 틀리면 허브를 쓰지 않는다.
+fn read_hub_client(paths: &Paths) -> Option<HubClient> {
+    let value: Value = serde_json::from_slice(&fs::read(paths.home.join("hub-client.json")).ok()?).ok()?;
+    let text = |name: &str| value.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
+    let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")? };
+    // 토큰은 요청 헤더에 그대로 들어가므로 줄바꿈 같은 제어 문자를 받지 않는다.
+    (value.get("version").and_then(Value::as_u64) == Some(1)
+        && hub_address(&client.url).is_some()
+        && client.token.bytes().all(|byte| byte.is_ascii_graphic())
+        && client.device_id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then_some(client)
+}
+
+/// 허브가 지금 내줄 수 있는 계정 목록. 응답은 1 MiB까지만 읽는다.
+fn hub_accounts(client: &HubClient) -> Result<Vec<HubAccount>, HubFailure> {
+    let address = hub_address(&client.url).ok_or(HubFailure::Unreachable)?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).map_err(|_| HubFailure::Unreachable)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    write!(stream, "GET /hub/v1/accounts HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", client.token)
+        .map_err(|_| HubFailure::Unreachable)?;
+    let mut response = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut response).map_err(|_| HubFailure::Unreachable)?;
+    let end = head_end(&response).ok_or(HubFailure::Unreachable)?;
+    let head = String::from_utf8_lossy(&response[..end]).to_ascii_lowercase();
+    let status = head.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok()).ok_or(HubFailure::Unreachable)?;
+    if status == 401 {
+        return Err(HubFailure::Unauthorized);
+    }
+    if status != 200 {
+        return Err(HubFailure::Unreachable);
+    }
+    let body = if head.contains("transfer-encoding: chunked") { dechunk(&response[end..]) } else { response[end..].to_vec() };
+    parse_hub_accounts(&serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?).ok_or(HubFailure::Unreachable)
+}
+
+/// 형식이 맞지 않는 응답은 빈 목록이 아니라 실패다(빈 목록으로 보면 떠 있는 gateway를 모두 내린다).
+fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
+    body.get("accounts")?.as_array()?.iter().map(|row| {
+        let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)).map(str::to_owned);
+        let id = text("id")?;
+        // 계정 ID는 허브 URL 경로에 들어간다.
+        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_').then_some(())?;
+        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")? })
+    }).collect()
+}
+
 /// broker에 Ojak 로그인만 올린다. 요청 본문과 토큰은 오류에 넣지 않는다. 기존 자격 증명은 지우지 않는다.
 fn upload_ojak_logins(paths: &Paths, providers: &[&str]) -> Result<(), String> {
     if providers.is_empty() {
@@ -3553,6 +3712,19 @@ fn constant_eq(left: &str, right: &str) -> bool {
 
 pub(crate) fn status_or_inactive(bridge: Option<&Arc<Bridge>>) -> Result<Status, ApiError> {
     Ok(bridge.map(|bridge| bridge.status()).unwrap_or_else(Status::inactive))
+}
+
+/// 기기 허브(`aam-hub`)가 등록된 기기에 내줄 수 있는 계정: 이 기기의 공식 CLI 로그인으로 access token을 내주는 계정뿐이다.
+/// API 키 계정은 넣지 않는다(키는 허브 밖으로 나가지 않는다). 브릿지가 꺼져 있거나 내부 listener가 없으면 빈 목록이다.
+pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
+    let Some(bridge) = bridge.filter(|bridge| bridge.enabled.load(Ordering::SeqCst) && bridge.native_listening.load(Ordering::SeqCst)) else {
+        return json!({"nativePort": 0, "accounts": []});
+    };
+    let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .map(|(id, source)| json!({"id": id, "provider": source.provider, "identityKey": source.identity, "accountKey": account_key(&source.identity)}))
+        .collect();
+    accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    json!({"nativePort": bridge.native_port(), "accounts": accounts})
 }
 
 #[cfg(test)]
@@ -4395,7 +4567,7 @@ mod tests {
     fn subject_scoped_grok_account_respects_exclusion_and_manual_pin() {
         let gateway = Gateway {
             provider: "xai-oauth".into(), identity: "account:subject-a".into(),
-            email: "account:subject-a".into(), org: String::new(), native_account: None, api_credit: false, native_port: 0,
+            email: "account:subject-a".into(), org: String::new(), native_account: None, api_credit: false, native_port: 0, hub: None,
             port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let account = Account {
@@ -4427,7 +4599,7 @@ mod tests {
     fn anthropic_gateway() -> Gateway {
         Gateway {
             provider: "anthropic".into(), identity: "person@example.test".into(), email: "person@example.test".into(), org: String::new(),
-            native_account: None, api_credit: false, native_port: 0, port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: None, api_credit: false, native_port: 0, hub: None, port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }
     }
 
@@ -4605,7 +4777,7 @@ mod tests {
         let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
         let mut gateway = Gateway {
             provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), email: String::new(), org: String::new(),
-            native_account: Some("acc-1".into()), api_credit: false, native_port: 49_321, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("acc-1".into()), api_credit: false, native_port: 49_321, hub: None, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let (url, token) = gateway_broker(&paths, &gateway).unwrap();
         assert_eq!(url, "http://127.0.0.1:49321/native/acc-1");
@@ -4615,6 +4787,133 @@ mod tests {
         gateway.native_port = 0;
         assert!(gateway_broker(&paths, &gateway).is_err());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    /// 한 응답만 내는 가짜 허브. 받은 요청 머리를 돌려준다.
+    fn fake_hub(response: impl Into<String>) -> (String, std::thread::JoinHandle<String>) {
+        let response = response.into();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while head_end(&seen).is_none() {
+                let read = stream.read(&mut chunk).unwrap();
+                seen.extend_from_slice(&chunk[..read]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(seen).unwrap()
+        });
+        (url, served)
+    }
+
+    #[test]
+    fn hub_client_file_accepts_only_an_ip_literal_http_address_and_a_header_safe_token() {
+        let home = std::env::temp_dir().join(format!("ojak-hub-client-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
+        assert!(read_hub_client(&paths).is_none());
+        let write = |url: &str, token: &str| fs::write(home.join("hub-client.json"), json!({"version":1,"url":url,"deviceId":"ab12cd34","token":token,"joinedAt":1}).to_string()).unwrap();
+        write("http://100.64.0.7:4030", "k3y");
+        let client = read_hub_client(&paths).unwrap();
+        assert_eq!((client.url.as_str(), client.device_id.as_str()), ("http://100.64.0.7:4030", "ab12cd34"));
+        // 호스트 이름·https·경로·포트 없음·지정되지 않은 주소, 그리고 헤더를 깨는 토큰은 허브를 쓰지 않는다.
+        for url in ["http://hub.example:4030", "https://100.64.0.7:4030", "http://100.64.0.7:4030/x", "http://100.64.0.7", "http://0.0.0.0:4030", "100.64.0.7:4030"] {
+            write(url, "k3y");
+            assert!(read_hub_client(&paths).is_none(), "{url}");
+        }
+        write("http://100.64.0.7:4030", "bad\r\nX-Injected: 1");
+        assert!(read_hub_client(&paths).is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn hub_gateway_reads_its_credential_from_the_hub_with_the_device_token() {
+        let home = std::env::temp_dir().join(format!("ojak-hub-broker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
+        fs::write(home.join("hub-client.json"), json!({"version":1,"url":"http://100.64.0.7:4030","deviceId":"ab12cd34","token":"device-key","joinedAt":1}).to_string()).unwrap();
+        let binding = HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: "acc-9".into() };
+        let mut gateway = Gateway {
+            provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), email: String::new(), org: String::new(),
+            native_account: None, api_credit: false, native_port: 0, hub: Some(binding), port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        };
+        assert_eq!(gateway_broker(&paths, &gateway).unwrap(), ("http://100.64.0.7:4030/hub/v1/native/acc-9".to_owned(), "device-key".to_owned()));
+        // 다른 허브나 다른 기기로 바뀐 뒤에는 예전 연결로 띄우지 않는다. 연결을 끊은 뒤에도 마찬가지다.
+        gateway.hub.as_mut().unwrap().device_id = "ffffffff".into();
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        gateway.hub.as_mut().unwrap().device_id = "ab12cd34".into();
+        fs::remove_file(home.join("hub-client.json")).unwrap();
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn hub_account_list_distinguishes_revoked_from_unreachable_and_never_reads_a_malformed_list_as_empty() {
+        let client = |url: String| HubClient { url, device_id: "ab12cd34".into(), token: "device-key".into() };
+        let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
+        let (url, served) = fake_hub(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        let accounts = hub_accounts(&client(url)).ok().unwrap();
+        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into() }]);
+        let request = served.join().unwrap();
+        assert!(request.starts_with("GET /hub/v1/accounts HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("Authorization: Bearer device-key\r\n"));
+
+        let (url, served) = fake_hub("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert!(matches!(hub_accounts(&client(url)), Err(HubFailure::Unauthorized)));
+        served.join().unwrap();
+        for response in [
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 62\r\nConnection: close\r\n\r\n{\"accounts\":[{\"id\":\"../x\",\"provider\":\"anthropic\",\"identityKey\":\"i\"}]}",
+        ] {
+            let (url, served) = fake_hub(response);
+            assert!(matches!(hub_accounts(&client(url)), Err(HubFailure::Unreachable)), "{response}");
+            served.join().unwrap();
+        }
+        // 아무도 듣지 않는 주소도 일시 장애다.
+        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        assert!(matches!(hub_accounts(&client(format!("http://{free}"))), Err(HubFailure::Unreachable)));
+    }
+
+    #[test]
+    fn hub_gateways_survive_only_while_the_hub_binding_is_unchanged_and_never_shadow_a_local_login() {
+        let make = |identity: &str, native: Option<&str>, hub: Option<&str>| Gateway {
+            provider: "anthropic".into(), identity: identity.into(), email: String::new(), org: String::new(),
+            native_account: native.map(str::to_owned), api_credit: false, native_port: native.map_or(0, |_| 5000),
+            hub: hub.map(|account| HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: account.into() }),
+            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        };
+        let hub = |account: &str, device: &str| Origin::Hub(HubBinding { url: "http://100.64.0.7:4030".into(), device_id: device.into(), account: account.into() });
+        let mut gateways = vec![make("same", None, Some("h1")), make("rejoined", None, Some("h2")), make("local-now", None, Some("h3")), make("gone", None, Some("h4"))];
+        let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
+        desired.insert(("anthropic".into(), "same".into()), hub("h1", "ab12cd34"));
+        // 다시 등록해 기기 ID가 바뀌면 예전 토큰으로 뜬 gateway는 내린다.
+        desired.insert(("anthropic".into(), "rejoined".into()), hub("h2", "ffffffff"));
+        // 같은 계정에 이 기기 로그인이 생기면 그쪽이 이긴다.
+        desired.insert(("anthropic".into(), "local-now".into()), Origin::Native("n1".into()));
+        retain_gateways(&mut gateways, &desired, 5000);
+        assert_eq!(gateways.iter().map(|gateway| gateway.identity.as_str()).collect::<Vec<_>>(), ["same"]);
+        // `entry().or_insert_with`가 sync에서 쓰는 우선순위다: 이미 있는 원천을 허브가 덮지 않는다.
+        desired.entry(("anthropic".into(), "local-now".into())).or_insert_with(|| hub("h3", "ab12cd34"));
+        assert!(desired[&("anthropic".to_owned(), "local-now".to_owned())] == Origin::Native("n1".into()));
+    }
+
+    /// 기기에는 허브 계정의 계정 행(사용량 관측)이 없다. 그래도 꺼진 계정이나 소진된 계정으로 보지 않고 고른다.
+    #[test]
+    fn hub_gateway_without_a_local_account_row_is_selectable() {
+        let gateway = Gateway {
+            provider: "anthropic".into(), identity: "email:hub@example.test|org:o".into(), email: "hub@example.test".into(), org: "o".into(),
+            native_account: None, api_credit: false, native_port: 0,
+            hub: Some(HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: "acc-9".into() }),
+            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        };
+        let (buckets, enabled, pinned, paid) = account_view(&gateway, &[], None, &PaidPolicy::default(), 1);
+        assert!(buckets.is_empty() && enabled && !pinned && paid.is_none());
+        let pool = [candidate(&gateway.key(), buckets)];
+        assert_eq!(choose(&pool, "anthropic", "claude-sonnet-5-5", Some("s"), true, &HashMap::new(), &[], &[], 10.0, 1), Some(0));
+        assert!(!missing_claude_gateway(&[], std::slice::from_ref(&gateway)));
     }
 
     /// omp 교체 뒤 gateway 재시작: 모델 요청이 진행 중이면 gateway를 건드리지 않고 거절한다. 없으면 멈추고,
@@ -4815,7 +5114,7 @@ mod tests {
         }
         let make = |provider: &str, identity: &str, native: Option<&str>, port: u16| Gateway {
             provider: provider.into(), identity: identity.into(), email: String::new(), org: String::new(),
-            native_account: native.map(str::to_owned), api_credit: false, native_port: port, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: native.map(str::to_owned), api_credit: false, native_port: port, hub: None, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let mut gateways = vec![
             make("anthropic", "email:a|org:a", Some("a"), 5000),
@@ -4823,11 +5122,11 @@ mod tests {
             make("openai-codex", "email:c|org:c", Some("c"), 4999),
             make("anthropic", "email:d|org:d", None, 0),
         ];
-        let mut desired: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
         // a: 일시 오류로 유지, b: 명시 차단이라 desired에서 빠짐, c: 내부 포트가 바뀜, d: broker 계정.
-        desired.insert(("anthropic".into(), "email:a|org:a".into()), Some("a".into()));
-        desired.insert(("openai-codex".into(), "email:c|org:c".into()), Some("c".into()));
-        desired.insert(("anthropic".into(), "email:d|org:d".into()), None);
+        desired.insert(("anthropic".into(), "email:a|org:a".into()), Origin::Native("a".into()));
+        desired.insert(("openai-codex".into(), "email:c|org:c".into()), Origin::Native("c".into()));
+        desired.insert(("anthropic".into(), "email:d|org:d".into()), Origin::Broker);
         retain_gateways(&mut gateways, &desired, 5000);
         let kept: Vec<&str> = gateways.iter().map(|gateway| gateway.identity.as_str()).collect();
         assert_eq!(kept, ["email:a|org:a", "email:d|org:d"]);
@@ -4918,7 +5217,7 @@ mod tests {
         };
         h.bridge.state().gateways.push(Gateway {
             provider: "anthropic".into(), identity: format!("email:synthetic-{port}@example.test|org:o"), email: format!("synthetic-{port}@example.test"),
-            org: "o".into(), native_account: None, api_credit: false, native_port: 0, port, child: Some(child), spawned_at: 0, unhealthy_until: 0, models: None,
+            org: "o".into(), native_account: None, api_credit: false, native_port: 0, hub: None, port, child: Some(child), spawned_at: 0, unhealthy_until: 0, models: None,
         });
         Synthetic { release, held, served }
     }
@@ -4960,7 +5259,7 @@ mod tests {
             let gateway = |name: &str| Gateway {
                 provider: "anthropic".into(), identity: format!("email:{name}@example.test|org:o"),
                 email: format!("{name}@example.test"), org: "o".into(), native_account: None,
-                api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let first = gateway("first");
             let second = gateway("second");
@@ -5025,14 +5324,14 @@ mod tests {
             }
             let gateway = Gateway {
                 provider: "anthropic".into(), identity: "email:recovery@example.test|org:o".into(), email: "recovery@example.test".into(), org: "o".into(),
-                native_account: Some(subscription.id.clone()), api_credit: false, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(subscription.id.clone()), api_credit: false, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let sub_key = gateway.key();
             let sub_served = scripted_gateway(&h, gateway, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"subscription-recovered\"}]}}\n\n");
             let api_served = scripted_gateway(&h, Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
                 email: String::new(), org: String::new(), native_account: Some("api-recovery".into()), api_credit: true,
-                native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             }, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"api-recovery-answer\"}],\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}}\n\n");
             let scope = quota_response_scope("anthropic", model, &subscription.buckets, now, FRESH);
             assert_eq!(scope.as_deref(), if basis == "shared" { None } else { Some("sonnet") });
@@ -5088,7 +5387,7 @@ mod tests {
         let served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
             email: String::new(), org: String::new(), native_account: Some("api-only".into()), api_credit: true,
-            native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"api-answer\"}],\"usage\":{\"input\":10,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":11}}}\n\n");
         let body = json!({"modelId":"claude-sonnet-5-5","options":{"model":{"id":"claude-sonnet-5-5","provider":"anthropic"}}}).to_string();
         let request = format!("POST /v1/pi/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Ojak-Admission: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", h.public_token, body.len());
@@ -5164,13 +5463,13 @@ mod tests {
                 crate::store::save_account(&h.bridge.service.lock().unwrap().connection, &account).unwrap();
                 served_subscriptions.push(scripted_gateway(&h, Gateway {
                     provider: "anthropic".into(), identity: format!("email:{name}@example.test|org:o"), email: format!("{name}@example.test"), org: "o".into(),
-                    native_account: Some(name.into()), api_credit: false, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                    native_account: Some(name.into()), api_credit: false, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
                 }, response.clone()));
             }
             let served_api = scripted_gateway(&h, Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
                 email: String::new(), org: String::new(), native_account: Some("api".into()), api_credit: true,
-                native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             }, format!("{head}data: {{\"type\":\"done\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"paid-sonnet\"}}],\"usage\":{{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}}}}}\n\n"));
             {
                 let store = h.bridge.service.lock().unwrap();
@@ -5219,11 +5518,11 @@ mod tests {
         const API: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"start\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":1000000,\"output\":100000,\"cacheRead\":2000000,\"cacheWrite\":0,\"totalTokens\":3100000,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: [DONE]\n\n";
         let sub_served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: "email:sub@example.test|org:o".into(), email: "sub@example.test".into(), org: "o".into(),
-            native_account: None, api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: None, api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, SUB);
         let api_served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key), email: String::new(), org: String::new(),
-            native_account: Some("api-e".into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("api-e".into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, API);
         let request = |session: &str| {
             let body = json!({"modelId": OPUS, "options": {"model": {"id": OPUS, "provider": "anthropic"}, "sessionId": session}}).to_string();
@@ -6040,7 +6339,7 @@ mod tests {
         for id in ["key-a", "key-b"] {
             h.bridge.state().gateways.push(Gateway {
                 provider: "anthropic".into(), identity: format!("apikey:{id}"), email: String::new(), org: String::new(),
-                native_account: Some(id.into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             });
         }
         let policy = aam_protocol::Policy {
@@ -6072,7 +6371,7 @@ mod tests {
         let now = now_ms();
         h.bridge.state().gateways.push(Gateway {
             provider: "openai".into(), identity: "openai-apikey:key-o".into(), email: String::new(), org: String::new(),
-            native_account: Some("key-o".into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("key-o".into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         });
         let key = Account { provider: "openai".into(), ..api_account("key-o", Some(0.0), now) };
         let view = |openai: bool, expires_at: i64| -> Vec<(bool, bool)> {
@@ -6106,7 +6405,7 @@ mod tests {
         for (identity, models) in [("email:pro@example.test|org:p", None), ("email:free@example.test|org:f", Some(free))] {
             h.bridge.state().gateways.push(Gateway {
                 provider: "openai-codex".into(), identity: identity.into(), email: String::new(), org: String::new(),
-                native_account: None, api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models,
+                native_account: None, api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models,
             });
         }
         let enabled = |model: &str| -> Vec<bool> {
@@ -6128,7 +6427,7 @@ mod tests {
             crate::store::save_account(&h.bridge.service.lock().unwrap().connection, &account).unwrap();
             h.bridge.state().gateways.push(Gateway {
                 provider: "openai".into(), identity: format!("openai-apikey:{id}"), email: String::new(), org: String::new(),
-                native_account: Some(id.into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             });
         }
         let until = api_key::next_period_start(now);
@@ -6263,7 +6562,7 @@ mod tests {
             let refresh = post(h.native, "/native/api-c/v1/credential/1/refresh", &h.native_token, "");
             let gateway = Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key), email: String::new(), org: String::new(),
-                native_account: Some("api-c".into()), api_credit: true, native_port: 1, port: 4998, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some("api-c".into()), api_credit: true, native_port: 1, hub: None, port: 4998, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let spawned = spawn_gateway(&h.bridge.paths, &gateway, &BTreeSet::new());
             std::env::remove_var(name);
@@ -6335,7 +6634,7 @@ mod tests {
         let identity = aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key);
         h.bridge.state().gateways.push(Gateway {
             provider: "anthropic".into(), identity: identity.clone(), email: String::new(), org: String::new(),
-            native_account: Some("api-2".into()), api_credit: true, native_port: 1, port: 4999, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("api-2".into()), api_credit: true, native_port: 1, hub: None, port: 4999, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         });
         let gateway_key = format!("anthropic|{identity}");
         assert_eq!(h.bridge.api_account_id(&gateway_key).as_deref(), Some("api-2"));

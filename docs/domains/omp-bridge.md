@@ -122,6 +122,14 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - 종료 화면의 최근 15분 omp 사용 안내와 관리 CLI 세션 보호는 별개다. `PREPARED/STARTING/ACTIVE/SUSPECT/ORPHANED`는 사용 중지를 막고, 종료 확인 전까지 슬롯을 유지한다. UI는 사용 중지 버튼을 비활성화하고 해당 터미널 종료 또는 `앱만 종료`를 안내한다.
 - **모델 설정 점검(0.14.0):** 연결 → omp → `모델 설정 점검`은 `aam omp-bridge check-models`를 명시적으로 실행한다. `omp config get retry.modelFallback|retry.fallbackChains --json`과 `omp models --kind all --json`을 읽어 `{modelFallback,unknownSources}`를 반환한다. 역할 키(사용자 역할 포함)는 모델 id로 검사하지 않고, `provider/*`·`provider/prefix/*`는 같은 공급자의 id 접두어로 검사한다. 누락 모델을 나열하고 자동 fallback이 꺼진 경우에도 시작 경고가 날 수 있음을 안내한다. 대상 fallback 배열·역할에 배정한 모델까지 검증하는 기능은 아니며, 카탈로그가 비거나 조회에 실패하면 `OMP_MODELS_UNAVAILABLE`로 알린다. 기존 5초 상태 폴링에는 모델 조회를 추가하지 않으며 인증·설정·실행 중인 서비스는 변경하지 않는다.
 
+### 기기 허브 연결 (0.32.0, [hub](hub.md), [스펙](../specs/2026-11-30-linux-and-device-hub.md))
+- 허브 기기: RPC `hub.accounts`(`bridge::hub_accounts_or_empty`)가 `{nativePort, accounts:[{id,provider,identityKey,accountKey}]}`를 돌려준다. 목록은 내부 listener가 access token을 내주는 공식 CLI 계정(`native_sources`)뿐이다. API 키 계정(`api_sources`)은 넣지 않고, 브릿지가 꺼져 있거나 내부 listener가 없으면 `nativePort: 0`·빈 목록이다. `aam-hub`만 이 RPC를 쓴다.
+- 다른 기기: `AAM_HOME/hub-client.json`(`aam hub join`이 쓴다)이 있으면 sync마다 `GET <허브>/hub/v1/accounts`를 기기 키로 조회해, 이 기기에 없는 `(공급자, identity)`만 gateway로 더한다. 이 기기의 omp broker 로그인과 공식 CLI 프로필이 항상 먼저다(`Origin::{Broker,Native,Hub}`). 허브 gateway의 broker는 `<허브>/hub/v1/native/<계정 ID>`이고 broker 토큰은 기기 키다(`gateway_broker`). 허브 주소·기기 ID·계정이 바뀌면 그 gateway를 다시 띄운다.
+- 허브 주소는 `http://<IP>:<포트>`만 받는다(호스트 이름·https·경로 거절). 전송 암호화는 Tailscale이 맡는다. 기기 키에 제어 문자가 있으면 쓰지 않는다.
+- 실패: 허브에 닿지 못하거나 응답 형식이 틀리면 마지막으로 받은 목록으로 떠 있는 gateway를 유지하고 `bridge.status.error`에 알린다(형식이 틀린 응답을 빈 목록으로 읽지 않는다). 허브가 401로 거절하면(폐기) 허브 gateway를 내리고 `HUB_DEVICE_UNAUTHORIZED`를 알린다. `hub-client.json`을 지우면 다음 sync에 내린다.
+- access token은 gateway 프로세스의 메모리에만 있다. 기기에는 허브 계정의 계정 행·사용량 관측이 없으므로 한도 여유를 모른 채 고른다(`account_view`는 빈 버킷·배정 포함으로 본다). 한도 응답을 받으면 기존 차단 규칙이 그대로 적용된다. 기기 간 합산 배정은 아직 없다.
+- `bridge.status.gateways[].source`가 로그인이 있는 곳을 알려 준다: `broker`·`native`·`api`·`hub`.
+
 ## 주의
 - gateway는 상속된 `OMP_*`/`PI_*` 환경을 지우고 계정별 전용 `PI_CODING_AGENT_DIR=<AAM_HOME>/bridge/agent/<account_key(gateway key)>`로(0.30.0: 모델 캐시 `models.db`를 계정끼리 공유하면 낮은 플랜 목록이 다른 계정을 덮어 `Unknown model`이 났다) 띄운다. 안 그러면 사용자 설정이 요청을 다시 브릿지로 돌려 루프가 된다 (`bridge.rs:1943-1956`).
 - `logs/bridge.log` 줄 형식은 데스크톱 사용량 화면이 그대로 파싱한다 (`apps/desktop/src-tauri/src/main.rs`의 `parse_usage_line`). 형식을 바꾸면 그 파서도 고친다. 줄 종류는 요청·차단·거절·포화이며, 사용량은 `->`가 있는 요청 줄만 센다.

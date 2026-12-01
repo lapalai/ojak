@@ -199,3 +199,18 @@ shim / 숨은 argv 모드 (main.rs:806-830, clap 이전 분기)
 - `aam omp-broker disconnect`는 설정 블록·소유 기록을 지운 뒤 macOS에서 LaunchAgent `ai.aam.omp-broker`를 내리고 plist와 `omp-broker-agent.json`을 지운다(`retire_agent`). `ensure_broker`와 같은 소유 판정(`agent_disposition`: 앱이 만드는 plist와 같거나 소유 기록 digest와 같을 때만 앱 소유)을 쓴다. 앱 소유가 아니거나 바뀐 plist, symlink는 그대로 두고 stderr로 알린다. 설정이 이미 풀려 있어도 앱이 만든 agent가 남았으면 정리한다. Windows는 서비스가 감독 기록을 따라가므로 바꾸지 않았다.
 - `aam omp-bridge disconnect`는 브릿지를 끈 뒤 broker snapshot에서 `ojak-*`·이전 `aam-*` 공급자 로그인의 id만 골라 `POST /v1/credential/<id>/disable`(cause `disconnected from Ojak`)로 끈다(`ojak_login_ids`, `disable_ojak_logins`). 원래 공급자 로그인은 건드리지 않고, broker에 닿지 않거나 일부 실패하면 경고만 하고 해제는 계속한다. `aam deactivate`는 이 단계를 broker 해제보다 먼저 실행한다.
 - `aam deactivate` 결과 보고는 등록한 API 키가 시스템 보안 저장소에 남는다는 것과 `aam account api-key remove <계정>`으로 지우는 방법을 마지막에 안내한다.
+
+### 기기 허브
+
+`crates/launcher/src/hub.rs`. 허브(항상 켜 둔 기기의 `aam-hub`)에 로그인된 구독 계정을 이 기기에서 받아 쓰도록 등록하는 기기 쪽 명령이다. 설계는 `docs/specs/2026-11-30-linux-and-device-hub.md`.
+
+- `aam hub join <URL> <CODE> [--name <이름>]`: 허브에서 `aam-hub pair`로 받은 1회용 코드로 등록한다. URL은 `http://<IP 주소>:<포트>`만 받는다(호스트 이름·https·경로·계정 정보 거절). 코드는 대시 유무·대소문자 상관없이 정규화해 보낸다. 이름 기본값은 호스트 이름(60자까지). 이미 `hub-client.json`이 있으면 `aam hub leave` 먼저 안내하고 멈춘다. `GET /hub/v1/healthz`로 닿는지 먼저 보고(안 닿으면 Tailscale 안내), `POST /hub/v1/pair`로 등록한다. `HUB_PAIR_REJECTED`·`HUB_PAIR_LOCKED`는 쉬운 말로 안내한다.
+- `aam hub leave`: `hub-client.json`을 지운다(없어도 성공). 허브 계정은 서비스 동기화 주기(1분쯤) 안에 멈춘다. **허브에 등록된 기기 키는 그대로 유효**하므로 출력하는 기기 ID로 허브에서 `aam-hub revoke <ID>`를 해야 한다.
+- `aam hub status [--json]`: 연결 여부, 허브 주소, 기기 ID, 등록 시각(UTC), `healthz` 도달 여부, `GET /hub/v1/accounts`의 공급자별 계정 수를 보여 준다. 401이면 "폐기됐다"고 알린다.
+
+쓰는 파일: `AAM_HOME/hub-client.json` = `{"version":1,"url","deviceId","token","joinedAt"}`. 이 파일이 있으면 서비스 브릿지가 허브 연결을 켠다.
+
+보안:
+- 파일은 임시 파일에 현재 사용자 전용(Unix 0600, Windows 소유자 전용 ACL)으로 쓴 뒤 이름을 바꿔 넣는다. Linux 키링 저장은 나중 단계이며 지금은 이 파일이 기기 키의 유일한 저장소다.
+- 기기 키·페어링 코드는 출력·오류·`--json`에 넣지 않는다(기기 ID만 표시). HTTP는 프록시 환경 변수와 리다이렉트를 쓰지 않고, 연결 5초·전체 15초·응답 64 KiB로 제한한다. 전송 암호화는 Tailscale(WireGuard)이 맡는다.
+- `leave`는 허브 쪽 폐기가 아니다. 이미 받은 access token은 만료까지 유효하다.

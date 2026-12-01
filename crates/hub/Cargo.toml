@@ -1,0 +1,22 @@
+[package]
+name = "aam-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "aam-hub"
+path = "src/main.rs"
+
+[dependencies]
+aam-protocol = { path = "../protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+libc.workspace = true
+clap = { version = "4.5", features = ["derive"] }

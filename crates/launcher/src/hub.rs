@@ -1,0 +1,654 @@
+//! `aam hub join|leave|status`: 이 기기를 다른 기기(허브)의 구독 로그인에 연결해요.
+//!
+//! 기기는 한 번만 1회용 코드로 등록하고, 이후 `aam-service` 브릿지가 `hub-client.json`의 기기 키로
+//! 허브에서 만료가 짧은 access token만 받아요. refresh token과 API 키는 허브 밖으로 나오지 않아요.
+//!
+//! 안전 규칙:
+//! - 허브 주소는 `http://<IP 주소>:<포트>`만 받아요. 호스트 이름, https, 경로는 거절해요(Tailscale 주소를 직접 써요).
+//! - 기기 키와 페어링 코드는 화면·오류·로그에 쓰지 않아요. 기기는 `deviceId`로만 가리켜요.
+//! - `hub-client.json`은 임시 파일에 현재 사용자 전용으로 쓴 뒤 바꿔치기해요. 이미 있으면 덮어쓰지 않아요.
+//! - 프록시 환경 변수는 쓰지 않고 리다이렉트는 따라가지 않아요. 응답은 64 KiB까지만 읽어요.
+
+use aam_protocol::{secure, ApiError, Paths};
+use reqwest::{blocking::Client, redirect::Policy};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const CLIENT_FILE: &str = "hub-client.json";
+const RESPONSE_LIMIT: u64 = 64 * 1024;
+const NAME_LIMIT: usize = 60;
+const CODE_LENGTH: usize = 10;
+
+fn error(code: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(code, message)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct HubClient {
+    version: u32,
+    url: String,
+    device_id: String,
+    token: String,
+    joined_at: u64,
+}
+
+fn client_path(paths: &Paths) -> PathBuf {
+    paths.home.join(CLIENT_FILE)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+// ---- 순수 helper ----
+
+/// `http://<IP>:<포트>`만 받아 정규화한 주소를 돌려줘요. 호스트 이름·https·경로·계정 정보·질의는 거절해요.
+fn validate_url(input: &str) -> Result<String, ApiError> {
+    let invalid = || {
+        error(
+            "HUB_URL_INVALID",
+            "허브 주소는 http://100.x.x.x:4030 처럼 IP 주소와 포트를 그대로 적어 주세요. 호스트 이름, https, 경로는 쓸 수 없어요.",
+        )
+    };
+    let rest = input.trim().strip_prefix("http://").ok_or_else(invalid)?;
+    if rest.contains(['/', '?', '#', '@', '%']) || rest.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let address: SocketAddr = rest.parse().map_err(|_| invalid())?;
+    if address.port() == 0 || address.ip().is_unspecified() {
+        return Err(invalid());
+    }
+    Ok(format!("http://{address}"))
+}
+
+/// 페어링 코드에서 구분선·공백을 빼고 대문자로 맞춰요. 영문·숫자 10자가 아니면 거절해요.
+fn normalize_code(input: &str) -> Result<String, ApiError> {
+    let code: String = input.chars().filter(|ch| !ch.is_whitespace() && *ch != '-').collect::<String>().to_ascii_uppercase();
+    if code.len() != CODE_LENGTH || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return Err(error("HUB_CODE_INVALID", "코드는 영문·숫자 10자예요. 허브에서 받은 코드를 그대로 적어 주세요(예: ABCDE-FGHJK)."));
+    }
+    Ok(code)
+}
+
+/// 기기 이름은 1~60자, 제어 문자 없이. 앞뒤 공백은 지워요.
+fn validate_name(input: &str) -> Result<String, ApiError> {
+    let name = input.trim();
+    if name.is_empty() || name.chars().count() > NAME_LIMIT || name.chars().any(char::is_control) {
+        return Err(error("HUB_NAME_INVALID", "기기 이름은 제어 문자 없이 1자에서 60자 사이여야 해요."));
+    }
+    Ok(name.to_string())
+}
+
+fn truncate_name(raw: &str) -> String {
+    raw.trim().chars().filter(|ch| !ch.is_control()).take(NAME_LIMIT).collect()
+}
+
+#[cfg(unix)]
+fn raw_hostname() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: 버퍼 길이를 그대로 넘기고, 마지막 칸은 항상 0으로 끝내요.
+    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) };
+    if status != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+#[cfg(not(unix))]
+fn raw_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+fn default_name() -> String {
+    let name = raw_hostname().map(|raw| truncate_name(&raw)).unwrap_or_default();
+    if name.is_empty() {
+        "device".into()
+    } else {
+        name
+    }
+}
+
+fn is_device_id(value: &str) -> bool {
+    value.len() == 8 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// 헤더에 넣어도 안전한 기기 키인지(64자 이하 안전한 문자만). 값은 오류에 쓰지 않아요.
+fn is_device_key(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.~+/=".contains(ch))
+}
+
+/// epoch 밀리초를 `YYYY-MM-DD HH:MM UTC`로 바꿔요(표준 시간대 정보를 따로 읽지 않아요).
+fn format_time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let days = (seconds / 86_400) as i64;
+    let minutes = (seconds % 86_400) / 60;
+    // Howard Hinnant의 civil_from_days.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", minutes / 60, minutes % 60)
+}
+
+fn provider_label(provider: &str) -> &str {
+    match provider {
+        "anthropic" => "Claude",
+        "openai-codex" => "Codex",
+        other => other,
+    }
+}
+
+// ---- HTTP ----
+
+struct Reply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+    fn error_code(&self) -> Option<String> {
+        self.json()?.pointer("/error/code")?.as_str().map(str::to_string)
+    }
+}
+
+fn http_client() -> Result<Client, ApiError> {
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("aam-launcher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| error("HUB_CLIENT_FAILED", "허브 연결을 준비하지 못했어요."))
+}
+
+fn unreachable_error() -> ApiError {
+    error("HUB_UNREACHABLE", "허브에 닿지 못했어요. 이 기기와 허브 모두 Tailscale이 켜져 있는지, 주소와 포트가 맞는지 확인해 주세요.")
+}
+
+/// 본문은 64 KiB까지만 읽고, 넘으면 응답이 아닌 것으로 봐요.
+fn send(client: &Client, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Reply, ApiError> {
+    let mut request = if body.is_some() { client.post(url) } else { client.get(url) };
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.header("Content-Type", "application/json").body(body.to_string());
+    }
+    let response = request.send().map_err(|_| unreachable_error())?;
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    response
+        .take(RESPONSE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error("HUB_RESPONSE_INVALID", "허브 응답을 끝까지 읽지 못했어요."))?;
+    if bytes.len() as u64 > RESPONSE_LIMIT {
+        return Err(error("HUB_RESPONSE_INVALID", "허브 응답이 너무 커요. 허브 주소가 맞는지 확인해 주세요."));
+    }
+    Ok(Reply { status, body: bytes })
+}
+
+fn healthz(client: &Client, url: &str) -> Result<(), ApiError> {
+    let reply = send(client, &format!("{url}/hub/v1/healthz"), None, None)?;
+    let ok = reply.status == 200 && reply.json().and_then(|value| value.get("ok").and_then(Value::as_bool)) == Some(true);
+    if ok {
+        Ok(())
+    } else {
+        Err(error("HUB_RESPONSE_INVALID", "이 주소는 Ojak 허브가 아닌 것 같아요. 주소와 포트를 확인해 주세요."))
+    }
+}
+
+// ---- 파일 ----
+
+fn read_client(paths: &Paths) -> Result<Option<HubClient>, ApiError> {
+    let path = client_path(paths);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(error("HUB_CLIENT_UNREADABLE", "hub-client.json을 읽지 못했어요.")),
+    };
+    let client: HubClient = serde_json::from_str(&text)
+        .map_err(|_| error("HUB_CLIENT_UNREADABLE", "hub-client.json 형식이 맞지 않아요. aam hub leave로 지우고 다시 등록해 주세요."))?;
+    if client.version != 1 || validate_url(&client.url).is_err() || !is_device_id(&client.device_id) || !is_device_key(&client.token) {
+        return Err(error("HUB_CLIENT_UNREADABLE", "hub-client.json 내용이 맞지 않아요. aam hub leave로 지우고 다시 등록해 주세요."));
+    }
+    Ok(Some(client))
+}
+
+/// 임시 파일(사용자 전용) → 쓰기 → 동기화 → 이름 바꾸기. 이미 있으면 덮어쓰지 않도록 호출 전에 확인해요.
+fn write_client(paths: &Paths, client: &HubClient) -> Result<(), ApiError> {
+    let failed = || error("HUB_CLIENT_WRITE_FAILED", "hub-client.json을 쓰지 못했어요. 앱 폴더 권한을 확인해 주세요.");
+    secure::restrict_dir(&paths.home).map_err(|_| failed())?;
+    let path = client_path(paths);
+    let temporary = paths.home.join(format!(".{CLIENT_FILE}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut bytes = serde_json::to_vec_pretty(client).map_err(|_| failed())?;
+    bytes.push(b'\n');
+    let written = (|| -> std::io::Result<()> {
+        let mut file = secure::private_options(fs::OpenOptions::new().write(true).create_new(true)).open(&temporary)?;
+        secure::restrict_file(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(failed());
+    }
+    Ok(())
+}
+
+// ---- 명령 ----
+
+pub(crate) fn join(paths: &Paths, url: &str, code: &str, name: Option<&str>) -> Result<(), ApiError> {
+    let url = validate_url(url)?;
+    let code = normalize_code(code)?;
+    let name = match name {
+        Some(name) => validate_name(name)?,
+        None => default_name(),
+    };
+    if client_path(paths).exists() {
+        return Err(error("HUB_ALREADY_JOINED", "이미 허브에 연결돼 있어요. 다른 허브에 등록하려면 먼저 aam hub leave를 실행해 주세요."));
+    }
+    let client = http_client()?;
+    healthz(&client, &url)?;
+    let reply = send(&client, &format!("{url}/hub/v1/pair"), None, Some(&json!({"code": code, "name": name})))?;
+    match (reply.status, reply.error_code().as_deref()) {
+        (200, _) => {}
+        (_, Some("HUB_PAIR_REJECTED")) => {
+            return Err(error("HUB_PAIR_REJECTED", "코드가 맞지 않거나 이미 썼거나 10분이 지났어요. 허브에서 새 코드를 만들어 다시 시도해 주세요."))
+        }
+        (_, Some("HUB_PAIR_LOCKED")) => {
+            return Err(error("HUB_PAIR_LOCKED", "틀린 시도가 너무 많아 잠시 막혔어요. 10분쯤 뒤에 허브에서 새 코드를 만들어 다시 시도해 주세요."))
+        }
+        _ => return Err(error("HUB_PAIR_FAILED", "허브가 등록을 받아들이지 않았어요. 허브 상태를 확인해 주세요.")),
+    }
+    let body = reply.json().unwrap_or(Value::Null);
+    let device_id = body.get("deviceId").and_then(Value::as_str).unwrap_or_default();
+    let token = body.get("token").and_then(Value::as_str).unwrap_or_default();
+    if !is_device_id(device_id) || !is_device_key(token) {
+        return Err(error("HUB_RESPONSE_INVALID", "허브 응답 형식이 맞지 않아요. 허브와 이 기기의 Ojak 버전을 확인해 주세요."));
+    }
+    let record = HubClient { version: 1, url: url.clone(), device_id: device_id.to_string(), token: token.to_string(), joined_at: now_ms() };
+    write_client(paths, &record)?;
+    println!("허브 {url}에 기기 {} 로 등록했어요. 계정은 1분쯤 안에 omp에 나타나요.", record.device_id);
+    Ok(())
+}
+
+pub(crate) fn leave(paths: &Paths) -> Result<(), ApiError> {
+    let known = read_client(paths).ok().flatten();
+    match fs::remove_file(client_path(paths)) {
+        Ok(()) => {}
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
+            println!("허브에 연결돼 있지 않아요.");
+            return Ok(());
+        }
+        Err(_) => return Err(error("HUB_CLIENT_WRITE_FAILED", "hub-client.json을 지우지 못했어요. 앱 폴더 권한을 확인해 주세요.")),
+    }
+    println!("이 기기의 허브 연결을 지웠어요. 허브 계정은 1분쯤 안에 멈춰요.");
+    match known {
+        Some(client) => println!("허브에서도 이 기기를 폐기해 주세요: aam-hub revoke {}", client.device_id),
+        None => println!("허브에서도 이 기기를 폐기해 주세요: aam-hub devices로 기기 ID를 찾아 aam-hub revoke <ID>를 실행해요."),
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct StatusReport {
+    joined: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    joined_at: Option<u64>,
+    reachable: bool,
+    /// 허브가 이 기기 키를 거절했는지(폐기됨).
+    revoked: bool,
+    /// 공급자별 허브 계정 수. 허브에 닿지 못했거나 폐기된 경우 `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts: Option<BTreeMap<String, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn count_by_provider(body: &Value) -> Option<BTreeMap<String, u64>> {
+    let mut counts = BTreeMap::new();
+    for account in body.get("accounts")?.as_array()? {
+        let provider = account.get("provider").and_then(Value::as_str)?;
+        *counts.entry(provider.to_string()).or_insert(0) += 1;
+    }
+    Some(counts)
+}
+
+fn format_status(report: &StatusReport) -> String {
+    if !report.joined {
+        return "허브에 연결돼 있지 않아요. 허브에서 받은 코드로 aam hub join <주소> <코드>를 실행해 주세요.".into();
+    }
+    let mut lines = vec![
+        format!("허브: {}", report.url.as_deref().unwrap_or("-")),
+        format!("기기 ID: {}", report.device_id.as_deref().unwrap_or("-")),
+    ];
+    if let Some(joined) = report.joined_at {
+        lines.push(format!("등록한 때: {}", format_time(joined)));
+    }
+    lines.push(format!("허브 연결: {}", if report.reachable { "닿아요" } else { "닿지 않아요" }));
+    if report.revoked {
+        lines.push("이 기기는 허브에서 폐기됐어요. aam hub leave 뒤 허브에서 새 코드를 받아 다시 등록해 주세요.".into());
+    } else if let Some(accounts) = &report.accounts {
+        let total: u64 = accounts.values().sum();
+        if total == 0 {
+            lines.push("허브 계정: 0개".into());
+        } else {
+            let parts: Vec<String> = accounts.iter().map(|(provider, count)| format!("{} {count}개", provider_label(provider))).collect();
+            lines.push(format!("허브 계정: {total}개 ({})", parts.join(", ")));
+        }
+    }
+    if let Some(message) = &report.error {
+        lines.push(message.clone());
+    }
+    lines.join("\n")
+}
+
+fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
+    let Some(record) = read_client(paths)? else {
+        return Ok(StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, error: None });
+    };
+    let mut report = StatusReport {
+        joined: true,
+        url: Some(record.url.clone()),
+        device_id: Some(record.device_id.clone()),
+        joined_at: Some(record.joined_at),
+        reachable: false,
+        revoked: false,
+        accounts: None,
+        error: None,
+    };
+    let client = http_client()?;
+    if healthz(&client, &record.url).is_err() {
+        report.error = Some(unreachable_error().message);
+        return Ok(report);
+    }
+    report.reachable = true;
+    match send(&client, &format!("{}/hub/v1/accounts", record.url), Some(&record.token), None) {
+        Ok(reply) if reply.status == 200 => match reply.json().as_ref().and_then(count_by_provider) {
+            Some(counts) => report.accounts = Some(counts),
+            None => report.error = Some("허브 계정 목록 형식이 맞지 않아요.".into()),
+        },
+        Ok(reply) if reply.status == 401 => report.revoked = true,
+        Ok(_) => report.error = Some("허브에서 계정 목록을 받지 못했어요.".into()),
+        Err(failure) => report.error = Some(failure.message),
+    }
+    Ok(report)
+}
+
+pub(crate) fn status(paths: &Paths, as_json: bool) -> Result<(), ApiError> {
+    let report = build_status(paths)?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|_| error("SERIALIZATION_FAILED", "결과를 만들지 못했어요."))?;
+        println!("{text}");
+    } else {
+        println!("{}", format_status(&report));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    fn temp_paths() -> Paths {
+        let home = std::env::temp_dir().join(format!("aam-hub-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&home).unwrap();
+        Paths { profiles: home.join("profiles"), socket: home.join("socket"), database: home.join("state.sqlite"), home }
+    }
+
+    #[test]
+    fn url_must_be_plain_http_ip_and_port() {
+        assert_eq!(validate_url("http://100.64.1.2:4030").unwrap(), "http://100.64.1.2:4030");
+        assert_eq!(validate_url("  http://[fd7a:115c:a1e0::1]:4030 ").unwrap(), "http://[fd7a:115c:a1e0::1]:4030");
+        for bad in [
+            "https://100.64.1.2:4030",
+            "http://hub.example.com:4030",
+            "http://localhost:4030",
+            "http://100.64.1.2",
+            "http://100.64.1.2:4030/",
+            "http://100.64.1.2:4030/hub",
+            "http://user@100.64.1.2:4030",
+            "http://100.64.1.2:0",
+            "http://0.0.0.0:4030",
+            "100.64.1.2:4030",
+            "http://100.64.1.2:4030?x=1",
+            "",
+        ] {
+            assert_eq!(validate_url(bad).unwrap_err().code, "HUB_URL_INVALID", "{bad}");
+        }
+    }
+
+    #[test]
+    fn code_is_normalised() {
+        assert_eq!(normalize_code("abcde-fghjk").unwrap(), "ABCDEFGHJK");
+        assert_eq!(normalize_code(" ABCDEFGHJK ").unwrap(), "ABCDEFGHJK");
+        assert_eq!(normalize_code("aBcDe - 2345K").unwrap(), "ABCDE2345K");
+        for bad in ["", "ABCDE", "ABCDE-FGHJK-L", "ABCDE-FGHJ!", "ABCDE-FGHJ한"] {
+            assert_eq!(normalize_code(bad).unwrap_err().code, "HUB_CODE_INVALID", "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_are_checked_and_truncated() {
+        assert_eq!(validate_name("  내 맥북 ").unwrap(), "내 맥북");
+        assert!(validate_name("").is_err());
+        assert!(validate_name("   ").is_err());
+        assert!(validate_name(&"a".repeat(61)).is_err());
+        assert!(validate_name("a\nb").is_err());
+        assert_eq!(truncate_name(&"가".repeat(80)).chars().count(), 60);
+        assert_eq!(truncate_name(" host\n"), "host");
+        assert!(!default_name().is_empty());
+        assert!(default_name().chars().count() <= 60);
+    }
+
+    #[test]
+    fn time_is_formatted_in_utc() {
+        assert_eq!(format_time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_time(1_700_000_000_000), "2023-11-14 22:13 UTC");
+        assert_eq!(format_time(951_782_400_000 + 60_000 * 61), "2000-02-29 01:01 UTC");
+    }
+
+    #[test]
+    fn status_text_never_contains_token_and_explains_states() {
+        let not_joined = StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, error: None };
+        assert!(format_status(&not_joined).contains("연결돼 있지 않아요"));
+        let mut accounts = BTreeMap::new();
+        accounts.insert("anthropic".to_string(), 2);
+        accounts.insert("openai-codex".to_string(), 1);
+        let ok = StatusReport {
+            joined: true,
+            url: Some("http://100.64.1.2:4030".into()),
+            device_id: Some("0a1b2c3d".into()),
+            joined_at: Some(0),
+            reachable: true,
+            revoked: false,
+            accounts: Some(accounts),
+            error: None,
+        };
+        let text = format_status(&ok);
+        assert!(text.contains("기기 ID: 0a1b2c3d") && text.contains("닿아요") && text.contains("3개 (Claude 2개, Codex 1개)"), "{text}");
+        let revoked = StatusReport { revoked: true, accounts: None, ..ok };
+        assert!(format_status(&revoked).contains("폐기됐어요"));
+        let value = serde_json::to_value(&revoked).unwrap();
+        assert!(value.get("token").is_none() && value["deviceId"] == "0a1b2c3d" && value["revoked"] == true);
+    }
+
+    #[test]
+    fn counts_accounts_by_provider() {
+        let body = json!({"accounts": [{"provider": "anthropic"}, {"provider": "anthropic"}, {"provider": "openai-codex"}]});
+        let counts = count_by_provider(&body).unwrap();
+        assert_eq!((counts["anthropic"], counts["openai-codex"]), (2, 1));
+        assert!(count_by_provider(&json!({"accounts": [{"id": "x"}]})).is_none());
+        assert!(count_by_provider(&json!({})).is_none());
+    }
+
+    /// 요청 하나씩 읽고 `(상태, 본문)` 응답을 돌려주는 가짜 허브. 받은 요청(헤더+본문)을 채널로 넘겨요.
+    fn fake_hub(replies: Vec<(u16, String)>) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for (status, body) in replies {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                    let done = line == "\r\n";
+                    head.push_str(&line);
+                    if done {
+                        break;
+                    }
+                }
+                let mut payload = vec![0u8; length];
+                reader.read_exact(&mut payload).unwrap();
+                head.push_str(&String::from_utf8_lossy(&payload));
+                let _ = sender.send(head);
+                let mut stream = stream;
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (format!("http://{address}"), receiver)
+    }
+
+    #[test]
+    fn join_writes_private_file_and_never_prints_secrets() {
+        let paths = temp_paths();
+        let key = "ab".repeat(32);
+        let (url, requests) = fake_hub(vec![
+            (200, r#"{"ok":true,"version":"1"}"#.into()),
+            (200, format!(r#"{{"deviceId":"0a1b2c3d","token":"{key}"}}"#)),
+        ]);
+        join(&paths, &url, "abcde-fghjk", Some("테스트 기기")).unwrap();
+        let health = requests.recv().unwrap();
+        assert!(health.starts_with("GET /hub/v1/healthz "), "{health}");
+        let pair = requests.recv().unwrap();
+        assert!(pair.starts_with("POST /hub/v1/pair "), "{pair}");
+        assert!(pair.contains(r#""code":"ABCDEFGHJK""#) && pair.contains("테스트 기기"), "{pair}");
+        let record = read_client(&paths).unwrap().unwrap();
+        assert_eq!((record.device_id.as_str(), record.token.as_str(), record.url.as_str()), ("0a1b2c3d", key.as_str(), url.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(client_path(&paths)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&paths.home).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty());
+        // 이미 연결돼 있으면 서버에 묻기 전에 거절한다.
+        assert_eq!(join(&paths, &url, "ABCDEFGHJK", None).unwrap_err().code, "HUB_ALREADY_JOINED");
+        leave(&paths).unwrap();
+        assert!(!client_path(&paths).exists());
+        leave(&paths).unwrap();
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn join_maps_rejections_and_leaves_no_file() {
+        for (body, code) in [
+            (r#"{"error":{"code":"HUB_PAIR_REJECTED","message":"x"}}"#, "HUB_PAIR_REJECTED"),
+            (r#"{"error":{"code":"HUB_PAIR_LOCKED","message":"x"}}"#, "HUB_PAIR_LOCKED"),
+            (r#"{"error":{"code":"OTHER","message":"x"}}"#, "HUB_PAIR_FAILED"),
+        ] {
+            let paths = temp_paths();
+            let status = if code == "HUB_PAIR_LOCKED" { 429 } else { 403 };
+            let (url, _requests) = fake_hub(vec![(200, r#"{"ok":true}"#.into()), (status, body.into())]);
+            let failure = join(&paths, &url, "ABCDEFGHJK", Some("n")).unwrap_err();
+            assert_eq!(failure.code, code);
+            assert!(!client_path(&paths).exists());
+            let _ = fs::remove_dir_all(&paths.home);
+        }
+    }
+
+    #[test]
+    fn join_rejects_bad_pair_response_and_unreachable_hub() {
+        let paths = temp_paths();
+        let (url, _requests) = fake_hub(vec![(200, r#"{"ok":true}"#.into()), (200, r#"{"deviceId":"zz","token":"t"}"#.into())]);
+        assert_eq!(join(&paths, &url, "ABCDEFGHJK", Some("n")).unwrap_err().code, "HUB_RESPONSE_INVALID");
+        assert!(!client_path(&paths).exists());
+        // 아무도 듣지 않는 포트.
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        assert_eq!(join(&paths, &format!("http://{closed}"), "ABCDEFGHJK", Some("n")).unwrap_err().code, "HUB_UNREACHABLE");
+        // 허브가 아닌 서버.
+        let (other, _requests) = fake_hub(vec![(200, "<html>".into())]);
+        assert_eq!(join(&paths, &other, "ABCDEFGHJK", Some("n")).unwrap_err().code, "HUB_RESPONSE_INVALID");
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn status_reports_accounts_and_revocation_without_token() {
+        let paths = temp_paths();
+        let key = "cd".repeat(32);
+        let (url, requests) = fake_hub(vec![
+            (200, r#"{"ok":true}"#.into()),
+            (200, r#"{"accounts":[{"provider":"anthropic"},{"provider":"openai-codex"}]}"#.into()),
+            (200, r#"{"ok":true}"#.into()),
+            (401, r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED","message":"x"}}"#.into()),
+        ]);
+        write_client(&paths, &HubClient { version: 1, url: url.clone(), device_id: "0a1b2c3d".into(), token: key.clone(), joined_at: 0 }).unwrap();
+        let report = build_status(&paths).unwrap();
+        assert!(report.reachable && !report.revoked);
+        assert_eq!(report.accounts.as_ref().unwrap().len(), 2);
+        let _health = requests.recv().unwrap();
+        let accounts = requests.recv().unwrap();
+        assert!(accounts.starts_with("GET /hub/v1/accounts ") && accounts.contains(&format!("Bearer {key}")), "{accounts}");
+        let json_text = serde_json::to_string(&report).unwrap();
+        assert!(!json_text.contains(&key) && !format_status(&report).contains(&key));
+        let revoked = build_status(&paths).unwrap();
+        assert!(revoked.reachable && revoked.revoked && revoked.accounts.is_none());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn status_without_file_is_not_joined_and_corrupt_file_is_reported() {
+        let paths = temp_paths();
+        assert!(!build_status(&paths).unwrap().joined);
+        fs::write(client_path(&paths), "{not json").unwrap();
+        assert_eq!(build_status(&paths).unwrap_err().code, "HUB_CLIENT_UNREADABLE");
+        // 깨진 파일도 leave로 지울 수 있다.
+        leave(&paths).unwrap();
+        assert!(!client_path(&paths).exists());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+}

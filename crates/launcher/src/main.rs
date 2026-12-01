@@ -1,3 +1,4 @@
+mod hub;
 mod deactivate;
 mod omp_observer;
 #[cfg(windows)]
@@ -90,6 +91,11 @@ enum Action {
     OmpBridge {
         #[command(subcommand)]
         action: OmpBridgeAction,
+    },
+    #[command(about = "다른 기기(허브)에 로그인된 구독 계정을 이 기기에서 받아 써요.")]
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
     },
     #[command(about = "omp에서 계정 사용량만 읽는 확장을 설치하거나 제거해요.")]
     OmpObserver {
@@ -282,6 +288,26 @@ enum OmpBridgeAction {
         check: bool,
         #[arg(long, help = "이미 최신이어도 다시 설치해요. 서비스 버전 확인은 생략하지 않아요.")]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubAction {
+    #[command(about = "허브에서 받은 1회용 코드로 이 기기를 등록해요. 허브 주소는 http://IP주소:포트 형식이에요.")]
+    Join {
+        #[arg(help = "허브 주소(예: http://100.64.1.2:4030)")]
+        url: String,
+        #[arg(help = "허브에서 만든 1회용 코드(예: ABCDE-FGHJK)")]
+        code: String,
+        #[arg(long, help = "허브에 보일 기기 이름. 비우면 이 기기의 호스트 이름")]
+        name: Option<String>,
+    },
+    #[command(about = "이 기기의 허브 연결을 지워요. 허브에서의 폐기는 aam-hub revoke로 따로 해야 해요.")]
+    Leave,
+    #[command(about = "허브 연결, 닿는지, 받아 쓰는 계정 수를 보여 줘요.")]
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -766,6 +792,11 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
             OmpBridgeAction::Disconnect => print_json(&omp_bridge::disconnect(paths)?)?,
             OmpBridgeAction::CheckModels => print_json(&omp_bridge::check_models()?)?,
             OmpBridgeAction::UpdateOmp { check, force } => print_json(&omp_update::update(paths, check, force)?)?,
+        },
+        Action::Hub { action } => match action {
+            HubAction::Join { url, code, name } => hub::join(paths, &url, &code, name.as_deref())?,
+            HubAction::Leave => hub::leave(paths)?,
+            HubAction::Status { json } => hub::status(paths, json)?,
         },
         Action::OmpObserver { action } => {
             #[cfg(windows)]
