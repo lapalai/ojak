@@ -757,6 +757,11 @@ impl Service {
             "bridge.status" => value(bridge::status_or_inactive(self.bridge.get())?),
             "hub.accounts" => Ok(bridge::hub_accounts_or_empty(self.bridge.get())),
             "hub.status" => Ok(bridge::hub_status(self.bridge.get(), &self.paths)),
+            "hub.approvals" => bridge::hub_approvals_rpc(&self.paths),
+            "hub.approve" => {
+                let request: bridge::HubApprove = parse(params)?;
+                bridge::hub_approve_rpc(&self.paths, request.code())
+            }
             "hub.setAccountEnabled" => bridge::hub_set_account_enabled(self.bridge.get(), &self.paths, parse(params)?),
             "bridge.restartGateways" => match self.bridge.get() {
                 Some(bridge) => Ok(serde_json::json!({ "stopped": bridge.restart_gateways()? })),

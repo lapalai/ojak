@@ -3842,6 +3842,28 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
     })
 }
 
+/// `hub.approvals`: 이 기기가 붙은 허브에서 승인을 기다리는 새 기기(이름·시각만. 코드는 보여 주지 않는다).
+pub(crate) fn hub_approvals_rpc(paths: &Paths) -> Result<Value, ApiError> {
+    hub::hub_approvals(paths)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubApprove {
+    code: String,
+}
+
+impl HubApprove {
+    pub(crate) fn code(&self) -> &str {
+        &self.code
+    }
+}
+
+/// `hub.approve {code}`: 새 기기 화면의 6자리 코드로 승인 요청을 승인한다. 응답은 `{name}`이다.
+pub(crate) fn hub_approve_rpc(paths: &Paths, code: &str) -> Result<Value, ApiError> {
+    hub::hub_approve(paths, code)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HubSetAccountEnabled {
@@ -5066,6 +5088,56 @@ mod tests {
         // 아무도 듣지 않는 주소도 일시 장애다.
         let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
         assert!(matches!(hub_accounts(&hub_client(&format!("http://{free}"))), Err(HubFailure::Unreachable)));
+    }
+
+    #[test]
+    fn hub_approvals_and_approve_forward_to_the_hub_and_map_its_answers() {
+        let home = std::env::temp_dir().join(format!("ojak-hub-approve-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
+        // 허브에 붙어 있지 않으면 어디에도 묻지 않는다.
+        assert_eq!(hub_approvals_rpc(&paths).unwrap_err().code, "HUB_NOT_JOINED");
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap_err().code, "HUB_NOT_JOINED");
+
+        let list = r#"{"claims":[{"name":"새 맥북","createdAt":10,"expiresAt":20}]}"#;
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", list), hub_reply("200 OK", true, "", r#"{"name":"새 맥북"}"#)]);
+        write_hub_client(&home, &url);
+        assert_eq!(hub_approvals_rpc(&paths).unwrap(), json!({"claims":[{"name":"새 맥북","createdAt":10,"expiresAt":20}]}));
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap(), json!({"name":"새 맥북"}));
+        let requests: Vec<String> = served.join().unwrap().into_iter().map(|request| request.to_ascii_lowercase()).collect();
+        assert!(requests[0].starts_with("get /hub/v1/approvals http/1.1\r\n"), "{}", requests[0]);
+        assert!(requests[1].starts_with("post /hub/v1/approvals http/1.1\r\n") && requests[1].ends_with(r#"{"code":"123456"}"#), "{}", requests[1]);
+        for request in &requests {
+            for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+                assert!(request.contains(header), "{header} 없음: {request}");
+            }
+        }
+
+        let code_of = |response: String| {
+            let (url, served) = fake_hub(vec![response]);
+            write_hub_client(&home, &url);
+            let result = hub_approve_rpc(&paths, "123456");
+            served.join().unwrap();
+            result.unwrap_err().code
+        };
+        assert_eq!(code_of(hub_reply("404 Not Found", true, "", r#"{"error":{"code":"HUB_CLAIM_NOT_FOUND","message":"x"}}"#)), "HUB_CLAIM_NOT_FOUND");
+        assert_eq!(code_of(hub_reply("429 Too Many Requests", true, "", r#"{"error":{"code":"HUB_CLAIM_LOCKED","message":"x"}}"#)), "HUB_CLAIM_LOCKED");
+        assert_eq!(code_of(hub_reply("401 Unauthorized", true, "", r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED"}}"#)), "HUB_DEVICE_UNAUTHORIZED");
+        // Cloudflare Access가 만든 거절은 폐기가 아니라 Access 거절이다.
+        assert_eq!(code_of(hub_reply("403 Forbidden", false, "", "<html>")), "HUB_ACCESS_DENIED");
+        assert_eq!(code_of(hub_reply("302 Found", false, "Location: https://team.cloudflareaccess.com/login\r\n", "")), "HUB_ACCESS_DENIED");
+        assert_eq!(code_of(hub_reply("403 Forbidden", true, "", r#"{"error":{"code":"HUB_ACCESS_REQUIRED"}}"#)), "HUB_ACCESS_DENIED");
+        // 표시 없는 200과 Cloudflare 5xx는 닿지 못한 것으로 본다. 형식이 틀린 200은 응답 오류다.
+        assert_eq!(code_of(hub_reply("200 OK", false, "", r#"{"name":"x"}"#)), "HUB_UNREACHABLE");
+        assert_eq!(code_of(hub_reply("530 Origin Error", false, "", "error code: 1033")), "HUB_UNREACHABLE");
+        assert_eq!(code_of(hub_reply("200 OK", true, "", r#"{"name":1}"#)), "HUB_RESPONSE_INVALID");
+        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        write_hub_client(&home, &format!("http://{free}"));
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap_err().code, "HUB_UNREACHABLE");
+        // 6자리 숫자가 아닌 코드는 허브에 보내지 않는다.
+        assert_eq!(hub_approve_rpc(&paths, "12345").unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+        assert_eq!(hub_approve_rpc(&paths, "12345a").unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+        fs::remove_dir_all(home).unwrap();
     }
 
     /// gateway → 내부 listener(`/hub/<계정>`) → 허브. 내부 토큰으로만 들어오고, 허브로는 기기 키와 서비스 토큰이 붙어 한 번만 나간다.

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import { hubHostInfo, hubJoin, hubLeave, hubPair, hubRevoke, toApiError } from "./api";
-import type { HubDevice, HubHostInfo, HubInvite, HubShared, HubStatus } from "./api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { hubApprovals, hubApprove, hubHostApprovals, hubHostApprove, hubHostInfo, hubJoin, hubLeave, hubPair, hubRequestCancel, hubRequestStart, hubRequestStatus, hubRevoke, toApiError } from "./api";
+import type { HubClaim, HubDevice, HubHostInfo, HubInvite, HubShared, HubStatus } from "./api";
 import { ActionFeedback, Badge, Busy, Dot, ErrorMessage, Modal } from "./components";
 import { canonicalProvider, relativeTime, useAction, useWindowVisible } from "./state";
-import { hubAccountView, hubBadge, hubBanner, hubHost, inviteRemaining, maskInvite, remoteHubAccounts } from "./hub";
+import { formatApprovalCode, hubAccountView, hubBadge, hubBanner, hubHost, inviteRemaining, isApprovalCodeComplete, maskInvite, normalizeApprovalCode, normalizeHubUrl, remoteHubAccounts } from "./hub";
 import { hubAccountName, providerCountText, registeredDate } from "./connections";
 import { RowMenu } from "./RowMenu";
 import type { ApiError } from "./types";
@@ -11,6 +11,31 @@ import { t } from "./i18n";
 
 /// 화면이 보이는 동안 이 기기에 붙은 기기 목록을 10초마다 다시 읽는다. `aam-hub info`를 부르는 값싼 읽기다.
 const HOST_POLL_MS = 10_000;
+/// 연결을 요청해 둔 동안 승인됐는지 묻는 간격, 승인 대기 목록을 다시 읽는 간격.
+const REQUEST_POLL_MS = 2_000;
+const CLAIMS_POLL_MS = 5_000;
+/// 마지막으로 연결에 성공한 허브 주소. 주소는 비밀이 아니라 그대로 기억한다.
+const HUB_URL_KEY = "ojak.hubUrl";
+
+function savedHubUrl(): string {
+  try { return localStorage.getItem(HUB_URL_KEY) ?? ""; } catch { return ""; }
+}
+
+function rememberHubUrl(url: string) {
+  try { localStorage.setItem(HUB_URL_KEY, url); } catch { /* 저장이 막혀도 이번 연결에는 영향이 없다. */ }
+}
+
+/// 1초마다 지금 시각을 갱신한다. `active`가 false면 멈춘다.
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
 
 function otherAccounts(count: number): string {
   return t("hub.count.other", { count });
@@ -34,9 +59,97 @@ function HubSetupDialog({ onClose }: { onClose: () => void }) {
   </Modal>;
 }
 
-// ── 연결 전: 초대 문자열로 다른 기기의 로그인 받아 쓰기 ──
+// ── 연결 전: 승인 코드로 연결을 요청하거나, 초대 문자열로 다른 기기의 로그인 받아 쓰기 ──
 
-function HubJoinPanel({ onJoined }: { onJoined: () => Promise<void> }) {
+type RequestView =
+  | { phase: "idle" }
+  | { phase: "waiting"; requestId: string; url: string; code: string; expiresAt: number }
+  | { phase: "failed"; error: ApiError };
+
+const expiredError = (): ApiError => ({ code: "HUB_CLAIM_EXPIRED", message: t("error.code.HUB_CLAIM_EXPIRED"), retryable: true });
+
+/// 요청한 6자리 코드와 남은 시간. 시간이 다 되면 `onExpire`를 한 번 부른다.
+function RequestWaiting({ code, expiresAt, onExpire, onCancel }: { code: string; expiresAt: number; onExpire: () => void; onCancel: () => void }) {
+  const now = useNow(true);
+  const left = inviteRemaining(expiresAt, now);
+  useEffect(() => { if (left.expired) onExpire(); }, [left.expired, onExpire]);
+  return <div className="conn-request" role="status">
+    <span className="field-help">{t("hub.request.waiting")}</span>
+    <div className="conn-code" aria-label={t("hub.request.codeLabel")}>{formatApprovalCode(code)}</div>
+    <span className="field-help">{t("hub.request.remaining", { minutes: left.minutes, seconds: left.seconds })}</span>
+    <p className="body-copy">{t("hub.request.instruction")}</p>
+    <div className="row-actions"><button type="button" className="button" onClick={onCancel}>{t("common.cancel")}</button></div>
+  </div>;
+}
+
+/// 허브 주소를 넣고 연결을 요청한다. 코드는 `aam hub request --json` 자식 프로세스가 만들고, 승인되면 그 프로세스가 연결을 저장한 뒤 끝난다.
+function HubRequestForm({ onJoined }: { onJoined: (message?: string) => Promise<void> }) {
+  const [url, setUrl] = useState(savedHubUrl);
+  const [view, setView] = useState<RequestView>({ phase: "idle" });
+  const start = useAction();
+  const activeId = useRef<string | null>(null);
+  const joinedRef = useRef(onJoined);
+  joinedRef.current = onJoined;
+  const normalized = normalizeHubUrl(url);
+  const waitingId = view.phase === "waiting" ? view.requestId : null;
+  const waitingUrl = view.phase === "waiting" ? view.url : "";
+  const cancelActive = useCallback(() => {
+    const id = activeId.current;
+    activeId.current = null;
+    if (id) void hubRequestCancel(id).catch(() => undefined);
+  }, []);
+  // 화면을 떠나면 진행 중인 요청을 취소한다.
+  useEffect(() => cancelActive, [cancelActive]);
+  useEffect(() => {
+    if (waitingId === null) return;
+    let stopped = false;
+    let busy = false;
+    const finish = (next: RequestView) => { stopped = true; activeId.current = null; setView(next); };
+    const tick = async () => {
+      if (busy || stopped) return;
+      busy = true;
+      try {
+        const status = await hubRequestStatus(waitingId);
+        if (stopped) return;
+        if (status.state === "joined") {
+          finish({ phase: "idle" });
+          rememberHubUrl(waitingUrl);
+          await joinedRef.current(t("hub.request.joined"));
+        } else if (status.state === "failed") {
+          finish({ phase: "failed", error: status.error ?? expiredError() });
+        }
+      } catch (error) {
+        if (!stopped) finish({ phase: "failed", error: toApiError(error) });
+      } finally { busy = false; }
+    };
+    const timer = window.setInterval(() => { void tick(); }, REQUEST_POLL_MS);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [waitingId, waitingUrl]);
+  const submit = () => {
+    if (start.pending) return;
+    if (!normalized) { setView({ phase: "failed", error: { code: "HUB_URL_INVALID", message: t("error.code.HUB_URL_INVALID"), retryable: false } }); return; }
+    setView({ phase: "idle" });
+    void start.run(async () => {
+      const request = await hubRequestStart(normalized);
+      activeId.current = request.requestId;
+      setView({ phase: "waiting", requestId: request.requestId, url: normalized, code: request.code, expiresAt: request.expiresAt });
+    });
+  };
+  const expire = useCallback(() => { cancelActive(); setView({ phase: "failed", error: expiredError() }); }, [cancelActive]);
+  const cancel = useCallback(() => { cancelActive(); setView({ phase: "idle" }); }, [cancelActive]);
+  if (view.phase === "waiting") return <RequestWaiting code={view.code} expiresAt={view.expiresAt} onExpire={expire} onCancel={cancel} />;
+  return <>
+    <p className="field-help conn-pad">{t("hub.request.intro")}</p>
+    <form className="conn-invite" onSubmit={event => { event.preventDefault(); submit(); }}>
+      <input type="text" value={url} onChange={event => { setUrl(event.target.value); if (view.phase === "failed") setView({ phase: "idle" }); }} aria-label={t("hub.request.urlLabel")} placeholder={t("hub.request.urlPlaceholder")}
+        autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} disabled={start.pending} />
+      <button type="submit" className="button primary" disabled={!url.trim() || start.pending}>{start.pending ? <Busy label={t("common.connecting")} /> : t(view.phase === "failed" ? "hub.request.retry" : "hub.request.submit")}</button>
+    </form>
+    <ActionFeedback error={view.phase === "failed" ? view.error : start.error} message={null} />
+  </>;
+}
+
+function HubJoinPanel({ onJoined }: { onJoined: (message?: string) => Promise<void> }) {
   const [invite, setInvite] = useState("");
   const action = useAction();
   const value = invite.trim();
@@ -49,17 +162,75 @@ function HubJoinPanel({ onJoined }: { onJoined: () => Promise<void> }) {
   };
   return <div className="panel">
     <header><h2>{t("hub.join.title")}</h2><Badge>{t("hub.join.badge")}</Badge></header>
-    <ol className="conn-steps">
-      <li>{t("hub.join.step1")}</li>
-      <li>{t("hub.join.step2")}</li>
-    </ol>
-    <form className="conn-invite" onSubmit={event => { event.preventDefault(); submit(); }}>
-      <input type="password" value={invite} onChange={event => setInvite(event.target.value)} aria-label={t("hub.join.label")} placeholder={t("hub.join.placeholder")}
-        autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} disabled={action.pending} />
-      <button type="submit" className="button primary" disabled={!value || action.pending}>{action.pending ? <Busy label={t("common.connecting")} /> : t("hub.join.submit")}</button>
-    </form>
-    <ActionFeedback error={action.error} message={null} />
+    <HubRequestForm onJoined={onJoined} />
+    <details className="conn-fold">
+      <summary>{t("hub.join.fold")}</summary>
+      <ol className="conn-steps">
+        <li>{t("hub.join.step1")}</li>
+        <li>{t("hub.join.step2")}</li>
+      </ol>
+      <form className="conn-invite" onSubmit={event => { event.preventDefault(); submit(); }}>
+        <input type="password" value={invite} onChange={event => setInvite(event.target.value)} aria-label={t("hub.join.label")} placeholder={t("hub.join.placeholder")}
+          autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} disabled={action.pending} />
+        <button type="submit" className="button" disabled={!value || action.pending}>{action.pending ? <Busy label={t("common.connecting")} /> : t("hub.join.submit")}</button>
+      </form>
+      <ActionFeedback error={action.error} message={null} />
+    </details>
     <div className="conn-note">{t("hub.join.note")}</div>
+  </div>;
+}
+
+// ── 새 기기 승인 (붙어 있는 기기 또는 허브 기기) ──
+
+/// 새 PC 화면의 6자리 코드를 넣어 승인한다. 대기 목록에는 코드가 없고 이름·요청 시각·남은 시간만 있다. 허브 기기는 `aam-hub` CLI, 붙은 기기는 서비스 RPC로 부른다.
+function HubApprovePanel({ host, onApproved }: { host: boolean; onApproved: () => void }) {
+  const [code, setCode] = useState("");
+  const [claims, setClaims] = useState<HubClaim[] | null>(null);
+  const [claimsError, setClaimsError] = useState<ApiError | null>(null);
+  const action = useAction();
+  const visible = useWindowVisible();
+  const now = useNow(visible && (claims?.length ?? 0) > 0);
+  const load = useCallback(async () => {
+    try { setClaims((await (host ? hubHostApprovals() : hubApprovals())).claims); setClaimsError(null); } catch (error) { setClaimsError(toApiError(error)); }
+  }, [host]);
+  useEffect(() => {
+    if (!visible) return;
+    void load();
+    const timer = window.setInterval(() => { void load(); }, CLAIMS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [visible, load]);
+  const submit = () => {
+    if (!isApprovalCodeComplete(code)) return;
+    void (async () => {
+      // 코드는 성공하면 비운다. 틀렸으면 고쳐 다시 넣을 수 있게 둔다. 어디에도 저장·기록하지 않는다.
+      if (await action.run(async () => (host ? hubHostApprove(code) : hubApprove(code)), result => t("hub.approve.done", { name: result.name }))) {
+        setCode("");
+        await load();
+        onApproved();
+      }
+    })();
+  };
+  const waiting = (claims ?? []).filter(claim => claim.expiresAt > now);
+  return <div className="panel">
+    <header><h2>{t("hub.approve.title")}</h2></header>
+    <p className="field-help conn-pad">{t("hub.approve.help")}</p>
+    <form className="conn-invite" onSubmit={event => { event.preventDefault(); submit(); }}>
+      <input className="conn-code-input" type="text" inputMode="numeric" value={formatApprovalCode(code)} onChange={event => setCode(normalizeApprovalCode(event.target.value))} aria-label={t("hub.approve.label")} placeholder="000 000"
+        autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} disabled={action.pending} />
+      <button type="submit" className="button primary" disabled={!isApprovalCodeComplete(code) || action.pending}>{action.pending ? <Busy /> : t("hub.approve.submit")}</button>
+    </form>
+    <div className="conn-pad"><ActionFeedback error={action.error} message={action.message} /></div>
+    <div className="conn-group"><b>{t("hub.approve.waiting")}</b></div>
+    {claims && (waiting.length > 0 ? <ul className="conn-rows">{waiting.map(claim => {
+      const left = inviteRemaining(claim.expiresAt, now);
+      return <li key={`${claim.name}-${claim.createdAt}`} className="conn-row conn-row-plain">
+        <span className="name">{claim.name}<small>{t("hub.approve.requested", { time: relativeTime(claim.createdAt) })}</small></span><span />
+        <span className="muted">{t("hub.approve.remaining", { minutes: left.minutes, seconds: left.seconds })}</span>
+      </li>;
+    })}</ul> : <div className="empty">{t("hub.approve.none")}</div>)}
+    {!claims && !claimsError && <div className="empty"><Busy /></div>}
+    <div className="conn-pad"><ErrorMessage error={claimsError} /></div>
+    <div className="conn-note">{t("hub.approve.note")}</div>
   </div>;
 }
 
@@ -227,6 +398,11 @@ export function HubTab({ hub, hubError, shared, sharedError, online, masked, onR
   hub: HubStatus | null; hubError: ApiError | null; shared: HubShared | null; sharedError: ApiError | null; online: boolean; masked: boolean;
   onRefresh: () => Promise<void>; onShowAccounts: () => void; onShowTools: () => void;
 }) {
+  const [notice, setNotice] = useState<string | null>(null);
+  const role = hub?.role;
+  // 허브를 떠나면 이전 연결 성공 알림은 지운다.
+  useEffect(() => { if (role !== "device") setNotice(null); }, [role]);
+  const joined = useCallback(async (message?: string) => { if (message) setNotice(message); await onRefresh(); }, [onRefresh]);
   if (hub === null) {
     return <div className="panel">
       <header><h2>{t("hub.unavailable.title")}</h2></header>
@@ -236,7 +412,9 @@ export function HubTab({ hub, hubError, shared, sharedError, online, masked, onR
   }
   return <>
     {hubError && <ErrorMessage error={hubError} />}
-    {hub.role === "device" ? <HubJoinedPanel hub={hub} masked={masked} online={online} onRefresh={onRefresh} onShowTools={onShowTools} /> : <HubJoinPanel onJoined={onRefresh} />}
+    {notice && hub.role === "device" && <ActionFeedback error={null} message={notice} />}
+    {hub.role === "device" ? <HubJoinedPanel hub={hub} masked={masked} online={online} onRefresh={onRefresh} onShowTools={onShowTools} /> : <HubJoinPanel onJoined={joined} />}
+    {(hub.host || hub.role === "device") && <HubApprovePanel host={hub.host} onApproved={() => { void onRefresh(); }} />}
     {hub.host ? <HubHostPanel hub={hub} shared={shared} sharedError={sharedError} masked={masked} onShowAccounts={onShowAccounts} /> : hub.role === "none" && <HubSetupLine />}
   </>;
 }

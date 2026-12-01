@@ -3,9 +3,9 @@ use aam_protocol::{ApiError, LaunchIntent, Paths, Snapshot};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, LazyLock,
@@ -361,6 +361,7 @@ async fn kickstart_managed_service() -> Result<(), ApiError> {
 }
 
 fn relaunch(app: tauri::AppHandle) -> ! {
+    stop_hub_request_on_exit();
     QUIT_CONFIRMED.store(true, Ordering::SeqCst);
     // `restart()`는 메인 스레드에서 종료 이벤트 없이 바로 새 프로세스를 띄운다. 단일 실행 잠금을 먼저 풀어야
     // 새 프로세스가 이 프로세스를 "이미 실행 중"으로 보고 스스로 끝나지 않는다.
@@ -579,6 +580,8 @@ async fn rpc(method: String, params: Value) -> Result<Value, ApiError> {
         "hub.status",
         "hub.accounts",
         "hub.setAccountEnabled",
+        "hub.approvals",
+        "hub.approve",
     ]
     .contains(&method.as_str())
     {
@@ -1006,6 +1009,251 @@ async fn hub_revoke(device_id: String) -> Result<(), ApiError> {
     })
     .await
     .map_err(|_| ApiError::new("INTERNAL_ERROR", "기기 폐기 처리 중 오류가 발생했어요."))?
+}
+
+/// 승인 코드로 허브에 붙이는 요청(`aam hub request --json`) 하나. 동시에 하나만 두고, 자식 프로세스를 요청 ID로 들고 있는다.
+struct HubRequestSlot {
+    id: String,
+    pid: u32,
+    child: std::sync::Arc<Mutex<Child>>,
+    state: std::sync::Arc<Mutex<HubRequestState>>,
+}
+
+enum HubRequestState {
+    Pending,
+    Joined(String),
+    Failed(ApiError),
+}
+
+static HUB_REQUEST: Mutex<Option<HubRequestSlot>> = Mutex::new(None);
+/// 코드가 뜰 때까지 기다리는 최대 시간(허브 요청의 연결·응답 제한보다 길다).
+const HUB_REQUEST_START_WAIT: Duration = Duration::from_secs(25);
+/// 종료 신호를 받은 `aam`이 허브에 취소를 알리고 끝나기를 기다리는 시간.
+#[cfg(unix)]
+const HUB_REQUEST_CANCEL_WAIT: Duration = Duration::from_secs(4);
+
+enum RequestLine {
+    Code { code: String, expires_at: u64 },
+    Joined { device_id: String },
+}
+
+/// `aam hub request --json`의 stdout 한 줄. 모양이 맞지 않는 줄은 버린다.
+fn parse_request_line(line: &str) -> Option<RequestLine> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    match value.get("event")?.as_str()? {
+        "code" => {
+            let code = value.get("code")?.as_str()?;
+            let expires_at = value.get("expiresAt")?.as_u64()?;
+            (code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit())).then(|| RequestLine::Code { code: code.to_owned(), expires_at })
+        }
+        "joined" => {
+            let device_id = value.get("deviceId")?.as_str()?;
+            valid_device_id(device_id).then(|| RequestLine::Joined { device_id: device_id.to_owned() })
+        }
+        _ => None,
+    }
+}
+
+/// 자식이 끝난 뒤의 최종 상태. `joined` 줄을 받았으면 성공이고, 아니면 stderr의 `(<CODE>)` 꼬리로 오류를 만든다.
+fn final_request_state(joined: Option<String>, success: bool, stderr: &str) -> HubRequestState {
+    match joined {
+        Some(device_id) => HubRequestState::Joined(device_id),
+        None if success => HubRequestState::Failed(ApiError::new("HUB_COMMAND_FAILED", "연결 요청이 끝났지만 연결됐다는 결과를 받지 못했어요. 허브 연결 상태를 확인해 주세요.")),
+        None => HubRequestState::Failed(hub_failure(stderr)),
+    }
+}
+
+fn request_status_value(state: &HubRequestState) -> Value {
+    match state {
+        HubRequestState::Pending => json!({"state": "pending"}),
+        HubRequestState::Joined(device_id) => json!({"state": "joined", "deviceId": device_id}),
+        HubRequestState::Failed(error) => json!({"state": "failed", "error": error}),
+    }
+}
+
+fn hub_request_args(url: &str, name: Option<&str>) -> Result<Vec<String>, ApiError> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > 300 || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(ApiError::new("HUB_URL_INVALID", "허브 주소 형식이 맞지 않아요. ojak-hub.lapal.ai처럼 호스트 이름만 넣어 주세요."));
+    }
+    // `--url=<값>` 한 덩어리로 넘겨 값이 `-`로 시작해도 옵션으로 읽히지 않는다.
+    let mut args = vec!["hub".to_owned(), "request".to_owned(), "--json".to_owned(), format!("--url={url}")];
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        if name.chars().count() > 60 || name.chars().any(char::is_control) {
+            return Err(ApiError::new("HUB_NAME_INVALID", "기기 이름은 제어 문자 없이 1자에서 60자 사이여야 해요."));
+        }
+        args.push(format!("--name={name}"));
+    }
+    Ok(args)
+}
+
+/// 자식을 띄우고 첫 `code` 줄이 올 때까지 기다린다. 요청 ID·코드·만료 시각을 돌려주고, 이후 상태는 monitor thread가 채운다.
+fn begin_hub_request(mut command: Command) -> Result<Value, ApiError> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut slot = HUB_REQUEST.lock();
+    if slot.as_ref().is_some_and(|existing| matches!(*existing.state.lock(), HubRequestState::Pending)) {
+        return Err(ApiError::new("HUB_REQUEST_BUSY", "이미 진행 중인 연결 요청이 있어요. 끝나거나 취소한 뒤 다시 시도해 주세요."));
+    }
+    let mut child = command.spawn().map_err(|_| ApiError::new("HUB_COMMAND_FAILED", "연결 요청을 시작하지 못했어요."))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let pid = child.id();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let child = std::sync::Arc::new(Mutex::new(child));
+    let state = std::sync::Arc::new(Mutex::new(HubRequestState::Pending));
+    *slot = Some(HubRequestSlot { id: id.clone(), pid, child: child.clone(), state: state.clone() });
+    drop(slot);
+
+    let (sender, receiver) = mpsc::channel::<Result<(String, u64), ApiError>>();
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stderr) = stderr {
+            let _ = stderr.take(8192).read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    thread::spawn(move || {
+        let mut sender = Some(sender);
+        let mut joined = None;
+        if let Some(stdout) = stdout {
+            for line in std::io::BufReader::new(stdout.take(1 << 20)).lines().map_while(Result::ok) {
+                match parse_request_line(&line) {
+                    Some(RequestLine::Code { code, expires_at }) => {
+                        if let Some(sender) = sender.take() {
+                            let _ = sender.send(Ok((code, expires_at)));
+                        }
+                    }
+                    Some(RequestLine::Joined { device_id }) => {
+                        *state.lock() = HubRequestState::Joined(device_id.clone());
+                        joined = Some(device_id);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let success = loop {
+            match child.lock().try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {}
+                Err(_) => break false,
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let last = final_request_state(joined, success, &stderr);
+        if let (Some(sender), HubRequestState::Failed(error)) = (sender.take(), &last) {
+            let _ = sender.send(Err(error.clone()));
+        }
+        *state.lock() = last;
+    });
+
+    let outcome = match receiver.recv_timeout(HUB_REQUEST_START_WAIT) {
+        Ok(outcome) => outcome,
+        Err(_) => Err(ApiError::new("HUB_UNREACHABLE", "허브에서 승인 코드를 받지 못했어요. 허브 주소와 인터넷 연결을 확인해 주세요.")),
+    };
+    match outcome {
+        Ok((code, expires_at)) => Ok(json!({"requestId": id, "code": code, "expiresAt": expires_at})),
+        Err(error) => {
+            stop_hub_request(&id);
+            Err(error)
+        }
+    }
+}
+
+/// 요청을 정리한다. 돌고 있으면 종료 신호(Unix)로 허브에 취소를 알릴 시간을 준 뒤, 안 끝나면 강제로 끝낸다.
+fn stop_hub_request(id: &str) {
+    let Some(slot) = ({
+        let mut slot = HUB_REQUEST.lock();
+        if slot.as_ref().is_some_and(|existing| existing.id == id) { slot.take() } else { None }
+    }) else {
+        return;
+    };
+    let running = slot.child.lock().try_wait().is_ok_and(|status| status.is_none());
+    if !running {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // 실행 중(회수 전)임을 방금 확인했으므로 pid는 이 자식의 것이다.
+        unsafe {
+            libc::kill(slot.pid as libc::pid_t, libc::SIGTERM);
+        }
+        let end = Instant::now() + HUB_REQUEST_CANCEL_WAIT;
+        while Instant::now() < end {
+            if slot.child.lock().try_wait().is_ok_and(|status| status.is_some()) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = slot.pid;
+    let _ = slot.child.lock().kill();
+}
+
+/// 앱을 끝낼 때 진행 중인 연결 요청을 멈춘다. 놔두면 승인이 와서 앱이 없는 사이에 연결 파일을 쓸 수 있다.
+fn stop_hub_request_on_exit() {
+    let id = HUB_REQUEST.lock().as_ref().map(|slot| slot.id.clone());
+    if let Some(id) = id {
+        stop_hub_request(&id);
+    }
+}
+
+/// 새 기기에서 허브 주소로 승인 요청을 만든다. 6자리 코드를 돌려주고, 이미 연결된 기기가 승인하면 `hub-client.json`이 쓰인다.
+#[tauri::command]
+async fn hub_request_start(url: String, name: Option<String>) -> Result<Value, ApiError> {
+    let args = hub_request_args(&url, name.as_deref())?;
+    let exe = launcher()?;
+    let home = paths()?.home;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut command = Command::new(exe);
+        hidden(&mut command).args(args).env("AAM_HOME", home);
+        begin_hub_request(command)
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "연결 요청 처리 중 오류가 발생했어요."))?
+}
+
+#[tauri::command]
+fn hub_request_status(request_id: String) -> Value {
+    match HUB_REQUEST.lock().as_ref().filter(|slot| slot.id == request_id) {
+        Some(slot) => request_status_value(&slot.state.lock()),
+        None => request_status_value(&HubRequestState::Failed(ApiError::new("HUB_REQUEST_UNKNOWN", "이 연결 요청을 찾지 못했어요. 새로 요청해 주세요."))),
+    }
+}
+
+#[tauri::command]
+async fn hub_request_cancel(request_id: String) -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(move || stop_hub_request(&request_id))
+        .await
+        .map_err(|_| ApiError::new("INTERNAL_ERROR", "연결 요청 취소 중 오류가 발생했어요."))
+}
+
+/// 이 기기가 허브일 때 승인을 기다리는 새 기기(이름·시각만. 코드는 허브도 알려 주지 않는다).
+#[tauri::command]
+async fn hub_host_approvals() -> Result<Value, ApiError> {
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = run_hub_program(exe, vec!["approvals".into(), "--json".into()], None)?;
+        hub_output(&text, |value| value.get("claims").is_some_and(Value::is_array))
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "승인 대기 목록 처리 중 오류가 발생했어요."))?
+}
+
+/// 이 기기가 허브일 때 새 기기 화면의 6자리 코드로 승인한다. 승인된 기기 이름을 돌려준다.
+#[tauri::command]
+async fn hub_host_approve(code: String) -> Result<Value, ApiError> {
+    let code = code.trim().to_owned();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::new("HUB_CLAIM_NOT_FOUND", "이 코드의 승인 요청을 찾지 못했어요. 새 기기 화면의 6자리 코드를 확인해 주세요."));
+    }
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = run_hub_program(exe, vec!["approve".into(), code, "--json".into()], None)?;
+        hub_output(&text, |value| value.get("name").is_some_and(Value::is_string))
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "기기 승인 처리 중 오류가 발생했어요."))?
 }
 #[tauri::command]
 async fn settings_preview(tool: String) -> Result<Value, ApiError> {
@@ -1745,6 +1993,99 @@ sys.stdout.write(out.decode("utf-8","replace"))
         let error = hub_output("ojak-hub-1,secret", |_| true).unwrap_err();
         assert_eq!(error.code, "HUB_OUTPUT_INVALID");
         assert!(!error.message.contains("secret"));
+    }
+
+    #[test]
+    fn hub_request_lines_are_parsed_strictly() {
+        assert!(matches!(&parse_request_line(r#"{"event":"code","code":"123456","expiresAt":1700000000000}"#), Some(RequestLine::Code { code, expires_at }) if code == "123456" && *expires_at == 1_700_000_000_000));
+        assert!(matches!(&parse_request_line("{\"event\":\"joined\",\"deviceId\":\"0a1b2c3d\",\"url\":\"https://h.example.com\"}\n"), Some(RequestLine::Joined { device_id }) if device_id == "0a1b2c3d"));
+        for bad in [
+            "",
+            "not json",
+            r#"{"event":"code","code":"12345","expiresAt":1}"#,
+            r#"{"event":"code","code":"12345a","expiresAt":1}"#,
+            r#"{"event":"code","code":"123456"}"#,
+            r#"{"event":"joined","deviceId":"zz"}"#,
+            r#"{"event":"other"}"#,
+            "승인 코드: 123456",
+        ] {
+            assert!(parse_request_line(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hub_request_final_state_comes_from_the_joined_line_or_the_stderr_tail() {
+        assert!(matches!(&final_request_state(Some("0a1b2c3d".into()), true, ""), HubRequestState::Joined(id) if id == "0a1b2c3d"));
+        match final_request_state(None, false, "aam: 승인 요청이 만료됐거나 거절됐어요. (HUB_CLAIM_EXPIRED)\n") {
+            HubRequestState::Failed(error) => assert_eq!(error.code, "HUB_CLAIM_EXPIRED"),
+            _ => panic!("실패여야 해요"),
+        }
+        // 코드 꼬리가 없는 stderr는 원문을 돌려주지 않는다.
+        match final_request_state(None, false, "panic: cfast_Secret9") {
+            HubRequestState::Failed(error) => assert!(error.code == "HUB_COMMAND_FAILED" && !error.message.contains("cfast_Secret9")),
+            _ => panic!("실패여야 해요"),
+        }
+        // joined 줄 없이 성공으로 끝나면 연결됐다고 말하지 않는다.
+        assert!(matches!(final_request_state(None, true, ""), HubRequestState::Failed(_)));
+        assert_eq!(request_status_value(&HubRequestState::Pending), json!({"state": "pending"}));
+        assert_eq!(request_status_value(&HubRequestState::Joined("0a1b2c3d".into())), json!({"state": "joined", "deviceId": "0a1b2c3d"}));
+        let failed = request_status_value(&HubRequestState::Failed(ApiError::new("HUB_CLAIM_EXPIRED", "x")));
+        assert_eq!((failed["state"].as_str(), failed["error"]["code"].as_str()), (Some("failed"), Some("HUB_CLAIM_EXPIRED")));
+    }
+
+    #[test]
+    fn hub_request_arguments_are_validated_and_joined_into_one_token_each() {
+        assert_eq!(hub_request_args(" ojak-hub.lapal.ai ", Some(" 새 맥북 ")).unwrap(), ["hub", "request", "--json", "--url=ojak-hub.lapal.ai", "--name=새 맥북"]);
+        assert_eq!(hub_request_args("--help", None).unwrap(), ["hub", "request", "--json", "--url=--help"]);
+        assert_eq!(hub_request_args("hub.example.com", Some("  ")).unwrap().len(), 4);
+        for bad in ["", "a b.example.com", "hub\n.example.com"] {
+            assert_eq!(hub_request_args(bad, None).unwrap_err().code, "HUB_URL_INVALID", "{bad:?}");
+        }
+        assert_eq!(hub_request_args("hub.example.com", Some(&"가".repeat(61))).unwrap_err().code, "HUB_NAME_INVALID");
+        assert_eq!(hub_request_args("hub.example.com", Some("a\nb")).unwrap_err().code, "HUB_NAME_INVALID");
+    }
+
+    /// 가짜 자식 프로세스(`sh`)로 시작·상태·동시 요청 거절·취소를 확인한다. 전역 슬롯을 쓰므로 한 테스트에서 차례로 돌린다.
+    #[cfg(unix)]
+    #[test]
+    fn hub_request_child_is_tracked_by_id_one_at_a_time_and_stopped_on_cancel() {
+        let script = |body: &str| {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(body);
+            command
+        };
+        // 코드 → 연결됨.
+        let started = begin_hub_request(script(
+            r#"echo '{"event":"code","code":"123456","expiresAt":1}'; sleep 0.3; echo '{"event":"joined","deviceId":"0a1b2c3d","url":"https://h.example.com"}'"#,
+        ))
+        .unwrap();
+        assert_eq!(started["code"], "123456");
+        let id = started["requestId"].as_str().unwrap().to_owned();
+        assert_eq!(hub_request_status(id.clone())["state"], "pending");
+        // 진행 중에는 두 번째 요청을 받지 않는다.
+        assert_eq!(begin_hub_request(script("sleep 5")).unwrap_err().code, "HUB_REQUEST_BUSY");
+        let end = Instant::now() + Duration::from_secs(10);
+        while hub_request_status(id.clone())["state"] == "pending" && Instant::now() < end {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let done = hub_request_status(id.clone());
+        assert_eq!((done["state"].as_str(), done["deviceId"].as_str()), (Some("joined"), Some("0a1b2c3d")));
+        assert_eq!(hub_request_status("other".into())["error"]["code"], "HUB_REQUEST_UNKNOWN");
+
+        // 코드를 받기 전에 실패하면 stderr의 코드가 그대로 나온다.
+        let failed = begin_hub_request(script("echo 'aam: 허브에 닿지 못했어요. (HUB_UNREACHABLE)' >&2; exit 1")).unwrap_err();
+        assert_eq!(failed.code, "HUB_UNREACHABLE");
+
+        // 취소하면 자식이 끝나고 슬롯이 비며, 그 뒤 새 요청을 받는다.
+        let started = begin_hub_request(script(r#"echo '{"event":"code","code":"654321","expiresAt":1}'; sleep 30"#)).unwrap();
+        let id = started["requestId"].as_str().unwrap().to_owned();
+        let pid = HUB_REQUEST.lock().as_ref().map(|slot| slot.pid).unwrap();
+        stop_hub_request(&id);
+        assert!(HUB_REQUEST.lock().is_none());
+        assert_eq!(hub_request_status(id)["error"]["code"], "HUB_REQUEST_UNKNOWN");
+        // 종료됐으면 pid로 신호를 보내도 대상이 없다.
+        assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+        stop_hub_request_on_exit();
     }
 }
 fn tray_image() -> tauri::image::Image<'static> {
@@ -2585,7 +2926,12 @@ fn main() {
             hub_leave,
             hub_host_info,
             hub_pair,
-            hub_revoke
+            hub_revoke,
+            hub_request_start,
+            hub_request_status,
+            hub_request_cancel,
+            hub_host_approvals,
+            hub_host_approve
             ];
             dispatch(invoke)
         })
@@ -2880,6 +3226,7 @@ fn main() {
             } => {
                 show_main(app);
             }
+            tauri::RunEvent::Exit => stop_hub_request_on_exit(),
             _ => {}
         });
 }

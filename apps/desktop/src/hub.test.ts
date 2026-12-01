@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hubAccountView, hubBadge, hubBanner, hubHost, hubNeedsAttention, hubProviderTool, hubTabCount, inviteRemaining, maskInvite, remoteHubAccounts } from "./hub.ts";
+import { formatApprovalCode, hubAccountView, hubBadge, hubBanner, hubHost, hubNeedsAttention, hubProviderTool, hubTabCount, inviteRemaining, isApprovalCodeComplete, maskInvite, normalizeApprovalCode, normalizeHubUrl, remoteHubAccounts } from "./hub.ts";
 import { dictionaries } from "./i18n.ts";
 
 const account = (over: Partial<{ accountKey: string; provider: string; email: string; auth: "ok" | "unknown" | "failing"; enabled: boolean; local: boolean; running: boolean }> = {}) =>
@@ -111,4 +111,43 @@ test("invite countdown rounds up and reports expiry", () => {
   assert.deepEqual(inviteRemaining(1_001, 0), { expired: false, minutes: 0, seconds: 2 });
   assert.deepEqual(inviteRemaining(1_000, 1_000), { expired: true, minutes: 0, seconds: 0 });
   assert.equal(inviteRemaining(500, 1_000).expired, true);
+});
+
+test("hub address: bare host gets https, paths and slashes are dropped, junk is null", () => {
+  assert.equal(normalizeHubUrl("ojak-hub.lapal.ai"), "https://ojak-hub.lapal.ai");
+  assert.equal(normalizeHubUrl("  Ojak-Hub.Lapal.AI/  "), "https://ojak-hub.lapal.ai");
+  assert.equal(normalizeHubUrl("https://ojak-hub.lapal.ai/hub/v1/healthz"), "https://ojak-hub.lapal.ai");
+  assert.equal(normalizeHubUrl("https://hub.example.com:8443/"), "https://hub.example.com:8443");
+  assert.equal(normalizeHubUrl("http://127.0.0.1:4031"), "http://127.0.0.1:4031");
+  assert.equal(normalizeHubUrl("http://localhost"), "http://localhost");
+  for (const bad of ["", "   ", "http://hub.example.com", "ftp://hub.example.com", "hub example.com", "https://", "hub.example.com:0", "hub.example.com:99999", "-bad.example.com", "user@hub.example.com", "https://hub..example.com", "ojak-hub.lapal.ai:abc"]) {
+    assert.equal(normalizeHubUrl(bad), null, bad);
+  }
+});
+
+test("approval code input keeps digits only, at most six", () => {
+  assert.equal(normalizeApprovalCode("123 456"), "123456");
+  assert.equal(normalizeApprovalCode(" 123-456 "), "123456");
+  assert.equal(normalizeApprovalCode("12a3b4"), "1234");
+  assert.equal(normalizeApprovalCode("1234567890"), "123456");
+  assert.equal(normalizeApprovalCode(""), "");
+});
+
+test("approval code display groups three digits and completeness needs all six", () => {
+  assert.equal(formatApprovalCode("123456"), "123 456");
+  assert.equal(formatApprovalCode("1234"), "123 4");
+  assert.equal(formatApprovalCode("123"), "123");
+  assert.equal(formatApprovalCode(""), "");
+  assert.equal(isApprovalCodeComplete("123456"), true);
+  assert.equal(isApprovalCodeComplete("12345"), false);
+  assert.equal(isApprovalCodeComplete("12345a"), false);
+});
+
+test("approval and request texts exist in all three dictionaries", () => {
+  const keys = ["hub.request.intro", "hub.request.urlLabel", "hub.request.urlPlaceholder", "hub.request.submit", "hub.request.waiting", "hub.request.codeLabel", "hub.request.remaining", "hub.request.instruction", "hub.request.retry", "hub.request.joined", "hub.join.fold",
+    "hub.approve.title", "hub.approve.help", "hub.approve.label", "hub.approve.submit", "hub.approve.done", "hub.approve.waiting", "hub.approve.none", "hub.approve.requested", "hub.approve.remaining", "hub.approve.note",
+    "error.code.HUB_CLAIM_NOT_FOUND", "error.code.HUB_CLAIM_LOCKED", "error.code.HUB_CLAIM_LIMITED", "error.code.HUB_CLAIM_EXPIRED", "error.code.HUB_NOT_JOINED", "error.code.HUB_URL_INVALID", "error.code.HUB_RESPONSE_INVALID"];
+  for (const locale of ["en", "ko", "id"] as const) {
+    for (const key of keys) assert.ok(key in dictionaries[locale], `${locale}: ${key}`);
+  }
 });

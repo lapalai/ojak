@@ -9,7 +9,7 @@
 //! 받다 끊긴 요청이 내부 listener에 반쯤 전달되는 일이 없게 해요. 응답은 상대가 보낸 길이·chunked 그대로
 //! 버퍼 없이 흘려요. 요청을 다른 계정이나 다시 보내는 일은 하지 않아요.
 
-use crate::state::{normalize_code, validate_name, Auth, Store};
+use crate::state::{normalize_code, validate_name, Auth, Collected, Store};
 use aam_protocol::{hub::MARKER_HEADER, now_ms, ApiError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +27,10 @@ use std::{
 pub const MAX_CONNECTIONS: usize = 64;
 const HEAD_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
+/// 인터넷에 열린 승인 요청 listener의 본문 한도.
+const CLAIM_BODY_LIMIT: usize = 4 * 1024;
+/// 승인하는 쪽이 `aam-hub approve`(이 기기의 허브 CLI)일 때의 승인자 이름. 기기 ID는 8자리 hex라 겹치지 않아요.
+pub const HOST_APPROVER: &str = "host";
 const UPSTREAM_HEAD_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(45);
@@ -75,6 +79,8 @@ pub struct Hub {
     failures: Mutex<HashMap<IpAddr, Vec<i64>>>,
     last_auth_log: AtomicI64,
     open: AtomicUsize,
+    /// 승인 요청 listener의 연결 수. 인터넷에서 오는 연결이 기기용 listener의 한도를 쓰지 못하게 따로 세요.
+    claim_open: AtomicUsize,
 }
 
 struct Request {
@@ -103,6 +109,8 @@ enum Refusal {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -127,6 +135,17 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
         text.len()
     );
     finish(stream);
+}
+
+/// 본문 없는 응답(204).
+fn respond_empty(stream: &mut TcpStream, status: u16) {
+    let _ = write!(stream, "HTTP/1.1 {status} {}\r\nCache-Control: no-store\r\n{MARKER_HEADER}: 1\r\nConnection: close\r\n\r\n", reason(status));
+    finish(stream);
+}
+
+/// 승인 요청 ID: 32자리 소문자 hex.
+fn claim_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn respond_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
@@ -157,7 +176,7 @@ fn head_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|index| index + 4)
 }
 
-fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request, Refusal> {
+fn read_request(stream: &mut TcpStream, deadline: Instant, body_limit: usize) -> Result<Request, Refusal> {
     let mut buffer = Vec::with_capacity(2048);
     let end = loop {
         if let Some(end) = head_end(&buffer) {
@@ -213,7 +232,7 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request, Re
         }
         request.content_length = first.parse::<usize>().map_err(|_| Refusal::Reply(413, "HUB_REQUEST_TOO_LARGE", "요청 본문이 너무 커요."))?;
     }
-    if request.content_length > BODY_LIMIT {
+    if request.content_length > body_limit {
         return Err(Refusal::Reply(413, "HUB_REQUEST_TOO_LARGE", "요청 본문이 너무 커요."));
     }
     request.early = buffer[end..].to_vec();
@@ -257,25 +276,40 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 impl Hub {
     pub fn new(store: Store, backend: Box<dyn Backend>, access_check: bool) -> Self {
-        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0) }
+        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0) }
     }
 
-    /// 연결을 받는 루프. 돌려주지 않아요.
+    /// 기기용 연결을 받는 루프(Access + 기기 키). 돌려주지 않아요.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
+        self.accept_loop(listener, false);
+    }
+
+    /// 승인 요청 전용 listener의 루프(Access 없음, 공개 경로 셋만). 돌려주지 않아요.
+    pub fn serve_claims(self: &Arc<Self>, listener: TcpListener) {
+        self.accept_loop(listener, true);
+    }
+
+    fn accept_loop(self: &Arc<Self>, listener: TcpListener, claims: bool) {
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else { continue };
-            if self.open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                self.open.fetch_sub(1, Ordering::SeqCst);
+            let open = if claims { &self.claim_open } else { &self.open };
+            if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                open.fetch_sub(1, Ordering::SeqCst);
                 respond_error(&mut stream, 503, "HUB_BUSY", "허브 연결이 가득 찼어요. 잠시 뒤에 다시 시도해 주세요.");
                 continue;
             }
             let hub = Arc::clone(self);
             let spawned = std::thread::Builder::new().name("hub-conn".into()).spawn(move || {
-                hub.handle(stream);
-                hub.open.fetch_sub(1, Ordering::SeqCst);
+                if claims {
+                    hub.handle_claims(stream);
+                    hub.claim_open.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    hub.handle(stream);
+                    hub.open.fetch_sub(1, Ordering::SeqCst);
+                }
             });
             if spawned.is_err() {
-                self.open.fetch_sub(1, Ordering::SeqCst);
+                open.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -284,7 +318,7 @@ impl Hub {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
         let socket_peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let mut request = match read_request(&mut stream, deadline) {
+        let mut request = match read_request(&mut stream, deadline, BODY_LIMIT) {
             Ok(request) => request,
             Err(Refusal::Reply(status, code, message)) => return respond_error(&mut stream, status, code, message),
             Err(Refusal::Drop) => return,
@@ -309,10 +343,13 @@ impl Hub {
             (_, "pair") => return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요."),
             _ => {}
         }
-        let _device = match self.authenticate(&request) {
+        let device = match self.authenticate(&request) {
             Ok(device) => device,
             Err((status, code, message)) => return respond_error(&mut stream, status, code, &message),
         };
+        if route == "approvals" {
+            return self.approvals(&mut stream, &mut request, &device, deadline);
+        }
         if route == "accounts" {
             if request.method != "GET" {
                 return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요.");
@@ -326,6 +363,117 @@ impl Hub {
             return self.proxy(&mut stream, &mut request, rest, deadline);
         }
         respond_error(&mut stream, 404, "HUB_NOT_FOUND", "없는 주소예요.");
+    }
+
+    /// 승인 요청 전용 listener의 연결 하나. 공개 경로 셋(`claims`, `claims/<32 hex>`)만 받고 나머지는 404예요.
+    /// Access 헤더는 보지 않아요(Bypass 앱 아래라 Access가 JWT를 주지 않아요).
+    pub fn handle_claims(&self, mut stream: TcpStream) {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
+        let socket_peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let mut request = match read_request(&mut stream, deadline, CLAIM_BODY_LIMIT) {
+            Ok(request) => request,
+            Err(Refusal::Reply(status, code, message)) => return respond_error(&mut stream, status, code, message),
+            Err(Refusal::Drop) => return,
+        };
+        let not_found = |stream: &mut TcpStream| respond_error(stream, 404, "HUB_NOT_FOUND", "없는 주소예요.");
+        let Some(route) = request.path.strip_prefix("/hub/v1/claims") else { return not_found(&mut stream) };
+        let id = match route.strip_prefix('/') {
+            None if route.is_empty() => None,
+            Some(id) if claim_id(id) => Some(id.to_string()),
+            _ => return not_found(&mut stream),
+        };
+        let peer = request.header("cf-connecting-ip").and_then(|value| value.trim().parse().ok()).unwrap_or(socket_peer);
+        match (request.method.as_str(), id) {
+            ("POST", None) => self.claim_create(&mut stream, &mut request, peer, deadline),
+            ("GET", Some(id)) => self.claim_collect(&mut stream, &request, &id),
+            ("DELETE", Some(id)) => self.claim_cancel(&mut stream, &request, &id),
+            (_, None) => respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요."),
+            (_, Some(_)) => respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET과 DELETE만 받아요."),
+        }
+    }
+
+    fn claim_create(&self, stream: &mut TcpStream, request: &mut Request, peer: IpAddr, deadline: Instant) {
+        let body = match read_body(stream, request, deadline) {
+            Ok(body) => body,
+            Err(Refusal::Reply(status, code, message)) => return respond_error(stream, status, code, message),
+            Err(Refusal::Drop) => return,
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+            return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"name\":…} 형식의 JSON이어야 해요.");
+        };
+        let Some(name) = value.get("name").and_then(Value::as_str).and_then(validate_name) else {
+            return respond_error(stream, 400, "HUB_NAME_INVALID", "기기 이름은 제어 문자 없이 1자에서 60자 사이여야 해요.");
+        };
+        match self.store.create_claim(&name, &peer.to_string(), now_ms()) {
+            Ok(claim) => {
+                self.log_throttled("hub claim-created");
+                respond(stream, 201, &json!({"claimId": claim.id, "secret": claim.secret, "code": claim.code, "expiresAt": claim.expires_at}));
+            }
+            Err(failure) if failure.code == "HUB_CLAIM_LIMITED" => respond_error(stream, 429, "HUB_CLAIM_LIMITED", &failure.message),
+            Err(failure) => respond_error(stream, 500, &failure.code, &failure.message),
+        }
+    }
+
+    fn claim_missing(stream: &mut TcpStream) {
+        respond_error(stream, 404, "HUB_CLAIM_NOT_FOUND", "이 승인 요청을 찾지 못했어요. 만료됐거나 이미 받았거나 취소됐을 수 있어요. 새로 요청해 주세요.");
+    }
+
+    fn claim_collect(&self, stream: &mut TcpStream, request: &Request, id: &str) {
+        let Some(secret) = bearer(request) else { return Self::claim_missing(stream) };
+        match self.store.collect_claim(id, secret, now_ms()) {
+            Ok(Collected::Missing) => Self::claim_missing(stream),
+            Ok(Collected::Pending { expires_at }) => respond(stream, 200, &json!({"state": "pending", "expiresAt": expires_at})),
+            Ok(Collected::Approved { device_id, key, config }) => {
+                eprintln!("hub claim-joined device={device_id}");
+                respond(
+                    stream,
+                    200,
+                    &json!({"state": "approved", "deviceId": device_id, "token": key, "url": config.url, "accessClientId": config.access_client_id, "accessClientSecret": config.access_client_secret}),
+                );
+            }
+            Err(failure) if failure.code == "HUB_NOT_SET_UP" => respond_error(stream, 503, "HUB_NOT_SET_UP", &failure.message),
+            Err(failure) => respond_error(stream, 500, &failure.code, &failure.message),
+        }
+    }
+
+    fn claim_cancel(&self, stream: &mut TcpStream, request: &Request, id: &str) {
+        let Some(secret) = bearer(request) else { return Self::claim_missing(stream) };
+        match self.store.cancel_claim(id, secret, now_ms()) {
+            Ok(true) => respond_empty(stream, 204),
+            Ok(false) => Self::claim_missing(stream),
+            Err(failure) => respond_error(stream, 500, &failure.code, &failure.message),
+        }
+    }
+
+    /// 기기 인증 뒤의 승인 경로. 목록에는 코드가 없고, 승인은 승인하는 기기마다 틀린 코드 5번에 잠겨요.
+    fn approvals(&self, stream: &mut TcpStream, request: &mut Request, device: &str, deadline: Instant) {
+        match request.method.as_str() {
+            "GET" => match self.store.pending_claims(now_ms()) {
+                Ok(claims) => respond(stream, 200, &json!({"claims": claims})),
+                Err(failure) => respond_error(stream, 500, &failure.code, &failure.message),
+            },
+            "POST" => {
+                let body = match read_body(stream, request, deadline) {
+                    Ok(body) => body,
+                    Err(Refusal::Reply(status, code, message)) => return respond_error(stream, status, code, message),
+                    Err(Refusal::Drop) => return,
+                };
+                let Some(code) = serde_json::from_slice::<Value>(&body).ok().and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_string)) else {
+                    return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"code\":…} 형식의 JSON이어야 해요.");
+                };
+                match self.store.approve_claim(device, &code, now_ms()) {
+                    Ok(name) => {
+                        eprintln!("hub claim-approved by={device}");
+                        respond(stream, 200, &json!({"name": name}));
+                    }
+                    Err(failure) if failure.code == "HUB_CLAIM_NOT_FOUND" => respond_error(stream, 404, &failure.code, &failure.message),
+                    Err(failure) if failure.code == "HUB_CLAIM_LOCKED" => respond_error(stream, 429, &failure.code, &failure.message),
+                    Err(failure) => respond_error(stream, 500, &failure.code, &failure.message),
+                }
+            }
+            _ => respond_error(stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET과 POST만 받아요."),
+        }
     }
 
     fn authenticate(&self, request: &Request) -> Result<String, (u16, &'static str, String)> {
@@ -560,8 +708,9 @@ mod tests {
 
     struct Fixture {
         addr: SocketAddr,
+        claim_addr: SocketAddr,
         hub: Arc<Hub>,
-        _home: TempHome,
+        home: TempHome,
     }
 
     fn start(listing: Result<Listing, &'static str>, token: Option<&str>) -> Fixture {
@@ -571,7 +720,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = Arc::clone(&hub);
         thread::spawn(move || server.serve(listener));
-        Fixture { addr, hub, _home: home }
+        let claim_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let claim_addr = claim_listener.local_addr().unwrap();
+        let claims = Arc::clone(&hub);
+        thread::spawn(move || claims.serve_claims(claim_listener));
+        crate::state::write_hub_config(&home.0, &crate::state::HubConfig::new("https://hub.example.com".into(), "0a1b.access".into(), "cfast_Secret9".into())).unwrap();
+        Fixture { addr, claim_addr, hub, home }
     }
 
     struct Reply {
@@ -895,5 +1049,234 @@ mod tests {
         }
         assert_eq!(pair("203.0.113.9", &code).status, 429);
         assert_eq!(pair("198.51.100.4", &code).status, 200, "다른 기기까지 잠기면 안 돼요");
+    }
+    fn claim_post(addr: SocketAddr, name: &str, ip: Option<&str>) -> Reply {
+        let body = json!({"name": name}).to_string();
+        let ip = ip.map(|ip| format!("CF-Connecting-IP: {ip}\r\n")).unwrap_or_default();
+        send(addr, &format!("POST /hub/v1/claims HTTP/1.1\r\nHost: hub\r\n{ip}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    }
+
+    fn claim_call(addr: SocketAddr, method: &str, id: &str, secret: Option<&str>) -> Reply {
+        let auth = secret.map(|secret| format!("Authorization: Bearer {secret}\r\n")).unwrap_or_default();
+        send(addr, &format!("{method} /hub/v1/claims/{id} HTTP/1.1\r\nHost: hub\r\n{auth}Connection: close\r\n\r\n"))
+    }
+
+    fn approve_post(addr: SocketAddr, key: &str, code: &str) -> Reply {
+        let body = json!({"code": code}).to_string();
+        send(addr, &format!("POST /hub/v1/approvals HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    }
+
+    #[test]
+    fn claim_flow_request_wait_approve_collect_once() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), None);
+        let (_, approver_key) = pair_device(&fixture);
+        let created = claim_post(fixture.claim_addr, "  새 맥북 ", Some("203.0.113.7"));
+        assert_eq!(created.status, 201, "{}", String::from_utf8_lossy(&created.body));
+        assert_eq!(created.header(MARKER_HEADER), Some("1"));
+        let body = created.json();
+        let (id, secret, code) = (body["claimId"].as_str().unwrap(), body["secret"].as_str().unwrap(), body["code"].as_str().unwrap());
+        assert_eq!(id.len(), 32);
+        assert_eq!(secret.len(), 43);
+        assert!(code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()), "{code}");
+        assert!(body["expiresAt"].as_i64().unwrap() > now_ms());
+
+        // 대기 중: 아직 아무 자격도 주지 않아요.
+        let pending = claim_call(fixture.claim_addr, "GET", id, Some(secret));
+        assert_eq!(pending.status, 200);
+        assert_eq!(pending.json()["state"], "pending");
+        assert!(pending.json().get("token").is_none());
+
+        // 승인 목록에는 코드가 없고, 틀린 코드로는 승인되지 않아요.
+        let list = get(fixture.addr, "/hub/v1/approvals", Some(&approver_key));
+        assert_eq!(list.status, 200);
+        let text = String::from_utf8_lossy(&list.body).to_string();
+        assert!(!text.contains(code) && !text.contains(secret) && !text.contains(id), "{text}");
+        assert_eq!(list.json()["claims"][0]["name"], "새 맥북");
+        assert!(list.json()["claims"][0].get("code").is_none());
+        let wrong = approve_post(fixture.addr, &approver_key, if code == "000000" { "000001" } else { "000000" });
+        assert_eq!((wrong.status, wrong.json()["error"]["code"].as_str()), (404, Some("HUB_CLAIM_NOT_FOUND")));
+        assert_eq!(claim_call(fixture.claim_addr, "GET", id, Some(secret)).json()["state"], "pending");
+
+        // 기기 키 없이는 승인할 수 없어요.
+        assert_eq!(approve_post(fixture.addr, "bad", code).status, 401);
+        assert_eq!(claim_call(fixture.claim_addr, "GET", id, Some(secret)).json()["state"], "pending");
+
+        let approved = approve_post(fixture.addr, &approver_key, code);
+        assert_eq!(approved.status, 200);
+        assert_eq!(approved.json(), json!({"name": "새 맥북"}));
+        assert!(get(fixture.addr, "/hub/v1/approvals", Some(&approver_key)).json()["claims"].as_array().unwrap().is_empty(), "승인된 요청은 대기 목록에 없어요");
+
+        // 파일에는 비밀·코드·기기 키 평문이 없어요(기기 키는 아직 만들지도 않았어요).
+        let raw = std::fs::read_to_string(fixture.home.0.join("hub-claims.json")).unwrap();
+        assert!(!raw.contains(secret) && !raw.contains(&format!("\"{code}\"")) && !raw.contains("203.0.113.7"), "{raw}");
+        assert_eq!(fixture.hub.store.devices().unwrap().len(), 1, "받아 가기 전에는 기기를 등록하지 않아요");
+
+        let taken = claim_call(fixture.claim_addr, "GET", id, Some(secret));
+        assert_eq!(taken.status, 200);
+        let taken = taken.json();
+        assert_eq!(taken["state"], "approved");
+        assert_eq!(taken["url"], "https://hub.example.com");
+        assert_eq!((taken["accessClientId"].as_str(), taken["accessClientSecret"].as_str()), (Some("0a1b.access"), Some("cfast_Secret9")));
+        let (device_id, key) = (taken["deviceId"].as_str().unwrap(), taken["token"].as_str().unwrap());
+        assert_eq!(device_id.len(), 8);
+        let devices = fixture.hub.store.devices().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().any(|device| device.id == device_id && device.name == "새 맥북" && !device.revoked));
+        let raw = std::fs::read_to_string(fixture.home.0.join("hub-devices.json")).unwrap();
+        assert!(!raw.contains(key), "기기 키 평문이 파일에 있어요");
+        assert!(!std::fs::read_to_string(fixture.home.0.join("hub-claims.json")).unwrap().contains(key));
+        // 받은 기기 키로 계정 목록이 열려요.
+        assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some(key)).status, 200);
+
+        // 두 번째 조회와 취소는 404예요.
+        let again = claim_call(fixture.claim_addr, "GET", id, Some(secret));
+        assert_eq!((again.status, again.json()["error"]["code"].as_str()), (404, Some("HUB_CLAIM_NOT_FOUND")));
+        assert_eq!(claim_call(fixture.claim_addr, "DELETE", id, Some(secret)).status, 404);
+        assert_eq!(fixture.hub.store.devices().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn claim_lookup_hides_why_it_failed_and_cancel_works() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let body = claim_post(fixture.claim_addr, "기기", None).json();
+        let (id, secret) = (body["claimId"].as_str().unwrap().to_string(), body["secret"].as_str().unwrap().to_string());
+        let not_found = |reply: Reply| {
+            assert_eq!((reply.status, reply.json()["error"]["code"].as_str()), (404, Some("HUB_CLAIM_NOT_FOUND")));
+            assert_eq!(reply.header(MARKER_HEADER), Some("1"));
+        };
+        not_found(claim_call(fixture.claim_addr, "GET", &id, Some("wrong-secret")));
+        not_found(claim_call(fixture.claim_addr, "GET", &id, None));
+        not_found(claim_call(fixture.claim_addr, "GET", &"0".repeat(32), Some(&secret)));
+        not_found(claim_call(fixture.claim_addr, "DELETE", &id, Some("wrong-secret")));
+        assert_eq!(claim_call(fixture.claim_addr, "GET", &id, Some(&secret)).status, 200, "틀린 시도가 요청을 지우면 안 돼요");
+
+        let cancelled = claim_call(fixture.claim_addr, "DELETE", &id, Some(&secret));
+        assert_eq!(cancelled.status, 204);
+        assert!(cancelled.body.is_empty());
+        assert_eq!(cancelled.header(MARKER_HEADER), Some("1"));
+        not_found(claim_call(fixture.claim_addr, "GET", &id, Some(&secret)));
+        assert!(fixture.hub.store.pending_claims(now_ms()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_claim_is_gone_and_cannot_be_approved() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let past = now_ms() - crate::state::CODE_TTL_MS - 1_000;
+        let old = fixture.hub.store.create_claim("옛 기기", "203.0.113.1", past).unwrap();
+        assert_eq!(claim_call(fixture.claim_addr, "GET", &old.id, Some(&old.secret)).status, 404);
+        let old = fixture.hub.store.create_claim("옛 기기", "203.0.113.1", past).unwrap();
+        let (_, key) = pair_device(&fixture);
+        let rejected = approve_post(fixture.addr, &key, &old.code);
+        assert_eq!(rejected.status, 404, "만료된 요청은 승인할 수 없어요");
+        assert!(fixture.hub.store.pending_claims(now_ms()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claim_creation_is_limited_per_address_and_overall() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        for _ in 0..3 {
+            assert_eq!(claim_post(fixture.claim_addr, "기기", Some("203.0.113.9")).status, 201);
+        }
+        let limited = claim_post(fixture.claim_addr, "기기", Some("203.0.113.9"));
+        assert_eq!((limited.status, limited.json()["error"]["code"].as_str()), (429, Some("HUB_CLAIM_LIMITED")));
+        assert_eq!(limited.header(MARKER_HEADER), Some("1"));
+        assert_eq!(claim_post(fixture.claim_addr, "기기", Some("198.51.100.4")).status, 201, "다른 주소까지 막으면 안 돼요");
+        // 지금까지 4개. 주소를 바꿔 가며 20개를 채우면 그다음은 누구라도 429예요.
+        for index in 0..16 {
+            assert_eq!(claim_post(fixture.claim_addr, "기기", Some(&format!("192.0.2.{index}"))).status, 201, "{index}");
+        }
+        assert_eq!(fixture.hub.store.pending_claims(now_ms()).unwrap().len(), 20);
+        assert_eq!(claim_post(fixture.claim_addr, "기기", Some("192.0.2.200")).status, 429);
+        // 헤더가 없으면 소켓 주소로 센다.
+        assert_eq!(claim_post(fixture.claim_addr, "기기", None).status, 429);
+    }
+
+    #[test]
+    fn claim_codes_do_not_collide_while_pending() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let mut codes = std::collections::HashSet::new();
+        for index in 0..20 {
+            let claim = fixture.hub.store.create_claim("기기", &format!("10.0.0.{}", index / 3), now_ms()).unwrap();
+            assert!(codes.insert(claim.code), "대기 중 코드가 겹쳤어요");
+        }
+    }
+
+    #[test]
+    fn wrong_approval_codes_lock_the_approving_device_after_five() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let (_, first) = pair_device(&fixture);
+        let (_, second) = pair_device(&fixture);
+        let claim = claim_post(fixture.claim_addr, "기기", None).json();
+        let code = claim["code"].as_str().unwrap().to_string();
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        for _ in 0..5 {
+            assert_eq!(approve_post(fixture.addr, &first, wrong).status, 404);
+        }
+        let locked = approve_post(fixture.addr, &first, &code);
+        assert_eq!((locked.status, locked.json()["error"]["code"].as_str()), (429, Some("HUB_CLAIM_LOCKED")));
+        assert_eq!(locked.header(MARKER_HEADER), Some("1"));
+        assert_eq!(fixture.hub.store.pending_claims(now_ms()).unwrap().len(), 1, "잠긴 동안은 맞는 코드도 승인하지 않아요");
+        // 다른 기기와 허브 CLI(`host`)는 따로 센다.
+        assert_eq!(approve_post(fixture.addr, &second, &code).status, 200);
+        assert_eq!(fixture.hub.store.approve_claim(HOST_APPROVER, "12ab", now_ms()).unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+    }
+
+    #[test]
+    fn host_approver_is_locked_separately_from_devices() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let claim = fixture.hub.store.create_claim("기기", "10.0.0.1", now_ms()).unwrap();
+        for _ in 0..5 {
+            assert_eq!(fixture.hub.store.approve_claim(HOST_APPROVER, "999999", now_ms()).unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+        }
+        assert_eq!(fixture.hub.store.approve_claim(HOST_APPROVER, &claim.code, now_ms()).unwrap_err().code, "HUB_CLAIM_LOCKED");
+        let other = Store::new(&fixture.home.0);
+        assert_eq!(other.approve_claim(HOST_APPROVER, &claim.code, now_ms()).unwrap(), "기기", "잠금은 승인하는 프로세스 안에서만 세요");
+    }
+
+    #[test]
+    fn claim_listener_only_serves_the_three_public_routes() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        for (method, path) in [
+            ("GET", "/hub/v1/accounts"),
+            ("GET", "/hub/v1/native/acct-1/v1/snapshot"),
+            ("POST", "/hub/v1/pair"),
+            ("GET", "/hub/v1/approvals"),
+            ("POST", "/hub/v1/approvals"),
+            ("GET", "/hub/v1/healthz"),
+            ("GET", "/hub/v1/claims/not-hex"),
+            ("GET", "/hub/v1/claims/0123456789abcdef0123456789ABCDEF"),
+            ("GET", "/hub/v1/claims/0123456789abcdef0123456789abcdef/x"),
+            ("GET", "/hub/v1/claimsx"),
+            ("GET", "/"),
+        ] {
+            let reply = send(fixture.claim_addr, &format!("{method} {path} HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            assert_eq!(reply.status, 404, "{method} {path}");
+            assert_eq!(reply.header(MARKER_HEADER), Some("1"));
+        }
+        assert_eq!(claim_call(fixture.claim_addr, "PUT", &"a".repeat(32), Some("s")).status, 405);
+        assert_eq!(send(fixture.claim_addr, "GET /hub/v1/claims HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n").status, 405);
+        // 본문은 4 KiB까지.
+        let big = "x".repeat(CLAIM_BODY_LIMIT + 1);
+        let reply = send(fixture.claim_addr, &format!("POST /hub/v1/claims HTTP/1.1\r\nHost: hub\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}", big.len()));
+        assert_eq!(reply.status, 413);
+        assert_eq!(claim_post(fixture.claim_addr, &"가".repeat(61), None).status, 400);
+        // 기기용 listener는 승인 요청 경로를 열지 않아요(공개 경로는 4031 하나뿐).
+        assert_eq!(get(fixture.addr, "/hub/v1/claims/0123456789abcdef0123456789abcdef", Some(&key)).status, 404);
+    }
+
+    /// 운영에서는 4031이 Access 헤더 없이 받고, 4030은 계속 헤더를 요구해요.
+    #[test]
+    fn claim_listener_needs_no_access_header_while_device_listener_still_does() {
+        let home = TempHome::new();
+        crate::state::write_hub_config(&home.0, &crate::state::HubConfig::new("https://hub.example.com".into(), "0a1b.access".into(), "cfast_Secret9".into())).unwrap();
+        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Err("X"), token: None }), true));
+        let (device_listener, claim_listener) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let (device_addr, claim_addr) = (device_listener.local_addr().unwrap(), claim_listener.local_addr().unwrap());
+        let (a, b) = (Arc::clone(&hub), Arc::clone(&hub));
+        thread::spawn(move || a.serve(device_listener));
+        thread::spawn(move || b.serve_claims(claim_listener));
+        assert_eq!(claim_post(claim_addr, "기기", None).status, 201);
+        assert_eq!(get(device_addr, "/hub/v1/approvals", Some("k")).status, 403);
     }
 }

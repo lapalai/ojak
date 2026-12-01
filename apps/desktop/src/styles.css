@@ -998,3 +998,11 @@ code.command-chip { padding: 3px 9px; border-radius: 6px; background: var(--surf
   .conn-line { flex-wrap: wrap; }
   .conn-line .grow { white-space: normal; flex-basis: 100%; order: 3; }
 }
+.conn-fold { border-top: 1px solid var(--line); }
+.conn-fold > summary { cursor: pointer; padding: 10px 18px; color: var(--secondary); font-size: var(--fs-meta); }
+.conn-fold > summary:hover { color: var(--text); }
+.conn-fold .conn-steps { padding-top: 4px; }
+.conn-request { display: grid; gap: 8px; justify-items: start; padding: 4px 18px 14px; }
+.conn-request .body-copy { margin: 0; }
+.conn-code { font-family: var(--mono); font-size: 36px; font-weight: 650; letter-spacing: .12em; font-variant-numeric: tabular-nums; padding: 10px 18px; background: var(--surface-secondary); border: 1px solid var(--line); border-radius: 10px; user-select: text; }
+.conn-invite input.conn-code-input { font-size: var(--fs-heading); letter-spacing: .12em; max-width: 12em; font-variant-numeric: tabular-nums; }

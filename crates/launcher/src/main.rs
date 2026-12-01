@@ -298,6 +298,15 @@ enum HubAction {
         #[arg(long, help = "허브에 보일 기기 이름. 비우면 이 기기의 호스트 이름")]
         name: Option<String>,
     },
+    #[command(about = "승인 코드로 이 기기를 허브에 붙여요. 코드가 뜨면 이미 연결된 기기의 Ojak에서 승인해 주세요.")]
+    Request {
+        #[arg(long, help = "허브 주소. ojak-hub.lapal.ai처럼 https:// 없이 넣어도 돼요.")]
+        url: String,
+        #[arg(long, help = "허브에 보일 기기 이름. 비우면 이 기기의 호스트 이름")]
+        name: Option<String>,
+        #[arg(long, help = "stdout에 한 줄씩 {\"event\":\"code\"…} → {\"event\":\"joined\"…}로 출력해요.")]
+        json: bool,
+    },
     #[command(about = "이 기기의 허브 연결을 지워요. 허브에서의 폐기는 aam-hub revoke로 따로 해야 해요.")]
     Leave,
     #[command(about = "허브 연결, 닿는지, 받아 쓰는 계정 수를 보여 줘요.")]
@@ -762,6 +771,7 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
         },
         Action::Hub { action } => match action {
             HubAction::Join { name } => hub::join(paths, name.as_deref())?,
+            HubAction::Request { url, name, json } => hub::request(paths, &url, name.as_deref(), json)?,
             HubAction::Leave => hub::leave(paths)?,
             HubAction::Status { json } => hub::status(paths, json)?,
         },

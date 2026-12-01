@@ -16,7 +16,7 @@ use aam_protocol::{
     hub::{access_value, normalize_url, Invite, ACCESS_ID_HEADER, ACCESS_SECRET_HEADER, MARKER_HEADER},
     secure, ApiError, Paths,
 };
-use reqwest::{blocking::Client, redirect::Policy};
+use reqwest::{blocking::Client, redirect::Policy, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -24,7 +24,9 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const CLIENT_FILE: &str = "hub-client.json";
@@ -201,8 +203,16 @@ fn access_denied_error() -> ApiError {
 
 /// 본문은 64 KiB까지만 읽고, 넘으면 응답이 아닌 것으로 봐요.
 fn send(client: &Client, url: &str, access: Access<'_>, token: Option<&str>, body: Option<&Value>) -> Result<Reply, ApiError> {
-    let mut request = if body.is_some() { client.post(url) } else { client.get(url) };
-    request = request.header(ACCESS_ID_HEADER, access.id).header(ACCESS_SECRET_HEADER, access.secret);
+    let method = if body.is_some() { Method::POST } else { Method::GET };
+    send_as(client, method, url, Some(access), token, body)
+}
+
+/// `access`가 없으면 Access 헤더를 붙이지 않아요(공개 승인 요청 경로).
+fn send_as(client: &Client, method: Method, url: &str, access: Option<Access<'_>>, token: Option<&str>, body: Option<&Value>) -> Result<Reply, ApiError> {
+    let mut request = client.request(method, url);
+    if let Some(access) = access {
+        request = request.header(ACCESS_ID_HEADER, access.id).header(ACCESS_SECRET_HEADER, access.secret);
+    }
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
@@ -344,6 +354,215 @@ fn join_with(paths: &Paths, invite: &str, name: Option<&str>) -> Result<(), ApiE
     write_client(paths, &record)?;
     println!("허브 {url}에 기기 {} 로 등록했어요. 계정은 1분쯤 안에 omp에 나타나요.", record.device_id);
     Ok(())
+}
+
+// ---- 승인 코드로 붙이기 ----
+
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// 허브가 알려 준 만료 시각을 믿을 수 없을 때(기기 시계 차이) 쓰는 기본 대기 시간.
+const DEFAULT_CLAIM_WAIT: Duration = Duration::from_secs(10 * 60);
+const MAX_CLAIM_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Ctrl+C·종료 신호가 오면 켜져요.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_stop_handlers() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: 핸들러는 원자 변수 하나만 바꾸는 async-signal-safe 함수예요.
+        unsafe {
+            libc::signal(signal, on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn install_stop_handlers() {}
+
+/// `https://`를 빼고 넣은 주소도 받아요.
+fn parse_hub_url(input: &str) -> Result<String, ApiError> {
+    let text = input.trim();
+    let full = if text.starts_with("https://") || text.starts_with("http://") { text.to_string() } else { format!("https://{text}") };
+    normalize_url(&full).ok_or_else(|| {
+        error("HUB_URL_INVALID", "허브 주소 형식이 맞지 않아요. ojak-hub.lapal.ai처럼 호스트 이름만 넣어 주세요(IP 주소·경로는 받지 않아요).")
+    })
+}
+
+fn is_claim_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_claim_secret(value: &str) -> bool {
+    (20..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn response_invalid() -> ApiError {
+    error("HUB_RESPONSE_INVALID", "허브 응답 형식이 맞지 않아요. 허브와 이 기기의 Ojak 버전, 주소를 확인해 주세요.")
+}
+
+fn claim_expired() -> ApiError {
+    error("HUB_CLAIM_EXPIRED", "승인 요청이 만료됐거나 거절됐어요. 새로 연결 요청을 만들어 주세요.")
+}
+
+struct Claim {
+    id: String,
+    secret: String,
+    code: String,
+    expires_at: u64,
+}
+
+fn create_claim(client: &Client, url: &str, name: &str) -> Result<Claim, ApiError> {
+    let reply = send_as(client, Method::POST, &format!("{url}/hub/v1/claims"), None, None, Some(&json!({"name": name})))?;
+    if !reply.from_hub {
+        // Cloudflare가 대신 만든 응답이거나 다른 서버예요.
+        return Err(if reply.status == 200 || reply.status == 201 { response_invalid() } else { unreachable_error() });
+    }
+    if reply.status == 429 && reply.error_code().as_deref() == Some("HUB_CLAIM_LIMITED") {
+        return Err(error("HUB_CLAIM_LIMITED", "승인 요청이 너무 많아요. 10분쯤 뒤에 다시 시도해 주세요."));
+    }
+    if reply.status != 201 {
+        return Err(response_invalid());
+    }
+    let body = reply.json().unwrap_or(Value::Null);
+    let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let claim = Claim { id: text("claimId"), secret: text("secret"), code: text("code"), expires_at: body.get("expiresAt").and_then(Value::as_u64).unwrap_or(0) };
+    let valid = is_claim_id(&claim.id) && is_claim_secret(&claim.secret) && claim.code.len() == 6 && claim.code.bytes().all(|byte| byte.is_ascii_digit()) && claim.expires_at > 0;
+    if !valid {
+        return Err(response_invalid());
+    }
+    Ok(claim)
+}
+
+/// 승인을 기다리는 최대 시간. 허브의 만료 시각이 기기 시계와 어긋나 쓸 수 없으면 기본값을 써요.
+fn claim_wait(expires_at: u64, now: u64) -> Duration {
+    let remaining = expires_at.saturating_sub(now);
+    if remaining == 0 || remaining > MAX_CLAIM_WAIT.as_millis() as u64 {
+        DEFAULT_CLAIM_WAIT
+    } else {
+        Duration::from_millis(remaining)
+    }
+}
+
+enum Poll {
+    Pending,
+    Approved(Box<HubClient>),
+}
+
+fn poll_claim(client: &Client, url: &str, claim: &Claim) -> Result<Poll, ApiError> {
+    // 일시적 실패(닿지 않음, Cloudflare·허브의 5xx)는 계속 시도해요.
+    let Ok(reply) = send_as(client, Method::GET, &format!("{url}/hub/v1/claims/{}", claim.id), None, Some(&claim.secret), None) else {
+        return Ok(Poll::Pending);
+    };
+    if !reply.from_hub {
+        // 표시 없는 200은 다른 서버라서 기기 키로 받지 않아요.
+        return if reply.status == 200 { Err(response_invalid()) } else { Ok(Poll::Pending) };
+    }
+    match reply.status {
+        404 => return Err(claim_expired()),
+        200 => {}
+        _ => return Ok(Poll::Pending),
+    }
+    let body = reply.json().unwrap_or(Value::Null);
+    match body.get("state").and_then(Value::as_str) {
+        Some("pending") => Ok(Poll::Pending),
+        Some("approved") => {
+            let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+            let hub_url = normalize_url(text("url")).ok_or_else(response_invalid)?;
+            let record = HubClient {
+                version: 1,
+                url: hub_url,
+                device_id: text("deviceId").to_string(),
+                token: text("token").to_string(),
+                access_client_id: text("accessClientId").to_string(),
+                access_client_secret: text("accessClientSecret").to_string(),
+                joined_at: now_ms(),
+            };
+            if !is_device_id(&record.device_id) || !is_device_key(&record.token) || !access_value(&record.access_client_id) || !access_value(&record.access_client_secret) {
+                return Err(response_invalid());
+            }
+            Ok(Poll::Approved(Box::new(record)))
+        }
+        _ => Err(response_invalid()),
+    }
+}
+
+/// 기다리는 동안 멈춤 신호를 자주 확인해요. 신호가 오면 `true`.
+fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50).min(end.saturating_duration_since(Instant::now())));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+fn cancel_claim(client: &Client, url: &str, claim: &Claim) {
+    let _ = send_as(client, Method::DELETE, &format!("{url}/hub/v1/claims/{}", claim.id), None, Some(&claim.secret), None);
+}
+
+pub(crate) enum RequestEvent<'a> {
+    Code { code: &'a str, expires_at: u64 },
+    Joined { device_id: &'a str, url: &'a str },
+}
+
+/// `aam hub request`: 승인 코드를 만들고, 이미 붙은 기기가 승인할 때까지 기다려요.
+pub(crate) fn request(paths: &Paths, url: &str, name: Option<&str>, as_json: bool) -> Result<(), ApiError> {
+    install_stop_handlers();
+    request_with(paths, url, name, POLL_INTERVAL, &STOP, &mut |event| {
+        let line = match (&event, as_json) {
+            (RequestEvent::Code { code, expires_at }, true) => json!({"event": "code", "code": code, "expiresAt": expires_at}).to_string(),
+            (RequestEvent::Joined { device_id, url }, true) => json!({"event": "joined", "deviceId": device_id, "url": url}).to_string(),
+            (RequestEvent::Code { code, expires_at }, false) => format!(
+                "승인 코드: {code}\n이미 연결된 기기의 Ojak › 연결 › 기기 허브 › 새 기기 승인에 이 코드를 넣어 주세요. {}까지 유효해요. 승인을 기다리는 중이에요(Ctrl+C로 취소).",
+                format_time(*expires_at)
+            ),
+            (RequestEvent::Joined { device_id, url }, false) => format!("허브 {url}에 기기 {device_id} 로 등록했어요. 계정은 1분쯤 안에 omp에 나타나요."),
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    })
+}
+
+fn request_with(paths: &Paths, url: &str, name: Option<&str>, interval: Duration, stop: &AtomicBool, emit: &mut dyn FnMut(RequestEvent<'_>)) -> Result<(), ApiError> {
+    let url = parse_hub_url(url)?;
+    let name = match name {
+        Some(name) => validate_name(name)?,
+        None => default_name(),
+    };
+    let already = || error("HUB_ALREADY_JOINED", "이미 허브에 연결돼 있어요. 다른 허브에 등록하려면 먼저 aam hub leave를 실행해 주세요.");
+    if client_path(paths).exists() {
+        return Err(already());
+    }
+    let client = http_client()?;
+    let claim = create_claim(&client, &url, &name)?;
+    emit(RequestEvent::Code { code: &claim.code, expires_at: claim.expires_at });
+    let deadline = Instant::now() + claim_wait(claim.expires_at, now_ms()) + Duration::from_secs(5);
+    loop {
+        if sleep_unless_stopped(interval, stop) {
+            cancel_claim(&client, &url, &claim);
+            return Err(error("HUB_REQUEST_CANCELLED", "연결 요청을 취소했어요."));
+        }
+        match poll_claim(&client, &url, &claim)? {
+            Poll::Approved(record) => {
+                if client_path(paths).exists() {
+                    return Err(already());
+                }
+                write_client(paths, &record)?;
+                emit(RequestEvent::Joined { device_id: &record.device_id, url: &record.url });
+                return Ok(());
+            }
+            Poll::Pending if Instant::now() >= deadline => return Err(claim_expired()),
+            Poll::Pending => {}
+        }
+    }
 }
 
 pub(crate) fn leave(paths: &Paths) -> Result<(), ApiError> {
@@ -750,5 +969,143 @@ mod tests {
         leave(&paths).unwrap();
         assert!(!client_path(&paths).exists());
         let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    const PUBLIC_URL: &str = "https://ojak-hub.lapal.ai";
+    const CLAIM_ID: &str = "0123456789abcdef0123456789abcdef";
+    const CLAIM_SECRET: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde";
+    const DEVICE_KEY: &str = "ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01ef01";
+
+    fn created() -> (u16, bool, String) {
+        (201, true, json!({"claimId": CLAIM_ID, "secret": CLAIM_SECRET, "code": "123456", "expiresAt": now_ms() + 600_000}).to_string())
+    }
+
+    fn approved(url: &str) -> (u16, bool, String) {
+        (
+            200,
+            true,
+            json!({"state": "approved", "deviceId": "0a1b2c3d", "token": DEVICE_KEY, "url": url, "accessClientId": "0a1b.access", "accessClientSecret": "cfast_Secret9"}).to_string(),
+        )
+    }
+
+    fn pending() -> (u16, bool, String) {
+        (200, true, json!({"state": "pending", "expiresAt": now_ms() + 500_000}).to_string())
+    }
+
+    fn run(paths: &Paths, url: &str, stop: &AtomicBool) -> (Result<(), ApiError>, Vec<String>) {
+        let mut events = Vec::new();
+        let result = request_with(paths, url, Some("새 맥북"), Duration::from_millis(10), stop, &mut |event| {
+            events.push(match event {
+                RequestEvent::Code { code, .. } => format!("code:{code}"),
+                RequestEvent::Joined { device_id, url } => format!("joined:{device_id}:{url}"),
+            });
+        });
+        (result, events)
+    }
+
+    #[test]
+    fn request_without_scheme_gets_https_and_bad_addresses_are_refused() {
+        assert_eq!(parse_hub_url("ojak-hub.lapal.ai").unwrap(), "https://ojak-hub.lapal.ai");
+        assert_eq!(parse_hub_url(" https://Ojak-Hub.lapal.ai/ ").unwrap(), "https://ojak-hub.lapal.ai");
+        assert_eq!(parse_hub_url("http://127.0.0.1:4031").unwrap(), "http://127.0.0.1:4031");
+        for bad in ["", "192.168.0.110", "http://hub.example.com", "hub.example.com/path", "hub", "https://user@hub.example.com"] {
+            assert_eq!(parse_hub_url(bad).unwrap_err().code, "HUB_URL_INVALID", "{bad}");
+        }
+    }
+
+    #[test]
+    fn approved_request_writes_the_client_file_without_sending_access_headers() {
+        let paths = temp_paths();
+        let stop = AtomicBool::new(false);
+        let (url, requests) = fake_hub(vec![created(), pending(), (502, false, "error code: 502".into()), approved(PUBLIC_URL)]);
+        let (result, events) = run(&paths, &url, &stop);
+        result.unwrap();
+        assert_eq!(events, vec!["code:123456".to_string(), format!("joined:0a1b2c3d:{PUBLIC_URL}")]);
+        let create = requests.recv().unwrap();
+        assert!(create.starts_with("POST /hub/v1/claims ") && create.contains("새 맥북"), "{create}");
+        let poll = requests.recv().unwrap();
+        assert!(poll.starts_with(&format!("GET /hub/v1/claims/{CLAIM_ID} ")) && poll.contains(&format!("Bearer {CLAIM_SECRET}")), "{poll}");
+        let all = [create, poll, requests.recv().unwrap(), requests.recv().unwrap()];
+        for request in &all {
+            let lower = request.to_ascii_lowercase();
+            assert!(!lower.contains("cf-access-client-id") && !lower.contains("cf-access-client-secret"), "{request}");
+        }
+        let record = read_client(&paths).unwrap().unwrap();
+        assert_eq!((record.device_id.as_str(), record.token.as_str(), record.url.as_str()), ("0a1b2c3d", DEVICE_KEY, PUBLIC_URL));
+        assert_eq!((record.access_client_id.as_str(), record.access_client_secret.as_str()), ("0a1b.access", "cfast_Secret9"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(client_path(&paths)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // 이미 붙어 있으면 허브에 묻기 전에 거절한다.
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_ALREADY_JOINED");
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn expired_or_rejected_request_ends_with_claim_expired_and_no_file() {
+        let paths = temp_paths();
+        let stop = AtomicBool::new(false);
+        let (url, _requests) = fake_hub(vec![created(), pending(), (404, true, r#"{"error":{"code":"HUB_CLAIM_NOT_FOUND","message":"x"}}"#.into())]);
+        let (result, events) = run(&paths, &url, &stop);
+        assert_eq!(result.unwrap_err().code, "HUB_CLAIM_EXPIRED");
+        assert_eq!(events, vec!["code:123456".to_string()]);
+        assert!(!client_path(&paths).exists());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn unmarked_responses_are_not_trusted() {
+        let paths = temp_paths();
+        let stop = AtomicBool::new(false);
+        // 표시 없는 201은 허브의 답이 아니에요.
+        let (url, _requests) = fake_hub(vec![(201, false, created().2)]);
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_RESPONSE_INVALID");
+        // 표시 없는 200 승인 응답으로는 기기 키를 받지 않아요.
+        let (url, _requests) = fake_hub(vec![created(), (200, false, approved("http://127.0.0.1:9").2)]);
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_RESPONSE_INVALID");
+        assert!(!client_path(&paths).exists());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn creation_failures_are_mapped() {
+        let paths = temp_paths();
+        let stop = AtomicBool::new(false);
+        let (url, _requests) = fake_hub(vec![(429, true, r#"{"error":{"code":"HUB_CLAIM_LIMITED","message":"x"}}"#.into())]);
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_CLAIM_LIMITED");
+        let (url, _requests) = fake_hub(vec![(502, false, "error code: 502".into())]);
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_UNREACHABLE");
+        let (url, _requests) = fake_hub(vec![(201, true, r#"{"claimId":"zz","secret":"s","code":"12","expiresAt":1}"#.into())]);
+        assert_eq!(run(&paths, &url, &stop).0.unwrap_err().code, "HUB_RESPONSE_INVALID");
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        assert_eq!(run(&paths, &format!("http://{closed}"), &stop).0.unwrap_err().code, "HUB_UNREACHABLE");
+        assert!(!client_path(&paths).exists());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn stopping_cancels_the_claim_on_the_hub() {
+        let paths = temp_paths();
+        let stop = AtomicBool::new(true);
+        let (url, requests) = fake_hub(vec![created(), (204, true, String::new())]);
+        let (result, _) = run(&paths, &url, &stop);
+        assert_eq!(result.unwrap_err().code, "HUB_REQUEST_CANCELLED");
+        let _create = requests.recv().unwrap();
+        let cancel = requests.recv().unwrap();
+        assert!(cancel.starts_with(&format!("DELETE /hub/v1/claims/{CLAIM_ID} ")) && cancel.contains(&format!("Bearer {CLAIM_SECRET}")), "{cancel}");
+        assert!(!client_path(&paths).exists());
+        let _ = fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn wait_uses_the_hub_expiry_only_when_it_is_plausible() {
+        assert_eq!(claim_wait(1_000_000, 400_000), Duration::from_millis(600_000));
+        assert_eq!(claim_wait(1_000, 5_000), DEFAULT_CLAIM_WAIT);
+        assert_eq!(claim_wait(u64::MAX, 0), DEFAULT_CLAIM_WAIT);
     }
 }

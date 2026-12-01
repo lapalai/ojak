@@ -1,12 +1,14 @@
 //! `hub-devices.json`: 등록된 기기와 아직 쓰지 않은 페어링 코드. 키와 코드는 sha256만 저장해요.
+//! `hub-claims.json`: 새 기기가 코드로 올린 승인 요청. 비밀·코드는 sha256만, 기기 키는 받아 갈 때 처음 만들어요.
 //!
-//! 쓰기는 같은 프로세스 mutex와 파일 잠금(`hub-devices.lock`)으로 막고, 항상 읽은 뒤 고쳐서
-//! 임시 파일에 쓰고 바꿔치기해요. 그래서 실행 중인 `serve`와 `pair`·`revoke`가 서로의 변경을 잃지 않아요.
+//! 쓰기는 같은 프로세스 mutex와 파일 잠금(`hub-devices.lock`·`hub-claims.lock`)으로 막고, 항상 읽은 뒤 고쳐서
+//! 임시 파일에 쓰고 바꿔치기해요. 그래서 실행 중인 `serve`와 `pair`·`revoke`·`approve`가 서로의 변경을 잃지 않아요.
 
 use aam_protocol::{secure, ApiError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -18,6 +20,13 @@ pub const CODE_LENGTH: usize = 10;
 pub const NAME_LIMIT: usize = 60;
 const SEEN_INTERVAL_MS: i64 = 60_000;
 const PENDING_LIMIT: usize = 20;
+pub const CLAIM_CODE_LENGTH: usize = 6;
+const CLAIM_TOTAL_LIMIT: usize = 20;
+const CLAIM_ADDRESS_LIMIT: usize = 3;
+const CLAIM_WINDOW_MS: i64 = 10 * 60 * 1000;
+const APPROVE_FAILURE_LIMIT: usize = 5;
+const CLAIMS_FILE: &str = "hub-claims.json";
+const CLAIMS_LOCK_FILE: &str = "hub-claims.lock";
 const STATE_FILE: &str = "hub-devices.json";
 const LOCK_FILE: &str = "hub-devices.lock";
 const HUB_FILE: &str = "hub.json";
@@ -82,6 +91,9 @@ pub enum Auth {
 pub struct Store {
     home: PathBuf,
     guard: Mutex<()>,
+    claims_guard: Mutex<()>,
+    /// 승인하는 쪽(기기 ID, 허브 CLI는 `host`)별 틀린 코드 시각. 프로세스 메모리에만 둬요.
+    approve_failures: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 pub fn sha256_hex(text: &str) -> String {
@@ -213,7 +225,7 @@ fn lock_file(_path: &Path) -> std::io::Result<FileLock> {
 
 impl Store {
     pub fn new(home: &Path) -> Self {
-        Self { home: home.to_path_buf(), guard: Mutex::new(()) }
+        Self { home: home.to_path_buf(), guard: Mutex::new(()), claims_guard: Mutex::new(()), approve_failures: Mutex::new(HashMap::new()) }
     }
 
     fn path(&self) -> PathBuf {
@@ -285,9 +297,7 @@ impl Store {
             }
             let Some(index) = matched else { return Ok((None, state.pending.len() != before)) };
             state.pending.remove(index);
-            let key = new_key();
-            let id = new_id(&state.devices);
-            state.devices.push(Device { id: id.clone(), name: name.to_string(), key_sha256: sha256_hex(&key), created_at: now, last_seen_at: None, revoked: false });
+            let (id, key) = add_device(state, name, now);
             Ok((Some((id, key)), true))
         })
     }
@@ -345,6 +355,281 @@ impl Store {
             device.revoked = true;
             Ok((true, true))
         })
+    }
+}
+
+/// 기기 레코드를 만들고 기기 키 평문을 돌려줘요. 평문은 디스크에 쓰지 않아요.
+fn add_device(state: &mut State, name: &str, now: i64) -> (String, String) {
+    let key = new_key();
+    let id = new_id(&state.devices);
+    state.devices.push(Device { id: id.clone(), name: name.to_string(), key_sha256: sha256_hex(&key), created_at: now, last_seen_at: None, revoked: false });
+    (id, key)
+}
+
+/// 6자리 승인 코드에서 공백을 빼요. 숫자 6자리가 아니면 `None`.
+pub fn normalize_claim_code(input: &str) -> Option<String> {
+    let code: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
+    (code.len() == CLAIM_CODE_LENGTH && code.bytes().all(|byte| byte.is_ascii_digit())).then_some(code)
+}
+
+fn new_claim_code() -> String {
+    loop {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        let number = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        // 10^6의 배수 경계 밖은 버려서 쏠림을 없애요.
+        if number < 4_294_000_000 {
+            return format!("{:06}", number % 1_000_000);
+        }
+    }
+}
+
+/// base64url(패딩 없음).
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 2);
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        let emit = chunk.len() + 1;
+        for index in 0..emit {
+            out.push(TABLE[((value >> (18 - 6 * index)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn new_claim_secret() -> String {
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let bytes: Vec<u8> = first.as_bytes().iter().chain(second.as_bytes()).copied().collect();
+    base64url(&bytes)
+}
+
+fn claim_code_hash(id: &str, code: &str) -> String {
+    sha256_hex(&format!("{id}:{code}"))
+}
+
+/// 새 기기의 승인 요청 하나. 비밀·코드는 해시만 있고 기기 키는 아직 없어요.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Claim {
+    id: String,
+    secret_sha256: String,
+    code_sha256: String,
+    name: String,
+    created_at: i64,
+    expires_at: i64,
+    approved: bool,
+    address_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClaimState {
+    version: u32,
+    #[serde(default)]
+    claims: Vec<Claim>,
+}
+
+impl Default for ClaimState {
+    fn default() -> Self {
+        Self { version: 1, claims: Vec::new() }
+    }
+}
+
+/// 새 승인 요청을 만든 결과. 비밀과 코드는 이때만 평문으로 나가요.
+pub struct NewClaim {
+    pub id: String,
+    pub secret: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+/// 승인을 기다리는 요청 목록의 한 줄. 코드는 담지 않아요(승인하는 사람이 새 기기 화면의 코드를 직접 넣어요).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimInfo {
+    pub name: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// 요청을 만든 쪽이 조회한 결과. 모르는 ID·틀린 비밀·만료·이미 받아 감은 모두 `Missing`이에요.
+pub enum Collected {
+    Missing,
+    Pending { expires_at: i64 },
+    Approved { device_id: String, key: String, config: HubConfig },
+}
+
+impl Store {
+    fn claims_path(&self) -> PathBuf {
+        self.home.join(CLAIMS_FILE)
+    }
+
+    fn read_claims(&self) -> Result<ClaimState, ApiError> {
+        let unreadable = || error("HUB_STATE_UNREADABLE", "hub-claims.json을 읽지 못했어요. 앱 폴더 권한과 파일 내용을 확인해 주세요.");
+        let text = match fs::read_to_string(self.claims_path()) {
+            Ok(text) => text,
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(ClaimState::default()),
+            Err(_) => return Err(unreadable()),
+        };
+        let state: ClaimState = serde_json::from_str(&text).map_err(|_| unreadable())?;
+        if state.version != 1 {
+            return Err(unreadable());
+        }
+        Ok(state)
+    }
+
+    /// `mutate`와 같은 방식으로 `hub-claims.json`만 잠그고 고쳐요. 기기 파일 잠금과 겹치지 않게 이 잠금을 먼저 잡아요.
+    fn mutate_claims<T>(&self, change: impl FnOnce(&mut ClaimState) -> Result<(T, bool), ApiError>) -> Result<T, ApiError> {
+        let _guard = self.claims_guard.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.home.exists() {
+            secure::restrict_dir(&self.home).map_err(|_| error("HUB_STATE_WRITE_FAILED", "앱 폴더를 만들지 못했어요. 폴더 권한을 확인해 주세요."))?;
+        }
+        let _file = lock_file(&self.home.join(CLAIMS_LOCK_FILE)).map_err(|_| error("HUB_STATE_WRITE_FAILED", "hub-claims.json을 잠그지 못했어요. 앱 폴더 권한을 확인해 주세요."))?;
+        let mut state = self.read_claims()?;
+        let (value, changed) = change(&mut state)?;
+        if changed {
+            let failed = || error("HUB_STATE_WRITE_FAILED", "hub-claims.json을 쓰지 못했어요. 앱 폴더 권한을 확인해 주세요.");
+            let text = serde_json::to_string_pretty(&state).map_err(|_| failed())?;
+            atomic_write(&self.home, CLAIMS_FILE, &text).map_err(|_| failed())?;
+        }
+        Ok(value)
+    }
+
+    /// 새 승인 요청을 만들어요. `address`는 요청한 곳의 주소(해시만 저장해요). 한도를 넘으면 `HUB_CLAIM_LIMITED`.
+    pub fn create_claim(&self, name: &str, address: &str, now: i64) -> Result<NewClaim, ApiError> {
+        let limited = || error("HUB_CLAIM_LIMITED", "승인 요청이 너무 많아요. 10분쯤 뒤에 다시 시도해 주세요.");
+        let address_hash = sha256_hex(address);
+        let created = self.mutate_claims(|state| {
+            let before = state.claims.len();
+            state.claims.retain(|claim| claim.expires_at > now);
+            let pruned = state.claims.len() != before;
+            let from_address = state.claims.iter().filter(|claim| claim.address_sha256 == address_hash && now - claim.created_at < CLAIM_WINDOW_MS).count();
+            if state.claims.len() >= CLAIM_TOTAL_LIMIT || from_address >= CLAIM_ADDRESS_LIMIT {
+                return Ok((None, pruned));
+            }
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let code = loop {
+                let candidate = new_claim_code();
+                let hash = claim_code_hash(&id, &candidate);
+                // 코드는 해시에 ID를 섞어 저장하므로, 겹치는지는 기존 요청마다 같은 코드로 다시 계산해 봐요.
+                if !state.claims.iter().any(|claim| constant_eq(&claim.code_sha256, &claim_code_hash(&claim.id, &candidate))) {
+                    break (candidate, hash);
+                }
+            };
+            let secret = new_claim_secret();
+            let expires_at = now + CODE_TTL_MS;
+            state.claims.push(Claim {
+                id: id.clone(),
+                secret_sha256: sha256_hex(&secret),
+                code_sha256: code.1,
+                name: name.to_string(),
+                created_at: now,
+                expires_at,
+                approved: false,
+                address_sha256: address_hash.clone(),
+            });
+            Ok((Some(NewClaim { id, secret, code: code.0, expires_at }), true))
+        })?;
+        created.ok_or_else(limited)
+    }
+
+    /// 요청을 만든 쪽의 조회. 승인됐으면 이때 기기를 등록하고(기기 키는 지금 처음 만들어요) 요청을 지워요.
+    /// `hub.json`을 읽지 못하거나 기기 파일을 쓰지 못하면 요청을 그대로 두고 오류를 돌려줘요(다시 조회할 수 있어요).
+    /// 요청 잠금을 잡은 채 기기 잠금을 잡아요. 기기 쪽은 요청 잠금을 잡지 않으니 서로 기다리지 않아요.
+    pub fn collect_claim(&self, id: &str, secret: &str, now: i64) -> Result<Collected, ApiError> {
+        let secret_hash = sha256_hex(secret);
+        self.mutate_claims(|state| {
+            let before = state.claims.len();
+            state.claims.retain(|claim| claim.expires_at > now);
+            let pruned = state.claims.len() != before;
+            let mut matched = None;
+            for (index, claim) in state.claims.iter().enumerate() {
+                if claim.id == id && constant_eq(&claim.secret_sha256, &secret_hash) {
+                    matched = Some(index);
+                }
+            }
+            let Some(index) = matched else { return Ok((Collected::Missing, pruned)) };
+            if !state.claims[index].approved {
+                return Ok((Collected::Pending { expires_at: state.claims[index].expires_at }, pruned));
+            }
+            let config = read_hub_config(&self.home)?;
+            let name = state.claims[index].name.clone();
+            let (device_id, key) = self.mutate(|devices| Ok((add_device(devices, &name, now), true)))?;
+            state.claims.remove(index);
+            Ok((Collected::Approved { device_id, key, config }, true))
+        })
+    }
+
+    /// 요청을 만든 쪽의 취소. 없으면 `false`.
+    pub fn cancel_claim(&self, id: &str, secret: &str, now: i64) -> Result<bool, ApiError> {
+        let secret_hash = sha256_hex(secret);
+        self.mutate_claims(|state| {
+            let before = state.claims.len();
+            state.claims.retain(|claim| claim.expires_at > now);
+            let pruned = state.claims.len() != before;
+            let matched = state.claims.iter().position(|claim| claim.id == id && constant_eq(&claim.secret_sha256, &secret_hash));
+            match matched {
+                Some(index) => {
+                    state.claims.remove(index);
+                    Ok((true, true))
+                }
+                None => Ok((false, pruned)),
+            }
+        })
+    }
+
+    /// 승인을 기다리는 요청(코드 없이). 쓰기 없이 읽기만 해요.
+    pub fn pending_claims(&self, now: i64) -> Result<Vec<ClaimInfo>, ApiError> {
+        Ok(self
+            .read_claims()?
+            .claims
+            .into_iter()
+            .filter(|claim| claim.expires_at > now && !claim.approved)
+            .map(|claim| ClaimInfo { name: claim.name, created_at: claim.created_at, expires_at: claim.expires_at })
+            .collect())
+    }
+
+    /// 승인하는 쪽이 넣은 코드로 요청을 승인하고 그 기기 이름을 돌려줘요. 승인하는 기기마다 10분에 5번 틀리면 잠가요
+    /// (잠긴 동안은 맞는 코드도 받지 않아요). 이미 승인한 요청에 같은 코드를 다시 넣으면 이름만 다시 돌려줘요.
+    pub fn approve_claim(&self, approver: &str, code: &str, now: i64) -> Result<String, ApiError> {
+        {
+            let mut table = self.approve_failures.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(times) = table.get_mut(approver) {
+                times.retain(|at| now - *at < CLAIM_WINDOW_MS);
+                if times.len() >= APPROVE_FAILURE_LIMIT {
+                    return Err(error("HUB_CLAIM_LOCKED", "틀린 코드를 너무 많이 넣어 잠시 막았어요. 10분쯤 뒤에 다시 시도해 주세요."));
+                }
+            }
+        }
+        let code = normalize_claim_code(code);
+        let name = self.mutate_claims(|state| {
+            let before = state.claims.len();
+            state.claims.retain(|claim| claim.expires_at > now);
+            let pruned = state.claims.len() != before;
+            let Some(code) = code.as_deref() else { return Ok((None, pruned)) };
+            let mut matched = None;
+            for (index, claim) in state.claims.iter().enumerate() {
+                if constant_eq(&claim.code_sha256, &claim_code_hash(&claim.id, code)) {
+                    matched = Some(index);
+                }
+            }
+            let Some(index) = matched else { return Ok((None, pruned)) };
+            let claim = &mut state.claims[index];
+            let newly = !claim.approved;
+            claim.approved = true;
+            Ok((Some(claim.name.clone()), newly || pruned))
+        })?;
+        match name {
+            Some(name) => Ok(name),
+            None => {
+                let mut table = self.approve_failures.lock().unwrap_or_else(|e| e.into_inner());
+                if table.len() >= 4096 {
+                    table.retain(|_, times| times.iter().any(|at| now - *at < CLAIM_WINDOW_MS));
+                }
+                table.entry(approver.to_string()).or_default().push(now);
+                Err(error("HUB_CLAIM_NOT_FOUND", "그 코드의 승인 요청이 없어요. 새 기기 화면의 코드를 다시 확인해 주세요."))
+            }
+        }
     }
 }
 

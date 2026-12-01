@@ -118,6 +118,19 @@ export const hubLeave = () => native<null>("hub_leave");
 export const hubHostInfo = () => native<HubHostInfo>("hub_host_info");
 export const hubPair = () => native<HubInvite>("hub_pair");
 export const hubRevoke = (deviceId: string) => native<null>("hub_revoke", { deviceId });
+/// 승인 코드로 새 기기 붙이기. 요청하는 새 PC는 `hubRequestStart`(`aam hub request --json` 자식 프로세스)로 코드를 받고 `hubRequestStatus`를 조회한다.
+/// 승인하는 쪽은 붙어 있는 기기면 서비스 RPC(`hubApprovals`·`hubApprove`), 허브 기기면 `aam-hub` CLI(`hubHostApprovals`·`hubHostApprove`)다. 목록에는 코드가 없다.
+export interface HubRequestStart { requestId: string; code: string; expiresAt: number }
+export interface HubRequestStatus { state: "pending" | "joined" | "failed"; deviceId?: string; error?: ApiError }
+export interface HubClaim { name: string; createdAt: number; expiresAt: number }
+export interface HubApproved { name: string }
+export const hubRequestStart = (url: string, name?: string | null) => native<HubRequestStart>("hub_request_start", { url, name: name ?? null });
+export const hubRequestStatus = (requestId: string) => native<HubRequestStatus>("hub_request_status", { requestId });
+export const hubRequestCancel = (requestId: string) => native<null>("hub_request_cancel", { requestId });
+export const hubApprovals = () => rpc<{ claims: HubClaim[] }>("hub.approvals");
+export const hubApprove = (code: string) => rpc<HubApproved>("hub.approve", { code });
+export const hubHostApprovals = () => native<{ claims: HubClaim[] }>("hub_host_approvals");
+export const hubHostApprove = (code: string) => native<HubApproved>("hub_host_approve", { code });
 /// bridge.log에서 모은 (공급자, 모델, 계정)별 요청 시계열. `series`·`total`은 대화 요청, `auxiliary`는 judge 같은 보조 요청 수다. `series`는 오래된 구간부터 5분 단위다.
 export interface UsageBucket { provider: string; model: string; account: string; series: number[]; total: number; auxiliary: number; sessions: string[] }
 export interface BridgeUsage { binMinutes: number; from: number; to: number; buckets: UsageBucket[] }

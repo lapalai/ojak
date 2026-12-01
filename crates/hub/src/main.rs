@@ -13,8 +13,8 @@ use aam_protocol::{
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use server::{Backend, Hub, Listing};
-use state::{read_hub_config, write_hub_config, DeviceInfo, HubConfig, Store, CODE_TTL_MS};
+use server::{Backend, Hub, Listing, HOST_APPROVER};
+use state::{read_hub_config, write_hub_config, ClaimInfo, DeviceInfo, HubConfig, Store, CODE_TTL_MS};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::{Arc, Mutex},
@@ -23,6 +23,7 @@ use std::{
 
 const LISTING_CACHE: Duration = Duration::from_secs(2);
 const DEFAULT_PORT: u16 = 4030;
+const DEFAULT_CLAIM_PORT: u16 = 4031;
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,8 @@ enum Action {
     Serve {
         #[arg(long, default_value_t = DEFAULT_PORT, help = "열 포트. cloudflared ingress의 service 포트와 같아야 해요")]
         port: u16,
+        #[arg(long, default_value_t = DEFAULT_CLAIM_PORT, help = "새 기기의 승인 요청만 받는 포트. cloudflared ingress의 /hub/v1/claims 규칙 포트와 같아야 해요")]
+        claim_port: u16,
         /// 시험과 이 기기 안 확인용. Cloudflare Access를 거치지 않은 요청도 받아요. 운영에서는 쓰지 않아요.
         #[arg(long, hide = true)]
         no_access_check: bool,
@@ -63,6 +66,18 @@ enum Action {
     #[command(about = "허브 주소와 등록된 기기를 보여 줘요. 서비스 토큰은 보여 주지 않아요.")]
     Info {
         #[arg(long, help = "{\"url\":\"…\",\"devices\":[…]} 한 줄로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
+    },
+    #[command(about = "승인을 기다리는 새 기기 요청을 보여 줘요. 코드는 보여 주지 않아요(새 기기 화면의 코드를 직접 넣어야 해요).")]
+    Approvals {
+        #[arg(long, help = "{\"claims\":[{name,createdAt,expiresAt}]} 한 줄로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
+    },
+    #[command(about = "새 기기 화면에 뜬 6자리 코드로 그 기기의 연결 요청을 승인해요.")]
+    Approve {
+        #[arg(help = "새 기기 화면의 6자리 코드")]
+        code: String,
+        #[arg(long, help = "{\"name\":\"…\"} 한 줄로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
         json: bool,
     },
     #[command(about = "등록된 기기를 보여 줘요.")]
@@ -154,14 +169,24 @@ fn setup(paths: &Paths, url: &str, access_client_id: &str) -> Result<(), ApiErro
     Ok(())
 }
 
-fn serve(paths: &Paths, port: u16, access_check: bool) -> Result<(), ApiError> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let listener = TcpListener::bind(address).map_err(|_| {
-        ApiError::new("HUB_BIND_FAILED", format!("127.0.0.1:{port}를 열지 못했어요. 이미 쓰는 프로그램이 있어요. --port로 다른 포트를 적고 cloudflared 설정의 포트도 같게 맞춰 주세요."))
-    })?;
-    let address = listener.local_addr().unwrap_or(address);
-    eprintln!("hub start bind={address} access-check={access_check} version={}", env!("CARGO_PKG_VERSION"));
+fn bind(port: u16, flag: &str) -> Result<TcpListener, ApiError> {
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).map_err(|_| {
+        ApiError::new("HUB_BIND_FAILED", format!("127.0.0.1:{port}를 열지 못했어요. 이미 쓰는 프로그램이 있어요. {flag}로 다른 포트를 적고 cloudflared 설정의 포트도 같게 맞춰 주세요."))
+    })
+}
+
+fn serve(paths: &Paths, port: u16, claim_port: u16, access_check: bool) -> Result<(), ApiError> {
+    let listener = bind(port, "--port")?;
+    let claim_listener = bind(claim_port, "--claim-port")?;
+    let address = listener.local_addr().map_err(|_| ApiError::new("HUB_BIND_FAILED", "열린 주소를 확인하지 못했어요."))?;
+    let claim_address = claim_listener.local_addr().map_err(|_| ApiError::new("HUB_BIND_FAILED", "열린 주소를 확인하지 못했어요."))?;
+    eprintln!("hub start bind={address} claim-bind={claim_address} access-check={access_check} version={}", env!("CARGO_PKG_VERSION"));
     let hub = Arc::new(Hub::new(Store::new(&paths.home), Box::new(ServiceBackend { paths: paths.clone(), cache: Mutex::new(None) }), access_check));
+    let claims = Arc::clone(&hub);
+    std::thread::Builder::new()
+        .name("hub-claims".into())
+        .spawn(move || claims.serve_claims(claim_listener))
+        .map_err(|_| ApiError::new("HUB_BIND_FAILED", "승인 요청 listener를 시작하지 못했어요."))?;
     hub.serve(listener);
     Ok(())
 }
@@ -237,6 +262,47 @@ fn revoke(paths: &Paths, id: &str, as_json: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 승인을 기다리는 요청 목록(코드 없이).
+fn approvals_value(paths: &Paths, now: i64) -> Result<serde_json::Value, ApiError> {
+    Ok(json!({"claims": Store::new(&paths.home).pending_claims(now)?}))
+}
+
+fn claim_table(claims: &[ClaimInfo], now: i64) -> String {
+    if claims.is_empty() {
+        return "승인을 기다리는 요청이 없어요. 새 기기에서 연결 요청을 먼저 보내 주세요.".to_string();
+    }
+    let mut lines = vec!["이름  /  요청  /  남은 시간".to_string()];
+    for claim in claims {
+        lines.push(format!("{}  /  {}  /  {}분", claim.name, format_time(claim.created_at), ((claim.expires_at - now).max(0) + 59_999) / 60_000));
+    }
+    lines.push("새 기기 화면의 6자리 코드를 aam-hub approve <코드>로 넣어 승인해 주세요.".to_string());
+    lines.join("\n")
+}
+
+fn approvals(paths: &Paths, as_json: bool) -> Result<(), ApiError> {
+    let now = now_ms();
+    let value = approvals_value(paths, now)?;
+    if as_json {
+        println!("{value}");
+    } else {
+        let claims = Store::new(&paths.home).pending_claims(now)?;
+        println!("{}", claim_table(&claims, now));
+    }
+    Ok(())
+}
+
+/// 허브 기기 자신이 승인해요. 승인자는 `host` 하나로 봐요.
+fn approve(paths: &Paths, code: &str, as_json: bool) -> Result<(), ApiError> {
+    let name = Store::new(&paths.home).approve_claim(HOST_APPROVER, code, now_ms())?;
+    eprintln!("hub claim-approved by={HOST_APPROVER}");
+    if as_json {
+        println!("{}", json!({"name": name}));
+    } else {
+        println!("{name}의 연결 요청을 승인했어요. 그 기기가 곧 연결돼요. 기기 이름이 맞지 않으면 aam-hub devices로 확인해 바로 폐기하세요.");
+    }
+    Ok(())
+}
+
 /// `--json`을 준 명령만 코드를 함께 낸다(앱이 코드를 되살려 안내를 고른다). 사람이 읽는 출력은 문장만 둔다.
 fn failure_line(failure: &ApiError, as_json: bool) -> String {
     if as_json { format!("{} ({})", failure.message, failure.code) } else { failure.message.clone() }
@@ -249,14 +315,16 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
-    let as_json = matches!(cli.command, Action::Pair { json: true, .. } | Action::Info { json: true } | Action::Revoke { json: true, .. });
+    let as_json = matches!(cli.command, Action::Pair { json: true, .. } | Action::Info { json: true } | Action::Revoke { json: true, .. } | Action::Approvals { json: true } | Action::Approve { json: true, .. });
     let result = Paths::discover()
         .map_err(|_| ApiError::new("PATHS_UNAVAILABLE", "앱 폴더를 확인하지 못했어요."))
         .and_then(|paths| match cli.command {
             Action::Setup { url, access_client_id } => setup(&paths, &url, &access_client_id),
-            Action::Serve { port, no_access_check } => serve(&paths, port, !no_access_check),
+            Action::Serve { port, claim_port, no_access_check } => serve(&paths, port, claim_port, !no_access_check),
             Action::Pair { name_hint, json } => pair(&paths, name_hint.as_deref(), json),
             Action::Info { json } => info(&paths, json),
+            Action::Approvals { json } => approvals(&paths, json),
+            Action::Approve { code, json } => approve(&paths, &code, json),
             Action::Devices { json } => devices(&paths, json),
             Action::Revoke { device_id, json } => revoke(&paths, &device_id, json),
         });
@@ -341,5 +409,26 @@ mod tests {
         let failure = ApiError::new("HUB_NOT_SET_UP", "허브 주소와 서비스 토큰이 없어요.");
         assert_eq!(failure_line(&failure, true), "허브 주소와 서비스 토큰이 없어요. (HUB_NOT_SET_UP)");
         assert_eq!(failure_line(&failure, false), "허브 주소와 서비스 토큰이 없어요.");
+    }
+    /// `approvals --json`은 이름·시각만(코드·비밀 없음), `approve`는 코드로 승인하고 이름만 돌려준다. 실패는 코드 꼬리가 붙는다.
+    #[test]
+    fn approvals_and_approve_json_never_show_codes() {
+        let home = configured_home();
+        let paths = paths_for(&home);
+        let store = Store::new(&home.0);
+        assert_eq!(approvals_value(&paths, now_ms()).unwrap(), json!({"claims": []}));
+        let claim = store.create_claim("새 PC", "203.0.113.5", now_ms()).unwrap();
+        let value = approvals_value(&paths, now_ms()).unwrap();
+        assert_eq!(value["claims"][0]["name"], "새 PC");
+        assert_eq!(value["claims"][0].as_object().unwrap().len(), 3);
+        let text = value.to_string();
+        for secret in [claim.code.as_str(), claim.secret.as_str(), claim.id.as_str()] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        let missing = approve(&paths, "abc", true).unwrap_err();
+        assert_eq!(missing.code, "HUB_CLAIM_NOT_FOUND");
+        assert!(failure_line(&missing, true).ends_with(" (HUB_CLAIM_NOT_FOUND)"));
+        approve(&paths, &claim.code, true).unwrap();
+        assert!(approvals_value(&paths, now_ms()).unwrap()["claims"].as_array().unwrap().is_empty());
     }
 }

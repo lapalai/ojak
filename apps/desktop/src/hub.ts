@@ -81,3 +81,39 @@ export function inviteRemaining(expiresAt: number, now: number): { expired: bool
   const left = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   return { expired: left === 0, minutes: Math.floor(left / 60), seconds: left % 60 };
 }
+
+const APPROVAL_CODE_LENGTH = 6;
+const HOSTNAME = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+/// 허브 주소 입력을 `https://호스트[:포트]`로 바꾼다. `https://`를 빼도 받고, 앞뒤 공백·끝 슬래시·경로는 버린다.
+/// 평문 `http://`는 이 기기 자신(localhost·127.0.0.1)만 허용한다. 주소 모양이 아니면 null이다. 비밀이 아닌 주소만 다룬다.
+export function normalizeHubUrl(input: string): string | null {
+  const text = input.trim();
+  if (!text || /\s/.test(text)) return null;
+  const match = /^(?:(https?):\/\/)?([^/?#]*)(?:[/?#].*)?$/i.exec(text);
+  if (!match) return null;
+  const scheme = (match[1] ?? "https").toLowerCase();
+  const authority = match[2];
+  const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(authority);
+  if (!hostPort || !HOSTNAME.test(hostPort[1])) return null;
+  const host = hostPort[1].toLowerCase();
+  const port = hostPort[2];
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return null;
+  if (scheme === "http" && host !== "localhost" && host !== "127.0.0.1") return null;
+  return `${scheme}://${host}${port !== undefined ? `:${Number(port)}` : ""}`;
+}
+
+/// 승인 코드 입력을 숫자 6자리까지로 줄인다. 붙여 넣은 공백·하이픈·그 밖의 글자는 버린다.
+export function normalizeApprovalCode(input: string): string {
+  return input.replace(/\D/g, "").slice(0, APPROVAL_CODE_LENGTH);
+}
+
+/// 승인 코드를 3자리씩 띄워 보인다(`123456` → `123 456`). 입력 도중의 짧은 값은 있는 만큼만 띄운다.
+export function formatApprovalCode(code: string): string {
+  return code.length > 3 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+}
+
+/// 승인 코드가 6자리를 모두 채웠는지.
+export function isApprovalCodeComplete(code: string): boolean {
+  return /^\d{6}$/.test(code);
+}

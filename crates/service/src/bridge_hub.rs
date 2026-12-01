@@ -8,7 +8,7 @@
 use super::{finish, respond, Request};
 use aam_protocol::{
     hub::{access_value, normalize_url, ACCESS_ID_HEADER, ACCESS_SECRET_HEADER, MARKER_HEADER},
-    Paths,
+    ApiError, Paths,
 };
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
@@ -123,6 +123,86 @@ pub(super) fn hub_accounts(hub: &HubClient) -> Result<Vec<HubAccount>, HubFailur
     }
     let body = read_limited(response).ok_or(HubFailure::Unreachable)?;
     parse_hub_accounts(&serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?).ok_or(HubFailure::Unreachable)
+}
+
+/// 허브에 요청 하나를 보내고 허브가 직접 만든 200 응답의 JSON을 돌려준다(`hub_accounts`와 같은 해석 규칙).
+/// 허브의 오류는 코드를 그대로 쓰고, 닿지 못하면 `HUB_UNREACHABLE`, Access 거절은 `HUB_ACCESS_DENIED`다.
+fn hub_call(hub: &HubClient, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    let unreachable = || ApiError::new("HUB_UNREACHABLE", "허브에 닿지 못했어요. 이 기기의 인터넷 연결과 허브 기기의 aam-hub serve, cloudflared가 켜져 있는지 확인해 주세요.");
+    let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(Duration::from_secs(10));
+    if let Some(body) = body {
+        request = request.header("Content-Type", "application/json").body(body.to_string());
+    }
+    let response = request.send().map_err(|_| unreachable())?;
+    // 허브가 만든 응답에만 표시 헤더가 있다. Cloudflare가 만든 401·403·로그인 리다이렉트는 허브의 답이 아니다.
+    let from_hub = response.headers().contains_key(MARKER_HEADER);
+    let status = response.status().as_u16();
+    let body = read_limited(response);
+    let error_code = || -> Option<String> {
+        let value: Value = serde_json::from_slice(body.as_ref()?).ok()?;
+        value.pointer("/error/code")?.as_str().map(str::to_owned)
+    };
+    let denied = || ApiError::new("HUB_ACCESS_DENIED", "Cloudflare Access가 이 기기의 서비스 토큰을 받아 주지 않았어요. 토큰이 만료됐거나 지워졌는지 확인해 주세요.");
+    match (status, from_hub) {
+        (200, true) => {}
+        (403, true) if error_code().as_deref() == Some("HUB_ACCESS_REQUIRED") => return Err(denied()),
+        (300..=399 | 401 | 403, false) => return Err(denied()),
+        (401, true) => {
+            return Err(ApiError::new("HUB_DEVICE_UNAUTHORIZED", "허브가 이 기기를 받아 주지 않아요. 허브에서 폐기됐다면 aam hub leave 뒤 다시 연결해 주세요."))
+        }
+        (404, true) if error_code().as_deref() == Some("HUB_CLAIM_NOT_FOUND") => {
+            return Err(ApiError::new("HUB_CLAIM_NOT_FOUND", "이 코드의 승인 요청을 찾지 못했어요. 새 기기 화면의 코드가 맞는지, 10분이 지나지 않았는지 확인해 주세요."))
+        }
+        (429, true) if error_code().as_deref() == Some("HUB_CLAIM_LOCKED") => {
+            return Err(ApiError::new("HUB_CLAIM_LOCKED", "틀린 코드를 너무 많이 넣어 잠시 막혔어요. 10분쯤 뒤에 다시 시도해 주세요."))
+        }
+        (400, true) if error_code().as_deref() == Some("HUB_BAD_REQUEST") => {
+            return Err(ApiError::new("HUB_BAD_REQUEST", "허브가 요청 형식을 받아 주지 않았어요. 허브와 이 기기의 Ojak 버전을 확인해 주세요."))
+        }
+        _ => return Err(unreachable()),
+    }
+    body.and_then(|bytes| serde_json::from_slice(&bytes).ok()).ok_or_else(unreachable)
+}
+
+fn display_text(value: &Value) -> Option<String> {
+    value.as_str().filter(|text| !text.is_empty() && text.chars().count() <= 200 && !text.chars().any(char::is_control)).map(str::to_owned)
+}
+
+/// `hub.approvals`: 허브에서 승인을 기다리는 새 기기. 코드는 허브도 알려 주지 않는다.
+pub(super) fn hub_approvals(paths: &Paths) -> Result<Value, ApiError> {
+    let hub = read_hub_client(paths).ok_or_else(not_joined)?;
+    let body = hub_call(&hub, Method::GET, "/hub/v1/approvals", None)?;
+    let invalid = || ApiError::new("HUB_RESPONSE_INVALID", "허브 응답 형식이 맞지 않아요. 허브와 이 기기의 Ojak 버전을 확인해 주세요.");
+    let claims = body
+        .get("claims")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|row| {
+            Some(json!({"name": display_text(row.get("name")?)?, "createdAt": row.get("createdAt")?.as_u64()?, "expiresAt": row.get("expiresAt")?.as_u64()?}))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    Ok(json!({"claims": claims}))
+}
+
+/// `hub.approve {code}`: 새 기기 화면의 6자리 코드를 허브에 넘겨 승인한다. 승인된 기기 이름을 돌려준다.
+pub(super) fn hub_approve(paths: &Paths, code: &str) -> Result<Value, ApiError> {
+    let hub = read_hub_client(paths).ok_or_else(not_joined)?;
+    // 6자리 숫자가 아니면 어떤 요청과도 맞을 수 없다. 허브의 잠금 횟수를 쓰지 않고 같은 오류로 답한다.
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::new("HUB_CLAIM_NOT_FOUND", "이 코드의 승인 요청을 찾지 못했어요. 새 기기 화면의 6자리 코드를 확인해 주세요."));
+    }
+    let body = hub_call(&hub, Method::POST, "/hub/v1/approvals", Some(&json!({"code": code})))?;
+    let name = body
+        .get("name")
+        .and_then(display_text)
+        .ok_or_else(|| ApiError::new("HUB_RESPONSE_INVALID", "허브 응답 형식이 맞지 않아요. 허브와 이 기기의 Ojak 버전을 확인해 주세요."))?;
+    Ok(json!({"name": name}))
+}
+
+fn not_joined() -> ApiError {
+    ApiError::new("HUB_NOT_JOINED", "이 기기는 아직 허브에 연결돼 있지 않아요. 먼저 허브에 연결해 주세요.")
 }
 
 /// 형식이 맞지 않는 응답은 빈 목록이 아니라 실패다(빈 목록으로 보면 떠 있는 gateway를 모두 내린다).
