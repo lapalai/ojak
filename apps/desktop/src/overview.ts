@@ -21,6 +21,8 @@ export interface UsageRow {
   sortKey: string;
   /// API 키 행이면 그 키 계정 ID. 구독 한도 대신 크레딧 상태를 보여 준다.
   apiKeyId?: string;
+  /// 기기 허브에서 받아 쓰는 계정이면 허브가 알려 준 로그인 상태. 이 기기는 이 계정의 한도를 모른다.
+  hub?: { auth: "ok" | "unknown" | "failing" };
 }
 
 export type RowState = Verdict["kind"] | "availableLow";
@@ -105,11 +107,28 @@ export function groupAlias(members: readonly Account[]): string | null {
   return null;
 }
 
-/// 줄 순서. 사용량이 아니라 이름으로 정해 값이 바뀌어도 줄이 뛰지 않는다. 계정을 알 수 없는 경로 기록은 맨 뒤다.
-export function compareRows(a: Pick<UsageRow, "key" | "unknown" | "group" | "sortKey">, b: Pick<UsageRow, "key" | "unknown" | "group" | "sortKey">): number {
-  return Number(a.unknown) - Number(b.unknown) || Number(!a.group) - Number(!b.group) || a.sortKey.localeCompare(b.sortKey) || a.key.localeCompare(b.key);
+/// 줄 순서. 사용량이 아니라 이름으로 정해 값이 바뀌어도 줄이 뛰지 않는다. 구독 계정(이 기기·허브)이 먼저, API 키가 그 뒤, 계정을 알 수 없는 경로 기록은 맨 뒤다.
+type RowOrder = Pick<UsageRow, "key" | "unknown" | "group" | "sortKey" | "hub">;
+export function compareRows(a: RowOrder, b: RowOrder): number {
+  return Number(a.unknown) - Number(b.unknown) || Number(!a.group && !a.hub) - Number(!b.group && !b.hub) || a.sortKey.localeCompare(b.sortKey) || a.key.localeCompare(b.key);
 }
 
+
+// --- 판정을 덮어쓰는 줄 ------------------------------------------------------
+
+export type RowOverride = { kind: "hubExcluded" | "hubLogin" | "hubReady" | "keyExpired" | "keyUnset"; tone: Tone };
+/// 서비스 판정 대신 보여야 하는 상태. 허브 계정은 이 기기에 판정이 없고, API 키는 판정이 '사용 가능'이어도
+/// 풀이 만료됐으면 서비스가 배정에서 빼고(`API_GRANT_EXPIRED`) 금액·기간이 없으면 조직 요금으로 나간다. 해당하지 않으면 null이다.
+export function rowOverride(row: Pick<UsageRow, "hub" | "off">, creditState: string | null): RowOverride | null {
+  if (row.hub) {
+    if (row.off) return { kind: "hubExcluded", tone: "neutral" };
+    return row.hub.auth === "failing" ? { kind: "hubLogin", tone: "warning" } : { kind: "hubReady", tone: "good" };
+  }
+  if (row.off) return null;
+  if (creditState === "expired") return { kind: "keyExpired", tone: "neutral" };
+  if (creditState === "unset") return { kind: "keyUnset", tone: "warning" };
+  return null;
+}
 
 // --- 한도 고르기 -----------------------------------------------------------
 

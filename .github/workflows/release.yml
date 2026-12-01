@@ -1,5 +1,5 @@
 # gh, not tauri-apps/tauri-action: the project build is scripts/build.mjs, which
-# compiles the aam and aam-service sidecars and then runs `tauri build`.
+# compiles the aam, aam-service and aam-hub sidecars and then runs `tauri build`.
 # tauri-action always invokes `tauri build` itself, so it would skip that sidecar
 # step or build twice. It also does not write SHA256SUMS, which install.sh requires.
 # This workflow builds once and stages a draft with the DMG, updater archive,

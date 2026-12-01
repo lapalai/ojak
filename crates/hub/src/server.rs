@@ -43,6 +43,13 @@ pub struct HubAccount {
     pub provider: String,
     pub identity_key: String,
     pub account_key: String,
+    /// 이 기기의 공식 CLI 로그인 상태(`ok` · `unknown` · `failing`). 예전 서비스는 값을 주지 않아 `unknown`이다.
+    #[serde(default = "unknown_auth")]
+    pub auth: String,
+}
+
+fn unknown_auth() -> String {
+    "unknown".into()
 }
 
 /// 이 기기의 `aam-service`가 알려 주는 "지금 쓸 수 있는 계정"과 내부 listener 포트.
@@ -548,7 +555,7 @@ mod tests {
     }
 
     fn account(id: &str) -> HubAccount {
-        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into() }
+        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into(), auth: "ok".into() }
     }
 
     struct Fixture {
@@ -636,13 +643,24 @@ mod tests {
         let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
         assert_eq!(reply.status, 200);
         assert_eq!(reply.json(), json!({"accounts": [
-            {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab"},
-            {"id":"acct-2","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab"}]}));
+            {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","auth":"ok"},
+            {"id":"acct-2","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","auth":"ok"}]}));
         assert!(!String::from_utf8_lossy(&reply.body).contains("nativePort"));
         fixture.hub.store.revoke(&id).unwrap();
         let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
         assert_eq!(reply.status, 401, "폐기는 재시작 없이 바로 적용돼야 해요");
         assert_eq!(reply.json()["error"]["code"], "HUB_DEVICE_UNAUTHORIZED");
+    }
+
+    /// 예전 서비스는 `auth`·`email`을 주지 않는다. 목록 전체를 실패로 읽지 않고 `unknown`으로 받는다(`email`은 허브가 쓰지 않아 버린다).
+    #[test]
+    fn listing_from_an_older_service_reads_auth_as_unknown() {
+        let old: Listing = serde_json::from_value(json!({"nativePort": 4999, "accounts": [
+            {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab"}]})).unwrap();
+        assert_eq!(old.accounts[0].auth, "unknown");
+        let new: Listing = serde_json::from_value(json!({"nativePort": 4999, "accounts": [
+            {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","email":"a@b.c","auth":"failing"}]})).unwrap();
+        assert_eq!(new.accounts[0].auth, "failing");
     }
 
     #[test]

@@ -14,7 +14,8 @@ import { keyCreditView, paidRoutes, providerCredit, providerCreditText } from ".
 import { apiAccounts } from "./api-credit";
 import type { ApiKeyProvider } from "./types";
 import { FirstSuccessNotice, OnboardingCard } from "./OnboardingCard";
-import { getRecoveryWatches, rpc, setRecoveryWatch, toApiError } from "./api";
+import { getRecoveryWatches, hubStatus, rpc, setRecoveryWatch, toApiError } from "./api";
+import type { HubStatus } from "./api";
 import { canonicalProvider, fullTime, groupAccounts, isCurrentGroup, projectName, providerNames, relativeTime, timeZoneLabel, useAction, useBridge, useCharacters, useWindowVisible } from "./state";
 import type { AccountGroup } from "./state";
 import { PROVIDER_ORDER } from "./types";
@@ -103,6 +104,16 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
     available: watchAvailable, watched,
     set: async (accountId: string, enabled: boolean) => { const next = await setRecoveryWatch(accountId, enabled); setWatched(next); setWatchError(null); return next; },
   }), [watchAvailable, watched]);
+  // 기기 허브에서 받아 쓰는 계정. 허브를 모르는 예전 서비스거나 읽지 못하면 허브 줄 없이 보인다.
+  const [hub, setHub] = useState<HubStatus | null>(null);
+  useEffect(() => {
+    if (!visible || !online) return;
+    let active = true;
+    const load = () => { if (document.hidden) return; hubStatus().then(status => { if (active) setHub(status); }).catch(() => { if (active) setHub(null); }); };
+    load();
+    const interval = window.setInterval(load, 10_000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [visible, online]);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => { if (!visible) return; setNow(Date.now()); const timer = window.setInterval(() => setNow(Date.now()), 30_000); return () => window.clearInterval(timer); }, [visible]);
   const [period, setPeriod] = useState<Period>("60");
@@ -141,6 +152,12 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
       rows.push(row);
       return row;
     };
+    // 허브 계정은 이 기기의 계정 목록에 없다. gateway보다 먼저 줄을 만들어 '계정 목록에 없는 omp 계정'으로 읽히지 않게 한다.
+    for (const shared of hub?.role === "device" ? hub.accounts : []) {
+      const provider = canonicalProvider(shared.provider);
+      if (shared.local || find(provider, shared.email)) continue;
+      rows.push({ key: `hub:${provider}:${shared.accountKey}`, provider, account: shared.email, group: null, cells: [], quotas: [], verdict: null, detail: [], notes: [t("usage.hub.note")], off: !shared.enabled, unknown: false, alias: null, sortKey: "", hub: { auth: shared.auth } });
+    }
     for (const gateway of bridge?.gateways ?? []) {
       const provider = canonicalProvider(gateway.provider);
       const row = find(provider, gateway.email) ?? synthesize(provider, gateway.email);
@@ -189,7 +206,7 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
       ...observation, key: JSON.stringify([model.key, observation.project]), provider: model.provider, model: model.model, route: model.route,
     }))).sort((a, b) => b.lastRecordedAt - a.lastRecordedAt || a.key.localeCompare(b.key));
     return { rows, peak, directCount: observed.filter(model => model.route === "direct").length, unknownCount: observed.filter(model => model.route === "unknown").length, routeDetails };
-  }, [snapshot.accounts, snapshot.quotaSummaries, snapshot.observedSessions, bridge, usage, windowMinutes, reserve, staleAfter, now]);
+  }, [snapshot.accounts, snapshot.quotaSummaries, snapshot.observedSessions, bridge, usage, windowMinutes, reserve, staleAfter, now, hub]);
 
   const lines = rows.flatMap(row => row.cells.filter(cell => cell.route === "bridge").map(cell => ({ row, cell }))).sort((a, b) => b.cell.now - a.cell.now || b.cell.total - a.cell.total);
   const lead = lines[0];
@@ -200,9 +217,10 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
   const workByRow = useMemo(() => Object.fromEntries(rows.map(row => [
     row.key, online && row.group ? activeAccountWork(row.group.members, snapshot.sessions, snapshot.observedSessions ?? []) : [],
   ])), [rows, snapshot.sessions, snapshot.observedSessions, online]);
-  const readyCount = online ? rows.filter(row => row.group && !row.off && row.verdict && ["available", "partial", "reserve", "credits", "extra"].includes(row.verdict.kind)).length : 0;
+  const readyCount = online ? rows.filter(row => !row.off && (row.hub ? row.hub.auth !== "failing" : row.group && row.verdict && ["available", "partial", "reserve", "credits", "extra"].includes(row.verdict.kind))).length : 0;
+  const subscriptionCount = rows.filter(row => (row.group || row.hub) && !row.unknown).length;
   const runningCount = rows.filter(row => workByRow[row.key].length > 0).length;
-  const needsAttention = (row: UsageRow) => !row.off && (!online || !row.verdict || overviewOf(row.verdict, row.quotas, now).state !== "available");
+  const needsAttention = (row: UsageRow) => !row.off && (row.hub ? !online || row.hub.auth === "failing" : !online || !row.verdict || overviewOf(row.verdict, row.quotas, now).state !== "available");
   const attentionCount = rows.filter(needsAttention).length;
   const visibleRows = rows.filter(row => filter === "running" ? workByRow[row.key].length > 0 : filter === "attention" ? needsAttention(row) : true);
   const selected = selectedIds ? visibleRows.find(row => rowIds(row).some(id => selectedIds.includes(id))) : undefined;
@@ -256,7 +274,7 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
     </div>
     <div className="usage-summary">
       {online ? <>
-      <span><span className="dot good" />{t("usage.dashboard.ready", { count: readyCount })}</span>
+      <span><span className="dot good" />{t("usage.dashboard.readyOf", { count: readyCount, total: subscriptionCount })}</span>
       <button type="button" className="text-button" title={t("usage.dashboard.workHelp")} onClick={() => setFilter("running")}><span className={runningCount ? "live inline" : "dot idle"} />{t("usage.dashboard.running", { count: runningCount })}</button>
       {attentionCount > 0 && <button type="button" className="text-button" onClick={() => setFilter("attention")}>{t("usage.dashboard.attention", { count: attentionCount })}</button>}
       </> : <span><span className="dot idle" />{t("usage.dashboard.offline")}</span>}

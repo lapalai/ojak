@@ -576,6 +576,9 @@ async fn rpc(method: String, params: Value) -> Result<Value, ApiError> {
         "lease.reclaim",
         "resetCredits.read",
         "resetCredits.redeem",
+        "hub.status",
+        "hub.accounts",
+        "hub.setAccountEnabled",
     ]
     .contains(&method.as_str())
     {
@@ -875,6 +878,134 @@ async fn run_management(args: Vec<&'static str>) -> Result<String, ApiError> {
     })
     .await
     .map_err(|_| ApiError::new("INTERNAL_ERROR", "설치 작업 처리 중 오류가 발생했습니다"))?
+}
+
+/// 허브 명령(`aam hub …`·`aam-hub …`) 한 번. 초대 문자열 같은 비밀은 `input`으로 stdin에만 넘긴다(argv·환경 변수 금지).
+/// 실패하면 stderr에서 `(<CODE>)` 꼬리만 되살리고, 그 모양이 아니면 원문 대신 고정 문구를 낸다(stderr 원문을 되돌리거나 남기지 않는다).
+fn run_hub_program(exe: PathBuf, args: Vec<String>, input: Option<String>) -> Result<String, ApiError> {
+    let failed = |message: &str| ApiError::new("HUB_COMMAND_FAILED", message);
+    let mut command = Command::new(exe);
+    hidden(&mut command)
+        .args(args)
+        .env("AAM_HOME", paths()?.home)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| failed("허브 프로그램을 실행하지 못했어요."))?;
+    if let Some(input) = input {
+        if let Some(mut stdin) = child.stdin.take() {
+            // 상대가 일찍 끝나 파이프가 닫혀도 여기서 멈추지 않는다. 결과는 종료 상태가 정한다. 쓰고 나면 닫아 한 줄이 끝났음을 알린다.
+            let _ = stdin.write_all(input.as_bytes()).and_then(|_| stdin.write_all(b"\n"));
+        }
+    }
+    let output = child.wait_with_output().map_err(|_| failed("허브 프로그램의 결과를 읽지 못했어요."))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    }
+    Err(hub_failure(&String::from_utf8_lossy(&output.stderr)))
+}
+
+fn hub_failure(stderr: &str) -> ApiError {
+    let error = management_error(stderr);
+    if error.code == "INSTALLATION_ERROR" {
+        ApiError::new("HUB_COMMAND_FAILED", "허브 명령이 실패했어요. 허브 상태를 확인한 뒤 다시 시도해 주세요.")
+    } else {
+        error
+    }
+}
+
+/// 앱에 포함된 `aam-hub`(sidecar)를 먼저, 없으면 `~/.local/bin/aam-hub`.
+fn hub_binary() -> Result<PathBuf, ApiError> {
+    let name = format!("aam-hub{}", std::env::consts::EXE_SUFFIX);
+    let bundled = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(&name)));
+    let installed = aam_protocol::user_home().map(|home| home.join(".local/bin").join(&name));
+    [bundled, installed].into_iter().flatten().find(|path| path.is_file()).ok_or_else(|| {
+        ApiError::new("HUB_BINARY_MISSING", "허브 프로그램(aam-hub)을 찾지 못했어요. 앱을 다시 설치하거나 ~/.local/bin/aam-hub을 확인해 주세요.")
+    })
+}
+
+/// 이 기기가 허브(`aam-hub setup`을 마침)일 때만 허브 프로그램을 부른다.
+fn hub_host_binary() -> Result<PathBuf, ApiError> {
+    if !paths()?.home.join("hub.json").is_file() {
+        return Err(ApiError::new("HUB_NOT_CONFIGURED", "이 기기는 허브로 설정돼 있지 않아요. 허브로 쓰려면 먼저 aam-hub setup을 실행해 주세요."));
+    }
+    hub_binary()
+}
+
+fn valid_device_id(value: &str) -> bool {
+    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// `aam-hub … --json`의 한 줄 출력을 읽는다. 모양이 맞지 않으면 내용을 오류에 넣지 않고 고정 문구를 낸다.
+fn hub_output(text: &str, valid: impl Fn(&Value) -> bool) -> Result<Value, ApiError> {
+    serde_json::from_str::<Value>(text).ok().filter(valid).ok_or_else(|| {
+        ApiError::new("HUB_OUTPUT_INVALID", "허브 프로그램의 응답 형식이 맞지 않아요. 앱과 허브의 Ojak 버전을 확인해 주세요.")
+    })
+}
+
+/// 허브에 등록한다. 초대 문자열(서비스 토큰 포함)은 stdin으로만 넘기고 로그·오류에 남기지 않는다.
+#[tauri::command]
+async fn hub_join(invite: String, name: Option<String>) -> Result<(), ApiError> {
+    let invite = invite.trim().to_owned();
+    if invite.is_empty() || invite.chars().any(char::is_control) {
+        return Err(ApiError::new("HUB_INVITE_INVALID", "초대 문자열 형식이 맞지 않아요. 허브에서 만든 한 줄을 그대로 붙여 넣어 주세요."));
+    }
+    let mut args = vec!["hub".to_owned(), "join".to_owned()];
+    if let Some(name) = name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        // `--name=<값>` 한 덩어리로 넘겨 이름이 `-`로 시작해도 옵션으로 읽히지 않는다.
+        args.push(format!("--name={name}"));
+    }
+    let exe = launcher()?;
+    tauri::async_runtime::spawn_blocking(move || run_hub_program(exe, args, Some(invite)).map(|_| ()))
+        .await
+        .map_err(|_| ApiError::new("INTERNAL_ERROR", "허브 등록 처리 중 오류가 발생했어요."))?
+}
+
+#[tauri::command]
+async fn hub_leave() -> Result<(), ApiError> {
+    let exe = launcher()?;
+    tauri::async_runtime::spawn_blocking(move || run_hub_program(exe, vec!["hub".into(), "leave".into()], None).map(|_| ()))
+        .await
+        .map_err(|_| ApiError::new("INTERNAL_ERROR", "허브 연결 해제 처리 중 오류가 발생했어요."))?
+}
+
+/// 이 기기가 허브일 때 공개 주소와 등록된 기기 목록. 서비스 토큰과 키 해시는 `aam-hub info`가 내지 않는다.
+#[tauri::command]
+async fn hub_host_info() -> Result<Value, ApiError> {
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = run_hub_program(exe, vec!["info".into(), "--json".into()], None)?;
+        hub_output(&text, |value| value.get("url").is_some_and(Value::is_string) && value.get("devices").is_some_and(Value::is_array))
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "허브 정보 처리 중 오류가 발생했어요."))?
+}
+
+/// 새 기기용 초대 문자열(10분·1회용). 서비스 토큰이 들어 있어 화면이 복사용으로만 쓰고 남기지 않는다.
+#[tauri::command]
+async fn hub_pair() -> Result<Value, ApiError> {
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = run_hub_program(exe, vec!["pair".into(), "--json".into()], None)?;
+        hub_output(&text, |value| value.get("invite").is_some_and(Value::is_string) && value.get("expiresAt").is_some_and(Value::is_i64))
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "초대 문자열 처리 중 오류가 발생했어요."))?
+}
+
+#[tauri::command]
+async fn hub_revoke(device_id: String) -> Result<(), ApiError> {
+    let device_id = device_id.trim().to_ascii_lowercase();
+    if !valid_device_id(&device_id) {
+        return Err(ApiError::new("HUB_DEVICE_ID_INVALID", "기기 번호는 8자리 영문·숫자(16진수)예요."));
+    }
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = run_hub_program(exe, vec!["revoke".into(), device_id, "--json".into()], None)?;
+        hub_output(&text, |value| value.get("revoked").is_some_and(Value::is_boolean)).map(|_| ())
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "기기 폐기 처리 중 오류가 발생했어요."))?
 }
 #[tauri::command]
 async fn settings_preview(tool: String) -> Result<Value, ApiError> {
@@ -1590,6 +1721,30 @@ sys.stdout.write(out.decode("utf-8","replace"))
         let args = ["kickstart", "-k", target.as_str()];
         assert_eq!(args, ["kickstart", "-k", "gui/501/ai.aam.service"]);
         assert!(args.iter().all(|arg| !arg.contains([' ', ';', '|', '&', '$', '`'])));
+    }
+
+    #[test]
+    fn hub_stderr_keeps_the_code_but_never_echoes_unknown_text() {
+        let error = hub_failure("aam: 초대 문자열이 맞지 않아요. (HUB_PAIR_REJECTED)\n");
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("HUB_PAIR_REJECTED", "초대 문자열이 맞지 않아요."));
+        // aam-hub --json 오류에는 `aam: ` 머리말이 없다.
+        assert_eq!(hub_failure("허브 주소와 서비스 토큰이 없어요. (HUB_NOT_SET_UP)").code, "HUB_NOT_SET_UP");
+        // 코드 꼬리가 없으면 원문(비밀이 섞였을 수 있다)을 돌려주지 않는다.
+        let error = hub_failure("panic: ojak-hub-1,https://hub.example.com,CODE,id,cfast_Secret9");
+        assert_eq!(error.code, "HUB_COMMAND_FAILED");
+        assert!(!error.message.contains("cfast_Secret9") && !error.message.contains("ojak-hub-1"));
+    }
+
+    #[test]
+    fn hub_revoke_accepts_only_eight_hex_digits_and_hub_output_needs_its_shape() {
+        assert!(valid_device_id("ab12CD34") && valid_device_id("00000000"));
+        for bad in ["", "ab12cd3", "ab12cd345", "ab12cd3g", "-rf12345", "ab12 d34", "ab12cd34;"] {
+            assert!(!valid_device_id(bad), "{bad}");
+        }
+        assert!(hub_output(r#"{"revoked":true}"#, |value| value.get("revoked").is_some_and(Value::is_boolean)).is_ok());
+        let error = hub_output("ojak-hub-1,secret", |_| true).unwrap_err();
+        assert_eq!(error.code, "HUB_OUTPUT_INVALID");
+        assert!(!error.message.contains("secret"));
     }
 }
 fn tray_image() -> tauri::image::Image<'static> {
@@ -2425,7 +2580,12 @@ fn main() {
             restart_after_update,
             service_version_status,
             service_busy_preview,
-            service_restart
+            service_restart,
+            hub_join,
+            hub_leave,
+            hub_host_info,
+            hub_pair,
+            hub_revoke
             ];
             dispatch(invoke)
         })

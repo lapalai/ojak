@@ -14,7 +14,7 @@ use aam_protocol::{
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use server::{Backend, Hub, Listing};
-use state::{read_hub_config, write_hub_config, DeviceInfo, HubConfig, Store};
+use state::{read_hub_config, write_hub_config, DeviceInfo, HubConfig, Store, CODE_TTL_MS};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::{Arc, Mutex},
@@ -57,6 +57,13 @@ enum Action {
     Pair {
         #[arg(long, help = "초대 문자열을 받을 기기를 기억하기 위한 메모(화면에만 보여요)")]
         name_hint: Option<String>,
+        #[arg(long, help = "앱이 읽을 수 있게 {\"invite\":\"…\",\"expiresAt\":<ms>} 한 줄만 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
+    },
+    #[command(about = "허브 주소와 등록된 기기를 보여 줘요. 서비스 토큰은 보여 주지 않아요.")]
+    Info {
+        #[arg(long, help = "{\"url\":\"…\",\"devices\":[…]} 한 줄로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
     },
     #[command(about = "등록된 기기를 보여 줘요.")]
     Devices {
@@ -67,6 +74,8 @@ enum Action {
     Revoke {
         #[arg(help = "aam-hub devices에 보이는 8자리 기기 번호")]
         device_id: String,
+        #[arg(long, help = "{\"revoked\":true|false} 한 줄로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
     },
 }
 
@@ -157,16 +166,48 @@ fn serve(paths: &Paths, port: u16, access_check: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn pair(paths: &Paths, name_hint: Option<&str>) -> Result<(), ApiError> {
+/// 새 1회용 코드를 만들어 초대 문자열을 짠다. 초대 문자열에는 서비스 토큰이 들어 있으니 다른 곳에 쓰지 않아요.
+fn new_invite(paths: &Paths, now: i64) -> Result<Invite, ApiError> {
     let config = read_hub_config(&paths.home)?;
-    let code = Store::new(&paths.home).create_code(now_ms())?;
-    let invite = Invite { url: config.url, code, access_client_id: config.access_client_id, access_client_secret: config.access_client_secret };
+    let code = Store::new(&paths.home).create_code(now)?;
+    Ok(Invite { url: config.url, code, access_client_id: config.access_client_id, access_client_secret: config.access_client_secret })
+}
+
+/// `pair --json`의 출력 한 줄.
+fn pair_json(paths: &Paths, now: i64) -> Result<String, ApiError> {
+    Ok(json!({"invite": new_invite(paths, now)?.encode(), "expiresAt": now + CODE_TTL_MS}).to_string())
+}
+
+fn pair(paths: &Paths, name_hint: Option<&str>, as_json: bool) -> Result<(), ApiError> {
+    if as_json {
+        println!("{}", pair_json(paths, now_ms())?);
+        return Ok(());
+    }
+    let invite = new_invite(paths, now_ms())?;
     if let Some(hint) = name_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
         println!("{hint}에서 등록할 초대 문자열이에요.");
     }
     println!("10분 안에, 등록할 기기에서 aam hub join 을 실행한 뒤 아래 한 줄을 붙여 넣어 주세요.");
     println!("한 번만 쓸 수 있고 다시 보여 주지 않아요. 서비스 토큰이 들어 있으니 다른 곳에 남기지 마세요.");
     println!("{}", invite.encode());
+    Ok(())
+}
+
+/// 허브 주소와 기기 목록. 서비스 토큰(Client ID·Secret)과 키 해시는 담지 않아요.
+fn info_value(paths: &Paths) -> Result<serde_json::Value, ApiError> {
+    let config = read_hub_config(&paths.home)?;
+    let devices = Store::new(&paths.home).devices()?;
+    Ok(json!({"url": config.url, "devices": devices}))
+}
+
+fn info(paths: &Paths, as_json: bool) -> Result<(), ApiError> {
+    let value = info_value(paths)?;
+    if as_json {
+        println!("{value}");
+    } else {
+        println!("허브 주소: {}", value["url"].as_str().unwrap_or_default());
+        println!("{}", device_table(&Store::new(&paths.home).devices()?));
+    }
     Ok(())
 }
 
@@ -180,15 +221,25 @@ fn devices(paths: &Paths, as_json: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn revoke(paths: &Paths, id: &str) -> Result<(), ApiError> {
+fn revoke(paths: &Paths, id: &str, as_json: bool) -> Result<(), ApiError> {
     let id = id.trim().to_ascii_lowercase();
-    if Store::new(&paths.home).revoke(&id)? {
+    let newly = Store::new(&paths.home).revoke(&id)?;
+    if newly {
         eprintln!("hub revoke device={id}");
+    }
+    if as_json {
+        println!("{}", json!({"revoked": newly}));
+    } else if newly {
         println!("기기 {id}를 폐기했어요. 새 요청부터 막혀요. 이미 받은 access token은 만료될 때까지 쓸 수 있어요.");
     } else {
         println!("기기 {id}는 이미 폐기돼 있어요.");
     }
     Ok(())
+}
+
+/// `--json`을 준 명령만 코드를 함께 낸다(앱이 코드를 되살려 안내를 고른다). 사람이 읽는 출력은 문장만 둔다.
+fn failure_line(failure: &ApiError, as_json: bool) -> String {
+    if as_json { format!("{} ({})", failure.message, failure.code) } else { failure.message.clone() }
 }
 
 fn main() {
@@ -198,17 +249,19 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    let as_json = matches!(cli.command, Action::Pair { json: true, .. } | Action::Info { json: true } | Action::Revoke { json: true, .. });
     let result = Paths::discover()
         .map_err(|_| ApiError::new("PATHS_UNAVAILABLE", "앱 폴더를 확인하지 못했어요."))
         .and_then(|paths| match cli.command {
             Action::Setup { url, access_client_id } => setup(&paths, &url, &access_client_id),
             Action::Serve { port, no_access_check } => serve(&paths, port, !no_access_check),
-            Action::Pair { name_hint } => pair(&paths, name_hint.as_deref()),
+            Action::Pair { name_hint, json } => pair(&paths, name_hint.as_deref(), json),
+            Action::Info { json } => info(&paths, json),
             Action::Devices { json } => devices(&paths, json),
-            Action::Revoke { device_id } => revoke(&paths, &device_id),
+            Action::Revoke { device_id, json } => revoke(&paths, &device_id, json),
         });
     if let Err(failure) = result {
-        eprintln!("{}", failure.message);
+        eprintln!("{}", failure_line(&failure, as_json));
         std::process::exit(1);
     }
 }
@@ -230,5 +283,63 @@ mod tests {
         assert!(table.contains("abcd1234") && table.contains("아직 없음") && table.contains("사용 중"));
         let json = serde_json::to_string(&devices).unwrap();
         assert!(!json.to_lowercase().contains("sha") && !json.contains("key"), "{json}");
+    }
+
+    fn configured_home() -> state::TempHome {
+        let home = state::TempHome::new();
+        write_hub_config(&home.0, &HubConfig::new("https://hub.example.com".into(), "0a1b.access".into(), "cfast_Secret9".into())).unwrap();
+        home
+    }
+    fn paths_for(home: &state::TempHome) -> Paths {
+        Paths { socket: home.0.join("service.sock"), database: home.0.join("state.db"), profiles: home.0.join("profiles"), home: home.0.clone() }
+    }
+
+    /// `pair --json`: 한 줄에 초대 문자열과 만료 시각만. 초대 문자열은 서비스 토큰을 담고 `aam hub join`이 읽을 수 있다.
+    #[test]
+    fn pair_json_is_one_line_with_the_invite_and_its_expiry() {
+        let home = configured_home();
+        let now = now_ms();
+        let line = pair_json(&paths_for(&home), now).unwrap();
+        assert!(!line.contains('\n'));
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        assert_eq!(value["expiresAt"], now + CODE_TTL_MS);
+        let invite = Invite::parse(value["invite"].as_str().unwrap()).unwrap();
+        assert_eq!((invite.url.as_str(), invite.access_client_id.as_str(), invite.access_client_secret.as_str()), ("https://hub.example.com", "0a1b.access", "cfast_Secret9"));
+        // 부를 때마다 새 1회용 코드다.
+        let other = Invite::parse(serde_json::from_str::<serde_json::Value>(&pair_json(&paths_for(&home), now).unwrap()).unwrap()["invite"].as_str().unwrap()).unwrap();
+        assert_ne!(invite.code, other.code);
+    }
+
+    /// `info --json`: 주소와 기기 목록뿐이다. 서비스 토큰·키 해시·코드 해시는 나오지 않는다. 설정이 없으면 `HUB_NOT_SET_UP`.
+    #[test]
+    fn info_json_lists_devices_without_service_token_or_key_hashes() {
+        let empty = state::TempHome::new();
+        let missing = info_value(&paths_for(&empty)).unwrap_err();
+        assert_eq!(missing.code, "HUB_NOT_SET_UP");
+        assert!(failure_line(&missing, true).ends_with(" (HUB_NOT_SET_UP)"));
+
+        let home = configured_home();
+        let store = Store::new(&home.0);
+        let code = state::normalize_code(&store.create_code(now_ms()).unwrap()).unwrap();
+        let (id, key) = store.redeem(&code, "맥북", now_ms()).unwrap().unwrap();
+        store.create_code(now_ms()).unwrap();
+        let value = info_value(&paths_for(&home)).unwrap();
+        assert_eq!(value["url"], "https://hub.example.com");
+        assert_eq!(value["devices"][0]["id"], id.as_str());
+        assert_eq!(value["devices"][0]["revoked"], false);
+        let text = value.to_string();
+        let hash = state::sha256_hex(&key);
+        for secret in ["cfast_Secret9", "0a1b.access", "accessClient", key.as_str(), hash.as_str(), "keySha256", "codeSha256"] {
+            assert!(!text.contains(secret), "info가 {secret}을 내보내요: {text}");
+        }
+    }
+
+    /// `--json`을 준 명령만 오류에 코드를 붙인다(앱이 코드를 되살린다).
+    #[test]
+    fn json_failures_carry_the_code_for_the_app_and_plain_ones_do_not() {
+        let failure = ApiError::new("HUB_NOT_SET_UP", "허브 주소와 서비스 토큰이 없어요.");
+        assert_eq!(failure_line(&failure, true), "허브 주소와 서비스 토큰이 없어요. (HUB_NOT_SET_UP)");
+        assert_eq!(failure_line(&failure, false), "허브 주소와 서비스 토큰이 없어요.");
     }
 }

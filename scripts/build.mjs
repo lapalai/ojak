@@ -25,7 +25,7 @@ function run(cmd, args, cwd = root) {
   if (child.error) throw child.error;
   if (child.status !== 0) process.exit(child.status ?? 1);
 }
-run(cargo, ['build', '--release', '-p', 'aam-service', '-p', 'aam-launcher']);
+run(cargo, ['build', '--release', '-p', 'aam-service', '-p', 'aam-launcher', '-p', 'aam-hub']);
 const rustc = existsSync(resolve(homedir(), `.cargo/bin/rustc${exe}`)) ? resolve(homedir(), `.cargo/bin/rustc${exe}`) : 'rustc';
 const version = spawnSync(rustc, ['-vV'], { cwd: root, encoding: 'utf8' });
 if (version.status !== 0) throw new Error('Rust target triple을 확인하지 못했습니다.');
@@ -34,7 +34,7 @@ if (!triple || !/^[a-z0-9_-]+$/.test(triple)) throw new Error('Rust target tripl
 const native = resolve(root, 'apps/desktop/src-tauri');
 mkdirSync(resolve(native, 'binaries'), { recursive: true });
 // Tauri sidecar 이름 규칙: <이름>-<target triple>[.exe]
-for (const name of ['aam', 'aam-service']) copyFileSync(resolve(root, 'target/release', `${name}${exe}`), resolve(native, 'binaries', `${name}-${triple}${exe}`));
+for (const name of ['aam', 'aam-service', 'aam-hub']) copyFileSync(resolve(root, 'target/release', `${name}${exe}`), resolve(native, 'binaries', `${name}-${triple}${exe}`));
 // NSIS needs the new helper before replacing an older installation, and verifies both installed sidecars against this payload.
 if (windows) for (const name of ['aam', 'aam-service']) copyFileSync(resolve(root, 'target/release', `${name}.exe`), resolve(native, 'binaries', `installer-${name}.exe`));
 // Keep the exact service image and matching PDB outside the installer payload.

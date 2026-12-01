@@ -36,6 +36,8 @@ pub(super) struct HubClient {
     pub token: String,
     pub access_id: String,
     pub access_secret: String,
+    /// 등록한 시각(ms). 화면 표시용이다. 없으면 `None`.
+    pub joined_at: Option<i64>,
 }
 
 /// 허브가 알려 준 계정 하나. 이메일이 든 identity는 화면 표시와 gateway 계정 풀에만 쓰고 로그에는 `account_key`만 남긴다.
@@ -44,6 +46,9 @@ pub(super) struct HubAccount {
     pub id: String,
     pub provider: String,
     pub identity: String,
+    /// 허브가 알려 준 로그인 상태: `ok` · `unknown` · `failing`. 예전 허브라 값이 없거나 모르는 값이면 `unknown`.
+    /// gateway를 다시 띄울지 정하는 연결 정보(`HubBinding`)에는 넣지 않는다.
+    pub auth: String,
 }
 
 pub(super) enum HubFailure {
@@ -65,7 +70,7 @@ pub(super) fn is_hub_host(paths: &Paths) -> bool {
 pub(super) fn read_hub_client(paths: &Paths) -> Option<HubClient> {
     let value: Value = serde_json::from_slice(&fs::read(paths.home.join("hub-client.json")).ok()?).ok()?;
     let text = |name: &str| value.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
-    let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")?, access_id: text("accessClientId")?, access_secret: text("accessClientSecret")? };
+    let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")?, access_id: text("accessClientId")?, access_secret: text("accessClientSecret")?, joined_at: value.get("joinedAt").and_then(Value::as_i64) };
     (value.get("version").and_then(Value::as_u64) == Some(1)
         && normalize_url(&client.url).as_deref() == Some(client.url.as_str())
         && client.token.bytes().all(|byte| byte.is_ascii_graphic())
@@ -127,7 +132,12 @@ fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
         let id = text("id")?;
         // 계정 ID는 허브 URL 경로에 들어간다.
         id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_').then_some(())?;
-        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")? })
+        // 허브가 알려 주는 로그인 상태. 없거나 모르는 값이어도 목록 전체를 실패로 만들지 않는다.
+        let auth = match row.get("auth").and_then(Value::as_str) {
+            Some(state @ ("ok" | "unknown" | "failing")) => state,
+            _ => "unknown",
+        };
+        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned() })
     }).collect()
 }
 

@@ -38,9 +38,12 @@ flowchart LR
 |---|---|
 | `aam-hub setup --url <https://호스트> --access-client-id <ID>` | Client Secret을 표준 입력으로 읽어(터미널이면 화면에 보이지 않게) 공개 주소와 서비스 토큰을 `hub.json`에 저장 |
 | `aam-hub serve [--port <포트>]` | `127.0.0.1:<포트>`(기본 4030)에 HTTP API를 연다 |
-| `aam-hub pair [--name-hint <메모>]` | 10분짜리 1회용 코드를 만들고 초대 문자열 한 줄을 출력. `setup` 전이면 `HUB_NOT_SET_UP` |
+| `aam-hub pair [--name-hint <메모>] [--json]` | 10분짜리 1회용 코드를 만들고 초대 문자열 한 줄을 출력. `setup` 전이면 `HUB_NOT_SET_UP`. `--json`은 stdout에 `{"invite":"…","expiresAt":<ms>}` 한 줄만(앱용) |
+| `aam-hub info [--json]` | 허브 주소와 기기 목록. `--json`은 `{"url":"…","devices":[{id,name,createdAt,lastSeenAt,revoked}]}` 한 줄. 서비스 토큰·키 해시는 내지 않는다. 설정이 없으면 `HUB_NOT_SET_UP` |
 | `aam-hub devices [--json]` | 번호·이름·등록·마지막 사용·폐기 여부 |
-| `aam-hub revoke <기기 번호>` | 폐기. 실행 중인 `serve`는 요청마다 파일을 다시 읽어 재시작 없이 적용 |
+| `aam-hub revoke <기기 번호> [--json]` | 폐기. 실행 중인 `serve`는 요청마다 파일을 다시 읽어 재시작 없이 적용. `--json`은 `{"revoked":true\|false}`(이미 폐기돼 있으면 false) |
+
+`--json`을 준 `pair`·`info`·`revoke`는 실패를 stderr에 `<메시지> (<CODE>)`로 낸다(`aam`과 같은 꼬리 형식, 앱이 코드를 되살린다). 그 밖의 호출은 메시지만 낸다. 앱은 sidecar `aam-hub`(번들에 포함, `scripts/build.mjs`·`tauri.conf.json`의 `externalBin`)를 먼저, 없으면 `~/.local/bin/aam-hub`을 부른다([desktop](desktop.md)).
 
 초대 문자열(`aam_protocol::hub::Invite`): `ojak-hub-1,<주소>,<코드>,<Client ID>,<Client Secret>`. 서비스 토큰이 들어 있으므로 기기에서는 `aam hub join` 실행 뒤 표준 입력으로 붙여 넣는다(명령 인자로 받지 않는다). 코드는 한 번만 쓸 수 있지만 **서비스 토큰은 계속 유효하다.** 초대 문자열을 채팅·메모에 남기지 않는다.
 
@@ -48,7 +51,7 @@ flowchart LR
 - `hub.json`(0600): `{"version":1,"url","accessClientId","accessClientSecret"}`. `setup`이 쓴다. 형식이 다르면(예전 `bind` 형식 포함) `HUB_NOT_SET_UP`으로 다시 `setup`하게 한다.
 - `hub-devices.json`(0600): `{"version":1,"pending":[{"codeSha256","expiresAt"}],"devices":[{"id","name","keySha256","createdAt","lastSeenAt","revoked"}]}`. `hub-devices.lock`(flock)과 프로세스 mutex로 막고, 읽고 고쳐서 임시 파일에 쓴 뒤 rename한다. 형식이 깨졌으면 덮어쓰지 않고 `HUB_STATE_UNREADABLE`로 멈춘다. `lastSeenAt`은 기기당 1분에 한 번만 갱신한다.
 - 기기 쪽 `hub-client.json`은 launcher(`aam hub join`)와 `aam-service`가 다룬다([launcher](launcher.md), [omp-bridge](omp-bridge.md)).
-- `hub.accounts` RPC(`aam-service`)가 허브에 계정 목록과 내부 포트를 준다. 허브는 2초만 캐시한다. 옛 서비스(`METHOD_NOT_FOUND`)나 연결 실패는 503 `HUB_SERVICE_UNAVAILABLE`이고, 옛 서비스일 때는 Ojak 업데이트를 안내한다.
+- `hub.accounts` RPC(`aam-service`)가 허브에 계정 목록과 내부 포트를 준다. 허브는 2초만 캐시한다. 옛 서비스(`METHOD_NOT_FOUND`)나 연결 실패는 503 `HUB_SERVICE_UNAVAILABLE`이고, 옛 서비스일 때는 Ojak 업데이트를 안내한다. 계정마다 `auth`(`ok`·`unknown`·`failing`, 서비스가 안 주면 `unknown`)가 있고 `GET /hub/v1/accounts`에 그대로 실린다. 서비스는 표시용 `email`도 주지만 허브는 읽지 않는다. 기기 쪽(`bridge_hub.rs`)은 `auth`가 없거나 모르는 값이면 `unknown`으로 읽고 목록 전체를 실패로 보지 않는다.
 
 ## HTTP (`/hub/v1`)
 허브 프로세스는 평문 HTTP다. 전송 암호화는 기기↔Cloudflare(TLS)와 Cloudflare↔cloudflared(터널)가 맡는다. 오류는 `{"error":{"code","message"}}`(한국어).
@@ -57,7 +60,7 @@ flowchart LR
 |---|---|---|
 | `GET /healthz` | 없음(Access 헤더도 보지 않음) | `{"ok":true,"version"}` |
 | `POST /pair` | 코드 | `{"code","name"}` → `{"deviceId","token"}`. 코드는 1회용·10분. 틀림/만료/사용됨 403 `HUB_PAIR_REJECTED`, 같은 주소 10분 안 5회 실패 뒤 429 `HUB_PAIR_LOCKED` |
-| `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey}]}` |
+| `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey,auth}]}` |
 | `ANY /native/<accountId>/<rest>` | 기기 키 | `127.0.0.1:<nativePort>/native/<accountId>/<rest>?<쿼리>`로 전달. 목록에 없는 계정은 404 `HUB_ACCOUNT_UNAVAILABLE`, 서비스·listener 불가는 503 |
 기기 키가 없거나 모르거나 폐기됐으면 401 `HUB_DEVICE_UNAUTHORIZED`.
 
@@ -112,4 +115,4 @@ flowchart LR
 - 허브의 Access 확인은 헤더 유무뿐이다. cloudflared의 `access.required`를 빼면 서명 검증이 없다(같은 기기의 다른 프로그램이 `127.0.0.1:4030`에 헤더를 지어내 보낼 수 있다. 그래도 기기 키는 필요하다).
 
 ## 테스트
-`~/.cargo/bin/cargo test -p aam-hub` — 설정 파일 왕복·예전 형식 거절, 코드 1회용·만료·잠금(Cloudflare가 적은 주소별), Access 헤더 없는 요청 거절, 401, 프록시 전달·Authorization 교체·Cloudflare 헤더 제거·상태/본문 보존·계정 거절. 모두 loopback과 가짜 내부 listener만 쓴다. 주소·초대 문자열 규칙은 `cargo test -p aam-protocol hub`.
+`~/.cargo/bin/cargo test -p aam-hub` — 설정 파일 왕복·예전 형식 거절, 코드 1회용·만료·잠금(Cloudflare가 적은 주소별), Access 헤더 없는 요청 거절, 401, 프록시 전달·Authorization 교체·Cloudflare 헤더 제거·상태/본문 보존·계정 거절, 예전 서비스 목록의 `auth` 기본값, `pair --json`·`info --json` 출력(서비스 토큰·키 해시 없음)과 `--json` 오류의 코드 꼬리. 모두 loopback과 가짜 내부 listener만 쓴다. 주소·초대 문자열 규칙은 `cargo test -p aam-protocol hub`.

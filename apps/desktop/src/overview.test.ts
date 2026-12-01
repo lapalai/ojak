@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compareRows, criticalLimit, groupAlias, canRelogin, choiceLabel, loginTarget, meaningfulLabel, overviewOf, quotaRows, quotaTone, watchable, watchedMembers, whenBand, windowKind } from "./overview.ts";
+import { compareRows, criticalLimit, groupAlias, canRelogin, choiceLabel, loginTarget, meaningfulLabel, overviewOf, quotaRows, quotaTone, rowOverride, watchable, watchedMembers, whenBand, windowKind } from "./overview.ts";
 import { quotaReading } from "./limits.ts";
 import type { Account, AccountQuotaSummary, QuotaBucket } from "./types.ts";
 
@@ -132,6 +132,25 @@ test("rows are ordered by name, never by usage, and unknown-route rows come last
   const row = (key: string, sortKey: string, unknown = false, hasGroup = true) => ({ key, sortKey, unknown, group: hasGroup ? ({} as never) : null });
   const sorted = [row("z", "zed"), row("route", "", true, false), row("a", "alpha"), row("reg", "beta", false, false)].sort(compareRows).map(item => item.key);
   assert.deepEqual(sorted, ["a", "z", "reg", "route"]);
+});
+
+test("hub accounts sort with subscriptions, ahead of API keys", () => {
+  const hub = { key: "hub", sortKey: "team", unknown: false, group: null, hub: { auth: "ok" as const } };
+  const key = { key: "key", sortKey: "alpha", unknown: false, group: null };
+  const local = { key: "local", sortKey: "zed", unknown: false, group: {} as never };
+  assert.deepEqual([key, local, hub].sort(compareRows).map(item => item.key), ["hub", "local", "key"]);
+});
+
+test("an expired or unpriced key never reads as available, and a hub account has its own status", () => {
+  assert.deepEqual(rowOverride({ off: false }, "expired"), { kind: "keyExpired", tone: "neutral" });
+  assert.deepEqual(rowOverride({ off: false }, "unset"), { kind: "keyUnset", tone: "warning" });
+  assert.equal(rowOverride({ off: false }, "active"), null);
+  assert.equal(rowOverride({ off: false }, null), null);
+  // 배정에서 뺀 키는 기존 '고르기 제외' 판정을 그대로 쓴다.
+  assert.equal(rowOverride({ off: true }, "expired"), null);
+  assert.equal(rowOverride({ off: false, hub: { auth: "failing" } }, null)?.kind, "hubLogin");
+  assert.equal(rowOverride({ off: false, hub: { auth: "unknown" } }, null)?.kind, "hubReady");
+  assert.equal(rowOverride({ off: true, hub: { auth: "ok" } }, null)?.kind, "hubExcluded");
 });
 
 

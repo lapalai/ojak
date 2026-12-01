@@ -13,7 +13,7 @@ mod api_key;
 #[path = "bridge_hub.rs"]
 mod hub;
 
-use crate::{scheduler, store::{accounts, policy}, Service};
+use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
 use hub::{hub_accounts, read_hub_client, HubAccount, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
@@ -819,6 +819,21 @@ struct HubBinding {
     account: String,
 }
 
+/// 마지막 허브 조회 결과(`hub.status`). 조회한 연결(주소·기기)과 함께 두어 다시 등록하면 이어 붙이지 않는다.
+#[derive(Clone)]
+struct HubProbe {
+    url: String,
+    device_id: String,
+    /// `ok` · `unreachable` · `access-denied` · `unauthorized`.
+    state: &'static str,
+    checked_at: i64,
+    /// 실패가 이어진 첫 시각. 성공하면 `None`.
+    failing_since: Option<i64>,
+}
+
+/// 이 기기에서 쓰지 않기로 한 허브 계정(`account_key` 목록)을 담는 서비스 metadata 키.
+const HUB_DISABLED_KEY: &str = "hubDisabledAccounts";
+
 /// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
 #[derive(Clone, PartialEq, Eq)]
 enum Origin {
@@ -856,6 +871,8 @@ struct State {
     broker_known: Option<BrokerIdentities>,
     /// 허브에서 마지막으로 받은 계정 목록과 그때의 연결. 허브에 잠깐 닿지 못해도 떠 있는 gateway를 유지하는 데 쓴다.
     hub_known: Option<(HubClient, Vec<HubAccount>)>,
+    /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
+    hub_probe: Option<HubProbe>,
     native_errors: BTreeMap<String, String>,
     /// 서비스가 마지막으로 broker를 띄운 시각과 그 프로세스(Windows 작업 스케줄러 대체 경로).
     #[cfg(windows)]
@@ -1111,6 +1128,63 @@ impl Bridge {
 
     fn native_port(&self) -> u16 {
         self.native_port.load(Ordering::SeqCst)
+    }
+
+    /// 이 기기에서 끈 허브 계정의 `account_key`. 저장소를 읽지 못하면 아무것도 끄지 않은 것으로 본다.
+    fn hub_disabled(&self) -> BTreeSet<String> {
+        self.service.lock().and_then(|store| metadata::<Vec<String>>(&store.connection, HUB_DISABLED_KEY)).ok().flatten().unwrap_or_default().into_iter().collect()
+    }
+
+    fn record_hub_probe(&self, client: &HubClient, outcome: &'static str) {
+        let at = now_ms();
+        let mut state = self.state();
+        let failing_since = (outcome != "ok").then(|| {
+            state.hub_probe.as_ref()
+                .filter(|probe| probe.url == client.url && probe.device_id == client.device_id)
+                .and_then(|probe| probe.failing_since)
+                .unwrap_or(at)
+        });
+        state.hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: outcome, checked_at: at, failing_since });
+    }
+
+    /// `hub-client.json`이 있으면 허브에 계정 목록을 묻고, 이 기기에서 끄지 않은 계정을 `desired`에 더한다.
+    /// 조회 결과는 `hub_probe`에 남긴다. 허브에 닿았는지(목록을 받았는지)를 돌려준다.
+    fn sync_hub(&self, desired: &mut BTreeMap<(String, String), Origin>, failures: &mut Vec<String>) -> bool {
+        let Some(client) = read_hub_client(&self.paths) else {
+            let mut state = self.state();
+            state.hub_known = None;
+            state.hub_probe = None;
+            return false;
+        };
+        let known = self.state().hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts);
+        let (accounts, outcome) = match hub_accounts(&client) {
+            Ok(accounts) => {
+                self.state().hub_known = Some((client.clone(), accounts.clone()));
+                (accounts, "ok")
+            }
+            Err(HubFailure::Unauthorized) => {
+                self.state().hub_known = None;
+                failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
+                (Vec::new(), "unauthorized")
+            }
+            Err(HubFailure::AccessDenied) => {
+                failures.push("HUB_ACCESS_DENIED: Cloudflare Access가 이 기기의 서비스 토큰을 받아 주지 않았어요. 토큰이 만료됐거나 지워졌는지 확인하고, 새 토큰을 만들었다면 `aam hub leave` 뒤 다시 등록해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                (known.unwrap_or_default(), "access-denied")
+            }
+            Err(HubFailure::Unreachable) => {
+                failures.push("기기 허브에 닿지 못했어요. 인터넷 연결과 허브 기기의 터널 상태를 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                (known.unwrap_or_default(), "unreachable")
+            }
+        };
+        self.record_hub_probe(&client, outcome);
+        // 네트워크 조회가 끝난 뒤에 읽어, 조회 중에 끈 계정이 다시 살아나지 않게 한다.
+        let disabled = self.hub_disabled();
+        for account in accounts.into_iter().filter(|account| supported_hub_provider(&account.provider) && !disabled.contains(&account_key(&account.identity))) {
+            desired.entry((account.provider, account.identity)).or_insert_with(|| Origin::Hub(HubBinding {
+                url: client.url.clone(), device_id: client.device_id.clone(), account: account.id,
+            }));
+        }
+        outcome == "ok"
     }
 
     /// listener 하나를 받아 연결마다 예산(`admission`)을 확인하고 처리 스레드를 띄운다.
@@ -1447,38 +1521,7 @@ impl Bridge {
             }
         }
         // 기기 허브: 이 기기에 로그인이 없는 계정만 채운다. 같은 (공급자, identity)가 이 기기에 있으면 그쪽이 이긴다.
-        let hub = read_hub_client(&self.paths);
-        let mut hub_ok = false;
-        if let Some(client) = &hub {
-            let known = self.state().hub_known.clone().filter(|(seen, _)| seen == client).map(|(_, accounts)| accounts);
-            let accounts = match hub_accounts(client) {
-                Ok(accounts) => {
-                    hub_ok = true;
-                    self.state().hub_known = Some((client.clone(), accounts.clone()));
-                    accounts
-                }
-                Err(HubFailure::Unauthorized) => {
-                    self.state().hub_known = None;
-                    failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
-                    Vec::new()
-                }
-                Err(HubFailure::AccessDenied) => {
-                    failures.push("HUB_ACCESS_DENIED: Cloudflare Access가 이 기기의 서비스 토큰을 받아 주지 않았어요. 토큰이 만료됐거나 지워졌는지 확인하고, 새 토큰을 만들었다면 `aam hub leave` 뒤 다시 등록해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
-                    known.unwrap_or_default()
-                }
-                Err(HubFailure::Unreachable) => {
-                    failures.push("기기 허브에 닿지 못했어요. 인터넷 연결과 허브 기기의 터널 상태를 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
-                    known.unwrap_or_default()
-                }
-            };
-            for account in accounts.into_iter().filter(|account| ALIASES.iter().any(|(_, original)| *original == account.provider)) {
-                desired.entry((account.provider, account.identity)).or_insert_with(|| Origin::Hub(HubBinding {
-                    url: client.url.clone(), device_id: client.device_id.clone(), account: account.id,
-                }));
-            }
-        } else {
-            self.state().hub_known = None;
-        }
+        let hub_ok = self.sync_hub(&mut desired, &mut failures);
         self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| native_ids.contains(id));
         self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| api_ids.contains(id));
         // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다. 허브 계정 gateway도 내부 listener에 long-poll을 건다.
@@ -3746,10 +3789,106 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         return json!({"nativePort": 0, "accounts": []});
     };
     let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .map(|(id, source)| json!({"id": id, "provider": source.provider, "identityKey": source.identity, "accountKey": account_key(&source.identity)}))
+        .map(|(id, source)| json!({
+            "id": id, "provider": source.provider, "identityKey": source.identity, "accountKey": account_key(&source.identity),
+            "email": parse_identity(&source.identity).0, "auth": source.auth_status().state,
+        }))
         .collect();
     accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
     json!({"nativePort": bridge.native_port(), "accounts": accounts})
+}
+
+fn supported_hub_provider(provider: &str) -> bool {
+    ALIASES.iter().any(|(_, original)| *original == provider)
+}
+
+/// `hub.status`: 이 기기의 허브 연결과 마지막 조회 결과, 허브가 알려 준 계정. 이메일 외의 비밀(기기 키·서비스 토큰)은 담지 않는다.
+/// 브릿지가 없거나 꺼져 있으면 허브를 조회하지 않으므로 `role`은 파일로만 판정하고 `state`는 `inactive`다.
+pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
+    let host = hub::is_hub_host(paths);
+    let Some(client) = read_hub_client(paths) else {
+        return json!({"role": "none", "host": host, "url": null, "deviceId": null, "joinedAt": null, "state": "inactive", "checkedAt": null, "failingSince": null, "accounts": []});
+    };
+    let mut outcome = "inactive";
+    let (mut checked_at, mut failing_since) = (None, None);
+    let mut accounts = Vec::new();
+    if let Some(bridge) = bridge {
+        let disabled = bridge.hub_disabled();
+        let active = bridge.enabled.load(Ordering::SeqCst);
+        let mut state = bridge.state();
+        let probe = state.hub_probe.clone().filter(|probe| probe.url == client.url && probe.device_id == client.device_id);
+        let known = state.hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts).unwrap_or_default();
+        if active {
+            outcome = probe.as_ref().map_or("pending", |probe| probe.state);
+            if let Some(probe) = &probe {
+                checked_at = Some(probe.checked_at);
+                failing_since = probe.failing_since;
+            }
+        }
+        for account in known.into_iter().filter(|account| supported_hub_provider(&account.provider)) {
+            let same = |gateway: &Gateway| gateway.provider == account.provider && gateway.identity == account.identity;
+            let local = state.gateways.iter().any(|gateway| gateway.hub.is_none() && same(gateway));
+            let running = state.gateways.iter_mut().any(|gateway| gateway.hub.is_some() && same(&*gateway) && gateway.running());
+            let key = account_key(&account.identity);
+            accounts.push(json!({
+                "accountKey": key, "provider": account.provider, "email": parse_identity(&account.identity).0, "auth": account.auth,
+                "enabled": !disabled.contains(&key), "local": local, "running": running,
+            }));
+        }
+    }
+    json!({
+        "role": "device", "host": host, "url": client.url, "deviceId": client.device_id, "joinedAt": client.joined_at,
+        "state": outcome, "checkedAt": checked_at, "failingSince": failing_since, "accounts": accounts,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubSetAccountEnabled {
+    account_key: String,
+    enabled: bool,
+}
+
+/// `hub.setAccountEnabled`: 이 기기에서 허브 계정 하나를 쓰거나 쓰지 않는다. 끄면 그 gateway를 바로 내리고,
+/// 켜면 다음 동기화(최대 몇 초 뒤)에 띄운다. 허브가 알려 준 적 없는 계정은 `HUB_ACCOUNT_UNKNOWN`이다.
+pub(crate) fn hub_set_account_enabled(bridge: Option<&Arc<Bridge>>, paths: &Paths, request: HubSetAccountEnabled) -> Result<Value, ApiError> {
+    let unknown = || ApiError::new("HUB_ACCOUNT_UNKNOWN", "이 허브 계정을 찾지 못했어요. 목록을 새로 불러온 뒤 다시 시도해 주세요.");
+    let (Some(bridge), Some(client)) = (bridge, read_hub_client(paths)) else { return Err(unknown()) };
+    let HubSetAccountEnabled { account_key: key, enabled } = request;
+    let listed = bridge.state().hub_known.as_ref()
+        .filter(|(seen, _)| seen == &client)
+        .is_some_and(|(_, accounts)| accounts.iter().any(|account| supported_hub_provider(&account.provider) && account_key(&account.identity) == key));
+    {
+        let store = bridge.service.lock()?;
+        let mut disabled = metadata::<Vec<String>>(&store.connection, HUB_DISABLED_KEY)?.unwrap_or_default();
+        let was_disabled = disabled.contains(&key);
+        // 허브 목록에서 사라진 계정도 이미 꺼 둔 것이면 다시 켜서 정리할 수 있다.
+        if !listed && !was_disabled {
+            return Err(unknown());
+        }
+        if enabled {
+            disabled.retain(|stored| stored != &key);
+        } else if !was_disabled {
+            disabled.push(key.clone());
+            disabled.sort();
+        }
+        set_metadata(&store.connection, HUB_DISABLED_KEY, &disabled)?;
+    }
+    let mut state = bridge.state();
+    if enabled {
+        // 다음 tick이 바로 동기화해 gateway를 띄운다.
+        state.synced_at = 0;
+    } else {
+        state.gateways.retain_mut(|gateway| {
+            let remove = gateway.hub.is_some() && account_key(&gateway.identity) == key;
+            if remove {
+                gateway.stop();
+            }
+            !remove
+        });
+    }
+    drop(state);
+    Ok(hub_status(Some(bridge), paths))
 }
 
 #[cfg(test)]
@@ -4846,7 +4985,7 @@ mod tests {
         format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{marker}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
     fn hub_client(url: &str) -> HubClient {
-        HubClient { url: url.into(), device_id: "ab12cd34".into(), token: "device-key".into(), access_id: "0a1b.access".into(), access_secret: "cfast_Secret9".into() }
+        HubClient { url: url.into(), device_id: "ab12cd34".into(), token: "device-key".into(), access_id: "0a1b.access".into(), access_secret: "cfast_Secret9".into(), joined_at: Some(1) }
     }
     fn write_hub_client(home: &Path, url: &str) {
         fs::write(home.join("hub-client.json"), json!({"version":1,"url":url,"deviceId":"ab12cd34","token":"device-key","accessClientId":"0a1b.access","accessClientSecret":"cfast_Secret9","joinedAt":1}).to_string()).unwrap();
@@ -4890,7 +5029,7 @@ mod tests {
         let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
         let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", body)]);
         let accounts = hub_accounts(&hub_client(&url)).ok().unwrap();
-        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into() }]);
+        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), auth: "unknown".into() }]);
         let request = served.join().unwrap().remove(0).to_ascii_lowercase();
         assert!(request.starts_with("get /hub/v1/accounts http/1.1\r\n"), "{request}");
         for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
@@ -5013,6 +5152,158 @@ mod tests {
         let pool = [candidate(&gateway.key(), buckets)];
         assert_eq!(choose(&pool, "anthropic", "claude-sonnet-5-5", Some("s"), true, &HashMap::new(), &[], &[], 10.0, 1), Some(0));
         assert!(!missing_claude_gateway(&[], std::slice::from_ref(&gateway)));
+    }
+
+    const HUB_ACCOUNT: &str = r#"{"id":"acc-9","provider":"anthropic","identityKey":"email:acc-9@example.test|org:o","accountKey":"000000000000"}"#;
+
+    /// 허브에서 계정을 받는 sync 한 번: (desired, 허브에 닿았는지, 실패 문구).
+    fn sync_hub_once(h: &Harness) -> (BTreeMap<(String, String), Origin>, bool, Vec<String>) {
+        let (mut desired, mut failures) = (BTreeMap::new(), Vec::new());
+        let reached = h.bridge.sync_hub(&mut desired, &mut failures);
+        (desired, reached, failures)
+    }
+
+    /// 허브 조회 결과마다 `hub.status`의 state가 바뀌고, 닿지 못해도 마지막으로 받은 계정 목록은 남는다. 폐기되면 목록을 내린다.
+    #[test]
+    fn hub_status_reports_each_probe_outcome_and_keeps_the_last_accounts_unless_the_device_is_rejected() {
+        let h = harness(Duration::from_secs(5));
+        // 연결이 없으면 role만 none이다. 허브 기기 여부(host)는 hub.json이 정한다.
+        let none = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((none["role"].as_str(), none["state"].as_str(), none["host"].as_bool(), none["url"].is_null()), (Some("none"), Some("inactive"), Some(false), true));
+        fs::write(h.home.join("hub.json"), "{}").unwrap();
+        assert_eq!(hub_status(None, &h.bridge.paths)["host"], true);
+        fs::remove_file(h.home.join("hub.json")).unwrap();
+
+        let body = format!(r#"{{"accounts":[{}]}}"#, HUB_ACCOUNT.replace("}", r#","auth":"failing"}"#));
+        let (url, served) = fake_hub(vec![
+            hub_reply("200 OK", true, "", &body),
+            hub_reply("503 Service Unavailable", true, "", "{}"),
+            hub_reply("403 Forbidden", false, "", "<html>"),
+            hub_reply("200 OK", true, "", &body),
+            hub_reply("401 Unauthorized", true, "", "{}"),
+        ]);
+        write_hub_client(&h.home, &url);
+        // 브릿지가 없으면 조회하지 않으므로 role은 파일로 판정하고 state는 inactive다.
+        let inactive = hub_status(None, &h.bridge.paths);
+        assert_eq!((inactive["role"].as_str(), inactive["state"].as_str(), inactive["deviceId"].as_str(), inactive["joinedAt"].as_i64()), (Some("device"), Some("inactive"), Some("ab12cd34"), Some(1)));
+        // 등록했지만 아직 조회 전.
+        let pending = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((pending["state"].as_str(), pending["checkedAt"].is_null(), pending["accounts"].as_array().map(Vec::len)), (Some("pending"), true, Some(0)));
+
+        let (_, reached, failures) = sync_hub_once(&h);
+        assert!(reached && failures.is_empty());
+        let status = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((status["state"].as_str(), status["failingSince"].is_null(), status["checkedAt"].is_i64()), (Some("ok"), true, true));
+        assert_eq!(status["accounts"][0], json!({"accountKey": account_key("email:acc-9@example.test|org:o"), "provider": "anthropic", "email": "acc-9@example.test", "auth": "failing", "enabled": true, "local": false, "running": false}));
+
+        // 닿지 못함: 받아 둔 목록 유지, 실패가 시작된 시각 기록.
+        let (desired, reached, failures) = sync_hub_once(&h);
+        assert!(!reached && failures.len() == 1 && desired.len() == 1);
+        let outage = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!(outage["state"], "unreachable");
+        let since = outage["failingSince"].as_i64().expect("failingSince");
+        assert_eq!(outage["accounts"].as_array().map(Vec::len), Some(1));
+        // Access 거절도 목록 유지. 실패가 이어진 시각은 그대로다.
+        std::thread::sleep(Duration::from_millis(5));
+        let (desired, ..) = sync_hub_once(&h);
+        assert_eq!(desired.len(), 1);
+        let denied = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((denied["state"].as_str(), denied["failingSince"].as_i64()), (Some("access-denied"), Some(since)));
+        assert_eq!(denied["accounts"].as_array().map(Vec::len), Some(1));
+        // 성공하면 failingSince가 비워진다.
+        sync_hub_once(&h);
+        assert!(hub_status(Some(&h.bridge), &h.bridge.paths)["failingSince"].is_null());
+        // 허브가 이 기기를 거절하면 허브 계정을 내린다.
+        let (desired, reached, failures) = sync_hub_once(&h);
+        assert!(!reached && desired.is_empty() && failures[0].starts_with("HUB_DEVICE_UNAUTHORIZED"));
+        let rejected = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((rejected["state"].as_str(), rejected["accounts"].as_array().map(Vec::len)), (Some("unauthorized"), Some(0)));
+        served.join().unwrap();
+
+        // 같은 (공급자, identity)의 로그인이 이 기기에 있으면 local이다. 허브 gateway가 떠 있지 않으면 running도 아니다.
+        h.bridge.state().hub_known = Some((hub_client(&url), vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:acc-9@example.test|org:o".into(), auth: "ok".into() }, HubAccount { id: "acc-x".into(), provider: "google-antigravity-unlisted".into(), identity: "x".into(), auth: "ok".into() }]));
+        h.bridge.state().gateways.push(Gateway { hub: None, native_account: Some("n1".into()), ..hub_gateway(&url, "acc-9", 5000) });
+        let local = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!(local["accounts"].as_array().map(Vec::len), Some(1), "ALIASES에 없는 공급자는 목록에서 뺀다");
+        assert_eq!((local["accounts"][0]["local"].as_bool(), local["accounts"][0]["running"].as_bool()), (Some(true), Some(false)));
+        // 연결 파일이 없어지면 조회 기록도 지운다.
+        fs::remove_file(h.home.join("hub-client.json")).unwrap();
+        sync_hub_once(&h);
+        assert!(h.bridge.state().hub_probe.is_none() && h.bridge.state().hub_known.is_none());
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["role"], "none");
+    }
+
+    /// 끈 계정은 desired에 들어가지 않아 gateway가 생기지 않고, 다시 켜면 생긴다. 끄는 순간 떠 있는 허브 gateway는 내린다.
+    #[test]
+    fn a_disabled_hub_account_gets_no_gateway_and_comes_back_when_enabled_again() {
+        let h = harness(Duration::from_secs(5));
+        let body = format!(r#"{{"accounts":[{HUB_ACCOUNT}]}}"#);
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &body), hub_reply("200 OK", true, "", &body), hub_reply("200 OK", true, "", &body)]);
+        write_hub_client(&h.home, &url);
+        let key = account_key("email:acc-9@example.test|org:o");
+        let set = |key: &str, enabled: bool| hub_set_account_enabled(Some(&h.bridge), &h.bridge.paths, HubSetAccountEnabled { account_key: key.into(), enabled });
+        // 허브가 알려 준 적 없는 계정은 켜고 끌 수 없다.
+        assert_eq!(set(&key, false).unwrap_err().code, "HUB_ACCOUNT_UNKNOWN");
+        let (desired, ..) = sync_hub_once(&h);
+        assert_eq!(desired.len(), 1);
+        assert_eq!(set("ffffffffffff", false).unwrap_err().code, "HUB_ACCOUNT_UNKNOWN");
+
+        // 떠 있던 허브 gateway는 끄는 즉시 내려가고, 다른 계정의 gateway는 그대로다.
+        let identity = "email:acc-9@example.test|org:o";
+        h.bridge.state().gateways.push(Gateway { identity: identity.into(), ..hub_gateway(&url, "acc-9", h.native.port()) });
+        h.bridge.state().gateways.push(Gateway { identity: "email:other@example.test|org:o".into(), port: 4102, ..hub_gateway(&url, "acc-8", h.native.port()) });
+        let status = set(&key, false).unwrap();
+        assert_eq!(status["accounts"][0]["enabled"], false);
+        assert_eq!(h.bridge.state().gateways.iter().map(|gateway| gateway.identity.as_str()).collect::<Vec<_>>(), ["email:other@example.test|org:o"]);
+        assert_eq!(h.bridge.hub_disabled().into_iter().collect::<Vec<_>>(), [key.clone()]);
+        // 같은 값을 다시 꺼도 목록에 한 번만 있다. 허브 목록에서는 그대로 보이고 desired에는 없다.
+        set(&key, false).unwrap();
+        assert_eq!(h.bridge.hub_disabled().len(), 1);
+        let (desired, reached, _) = sync_hub_once(&h);
+        assert!(reached && desired.is_empty(), "끈 계정은 gateway를 만들지 않아요");
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["accounts"][0]["enabled"], false);
+
+        // 다시 켜면 바로 다음 sync가 돌고, desired에 돌아온다.
+        h.bridge.state().synced_at = now_ms();
+        let status = set(&key, true).unwrap();
+        assert_eq!(status["accounts"][0]["enabled"], true);
+        assert_eq!(h.bridge.state().synced_at, 0);
+        let (desired, ..) = sync_hub_once(&h);
+        let origin = desired.get(&("anthropic".to_owned(), identity.to_owned())).expect("다시 켠 계정");
+        assert!(matches!(origin, Origin::Hub(binding) if binding.account == "acc-9"));
+        assert!(h.bridge.hub_disabled().is_empty());
+        served.join().unwrap();
+    }
+
+    /// `auth`가 없는 예전 허브 응답도 읽고, 모르는 값은 unknown이다. auth가 바뀌어도 gateway의 연결 정보는 같아 다시 띄우지 않는다.
+    #[test]
+    fn hub_account_auth_defaults_to_unknown_and_never_restarts_a_gateway() {
+        let rows = |auth: &str| format!(r#"{{"accounts":[{{"id":"a1","provider":"anthropic","identityKey":"i1"{auth}}},{{"id":"a2","provider":"openai-codex","identityKey":"i2","auth":"ok"}},{{"id":"a3","provider":"anthropic","identityKey":"i3","auth":"expired"}},{{"id":"a4","provider":"anthropic","identityKey":"i4","auth":7}}]}}"#);
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &rows("")), hub_reply("200 OK", true, "", &rows(r#","auth":"failing""#))]);
+        let first = hub_accounts(&hub_client(&url)).ok().unwrap();
+        let second = hub_accounts(&hub_client(&url)).ok().unwrap();
+        served.join().unwrap();
+        assert_eq!(first.iter().map(|account| account.auth.as_str()).collect::<Vec<_>>(), ["unknown", "ok", "unknown", "unknown"]);
+        assert_eq!(second[0].auth, "failing");
+
+        let binding = |account: &HubAccount| Origin::Hub(HubBinding { url: url.clone(), device_id: "ab12cd34".into(), account: account.id.clone() });
+        let mut gateways = vec![Gateway { identity: "i1".into(), ..hub_gateway(&url, "a1", 5000) }];
+        let desired: BTreeMap<(String, String), Origin> = [(("anthropic".to_owned(), "i1".to_owned()), binding(&second[0]))].into();
+        retain_gateways(&mut gateways, &desired, 5000);
+        assert_eq!(gateways.len(), 1, "auth만 바뀌면 gateway를 내리지 않아요");
+        assert!(first[0] != second[0] && binding(&first[0]) == binding(&second[0]));
+    }
+
+    /// 허브에 내주는 목록(`hub.accounts`)에 화면용 이메일과 로그인 상태가 붙는다.
+    #[test]
+    fn hub_accounts_listing_carries_the_display_email_and_the_auth_state() {
+        let h = harness(Duration::from_secs(5));
+        register_native(&h, "n1");
+        let listing = hub_accounts_or_empty(Some(&h.bridge));
+        let row = &listing["accounts"][0];
+        assert_eq!((row["id"].as_str(), row["email"].as_str(), row["auth"].as_str()), (Some("n1"), Some("native@example.test"), Some("unknown")));
+        assert_eq!(row["accountKey"], account_key("email:native@example.test|org:org-a"));
+        assert!(row.get("token").is_none());
     }
 
     /// omp 교체 뒤 gateway 재시작: 모델 요청이 진행 중이면 gateway를 건드리지 않고 거절한다. 없으면 멈추고,
