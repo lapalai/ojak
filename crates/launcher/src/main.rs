@@ -293,12 +293,8 @@ enum OmpBridgeAction {
 
 #[derive(Subcommand)]
 enum HubAction {
-    #[command(about = "허브에서 받은 1회용 코드로 이 기기를 등록해요. 허브 주소는 http://IP주소:포트 형식이에요.")]
+    #[command(about = "허브에서 받은 초대 문자열로 이 기기를 등록해요. 초대 문자열은 실행한 뒤 붙여 넣어요(화면에 보이지 않아요).")]
     Join {
-        #[arg(help = "허브 주소(예: http://100.64.1.2:4030)")]
-        url: String,
-        #[arg(help = "허브에서 만든 1회용 코드(예: ABCDE-FGHJK)")]
-        code: String,
         #[arg(long, help = "허브에 보일 기기 이름. 비우면 이 기기의 호스트 이름")]
         name: Option<String>,
     },
@@ -354,24 +350,8 @@ enum ShellAction {
 
 /// API 키를 표준 입력에서 읽는다. 터미널이면 화면에 보이지 않게 한 줄, 파이프면 첫 줄. argv·환경에는 키를 받지 않는다.
 fn read_api_key() -> Result<String, ApiError> {
-    use std::io::{BufRead, IsTerminal, Write};
-    let stdin = std::io::stdin();
-    let terminal = stdin.is_terminal();
-    #[cfg(unix)]
-    let restore = if terminal { hide_echo() } else { None };
-    if terminal {
-        eprint!("Claude Console API 키(입력은 보이지 않아요): ");
-        let _ = std::io::stderr().flush();
-    }
-    let mut line = String::new();
-    let read = stdin.lock().read_line(&mut line);
-    #[cfg(unix)]
-    if let Some(original) = restore {
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
-        eprintln!();
-    }
-    read.map_err(|_| ApiError::new("API_KEY_FORMAT", "표준 입력에서 API 키를 읽지 못했어요."))?;
-    let key = line.trim().to_owned();
+    let key = aam_protocol::secure::read_secret_line("Claude Console API 키(입력은 보이지 않아요): ")
+        .map_err(|_| ApiError::new("API_KEY_FORMAT", "표준 입력에서 API 키를 읽지 못했어요."))?;
     if key.is_empty() {
         return Err(ApiError::new(
             "API_KEY_FORMAT",
@@ -379,19 +359,6 @@ fn read_api_key() -> Result<String, ApiError> {
         ));
     }
     Ok(key)
-}
-
-#[cfg(unix)]
-fn hide_echo() -> Option<libc::termios> {
-    unsafe {
-        let mut original: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
-            return None;
-        }
-        let mut hidden = original;
-        hidden.c_lflag &= !libc::ECHO;
-        (libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) == 0).then_some(original)
-    }
 }
 
 fn path_text(path: PathBuf) -> Result<String, ApiError> {
@@ -794,7 +761,7 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
             OmpBridgeAction::UpdateOmp { check, force } => print_json(&omp_update::update(paths, check, force)?)?,
         },
         Action::Hub { action } => match action {
-            HubAction::Join { url, code, name } => hub::join(paths, &url, &code, name.as_deref())?,
+            HubAction::Join { name } => hub::join(paths, name.as_deref())?,
             HubAction::Leave => hub::leave(paths)?,
             HubAction::Status { json } => hub::status(paths, json)?,
         },

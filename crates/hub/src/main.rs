@@ -1,30 +1,35 @@
-//! `aam-hub`: 이 기기(허브)의 구독 로그인을 Tailscale 안의 내 다른 기기에 빌려주는 프로그램.
+//! `aam-hub`: 이 기기(허브)의 구독 로그인을 내 다른 기기에 빌려주는 프로그램.
 //!
+//! 이 기기 안 주소(127.0.0.1)에만 열어요. 밖에서는 Cloudflare Tunnel과 Access(서비스 토큰)를 거쳐서만 들어와요.
 //! 토큰과 키는 직접 읽지 않아요. 같은 기기의 `aam-service` 내부 listener 앞에서 기기 인증과 계정 거르기만 해요.
 
-mod bind;
 mod server;
 mod state;
 
-use aam_protocol::{call, now_ms, ApiError, Paths};
+use aam_protocol::{
+    call,
+    hub::{access_value, normalize_url, Invite},
+    now_ms, secure, ApiError, Paths,
+};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use server::{Backend, Hub, Listing};
-use state::{read_hub_bind, write_hub_file, DeviceInfo, Store};
+use state::{read_hub_config, write_hub_config, DeviceInfo, HubConfig, Store};
 use std::{
-    net::TcpListener,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const LISTING_CACHE: Duration = Duration::from_secs(2);
+const DEFAULT_PORT: u16 = 4030;
 
 #[derive(Parser)]
 #[command(
     name = "aam-hub",
     version,
     about = "내 다른 기기가 이 기기의 구독 로그인을 빌려 쓰게 해 주는 허브예요.",
-    after_help = "허브는 Tailscale 주소에만 열려요. refresh token과 API 키는 이 기기 밖으로 나가지 않아요."
+    after_help = "허브는 이 기기 안 주소(127.0.0.1)에만 열려요. 다른 기기는 Cloudflare Tunnel과 Access 서비스 토큰을 거쳐 들어와요. refresh token과 API 키는 이 기기 밖으로 나가지 않아요."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,17 +38,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    #[command(about = "허브를 시작해요. Tailscale 주소에만 열어요.")]
-    Serve {
-        #[arg(long, help = "열 주소(예: 100.64.1.2 또는 100.64.1.2:4030). 비우면 tailscale ip -4의 첫 주소, 포트는 4030")]
-        bind: Option<String>,
-        /// 시험과 이 기기 안 확인용. 운영에서는 쓰지 않아요.
-        #[arg(long, hide = true)]
-        allow_loopback: bool,
+    #[command(about = "기기가 접속할 공개 주소와 Cloudflare Access 서비스 토큰을 저장해요. Client Secret은 실행한 뒤 붙여 넣어요(화면에 보이지 않아요).")]
+    Setup {
+        #[arg(long, help = "Cloudflare Tunnel에 연결한 공개 주소(예: https://hub.example.com)")]
+        url: String,
+        #[arg(long, help = "서비스 토큰의 Client ID(예: 0123abcd.access)")]
+        access_client_id: String,
     },
-    #[command(about = "새 기기를 등록할 1회용 코드를 만들어요. 코드는 10분 안에 한 번만 쓸 수 있어요.")]
+    #[command(about = "허브를 시작해요. 이 기기 안 주소(127.0.0.1)에만 열어요.")]
+    Serve {
+        #[arg(long, default_value_t = DEFAULT_PORT, help = "열 포트. cloudflared ingress의 service 포트와 같아야 해요")]
+        port: u16,
+        /// 시험과 이 기기 안 확인용. Cloudflare Access를 거치지 않은 요청도 받아요. 운영에서는 쓰지 않아요.
+        #[arg(long, hide = true)]
+        no_access_check: bool,
+    },
+    #[command(about = "새 기기를 등록할 초대 문자열을 만들어요. 10분 안에 한 번만 쓸 수 있어요.")]
     Pair {
-        #[arg(long, help = "코드를 받을 기기를 기억하기 위한 메모(화면에만 보여요)")]
+        #[arg(long, help = "초대 문자열을 받을 기기를 기억하기 위한 메모(화면에만 보여요)")]
         name_hint: Option<String>,
     },
     #[command(about = "등록된 기기를 보여 줘요.")]
@@ -103,7 +115,7 @@ fn format_time(ms: i64) -> String {
 
 fn device_table(devices: &[DeviceInfo]) -> String {
     if devices.is_empty() {
-        return "등록된 기기가 없어요. aam-hub pair로 코드를 만들어 기기에서 aam hub join을 실행해 주세요.".to_string();
+        return "등록된 기기가 없어요. aam-hub pair로 초대 문자열을 만들어 기기에서 aam hub join을 실행해 주세요.".to_string();
     }
     let mut lines = vec!["번호      이름  /  등록  /  마지막 사용  /  상태".to_string()];
     for device in devices {
@@ -114,32 +126,47 @@ fn device_table(devices: &[DeviceInfo]) -> String {
     lines.join("\n")
 }
 
-fn serve(paths: &Paths, bind: Option<&str>, allow_loopback: bool) -> Result<(), ApiError> {
-    let address = match bind {
-        Some(text) => bind::parse_bind(text, allow_loopback)?,
-        None => bind::tailscale_address(allow_loopback)?,
-    };
-    let listener = TcpListener::bind(address).map_err(|_| {
-        ApiError::new("HUB_BIND_FAILED", "그 주소와 포트를 열지 못했어요. 이미 쓰는 프로그램이 있거나 Tailscale 주소가 이 기기에 없어요. --bind로 다른 포트를 적어 보세요.")
+fn setup(paths: &Paths, url: &str, access_client_id: &str) -> Result<(), ApiError> {
+    let url = normalize_url(url).ok_or_else(|| {
+        ApiError::new("HUB_URL_INVALID", "허브 주소는 https://hub.example.com 처럼 적어 주세요. 경로는 쓸 수 없고, http는 이 기기 안 주소(시험용)만 받아요.")
     })?;
-    // 포트 0 대신 실제로 열린 주소를 기록해요.
+    let invalid = |what: &str| ApiError::new("HUB_ACCESS_TOKEN_INVALID", format!("{what}이 비었거나 쓸 수 없는 글자가 있어요. Cloudflare에서 복사한 값을 그대로 넣어 주세요."));
+    let access_client_id = access_client_id.trim();
+    if !access_value(access_client_id) {
+        return Err(invalid("Client ID"));
+    }
+    let access_client_secret = secure::read_secret_line("서비스 토큰 Client Secret(입력은 보이지 않아요): ")
+        .map_err(|_| ApiError::new("HUB_ACCESS_TOKEN_INVALID", "표준 입력에서 Client Secret을 읽지 못했어요."))?;
+    if !access_value(&access_client_secret) {
+        return Err(invalid("Client Secret"));
+    }
+    write_hub_config(&paths.home, &HubConfig::new(url.clone(), access_client_id.to_owned(), access_client_secret))?;
+    println!("허브 주소 {url}와 서비스 토큰을 저장했어요. aam-hub pair로 기기를 등록할 수 있어요.");
+    Ok(())
+}
+
+fn serve(paths: &Paths, port: u16, access_check: bool) -> Result<(), ApiError> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let listener = TcpListener::bind(address).map_err(|_| {
+        ApiError::new("HUB_BIND_FAILED", format!("127.0.0.1:{port}를 열지 못했어요. 이미 쓰는 프로그램이 있어요. --port로 다른 포트를 적고 cloudflared 설정의 포트도 같게 맞춰 주세요."))
+    })?;
     let address = listener.local_addr().unwrap_or(address);
-    write_hub_file(&paths.home, address)?;
-    eprintln!("hub start bind={address} version={}", env!("CARGO_PKG_VERSION"));
-    let hub = Arc::new(Hub::new(Store::new(&paths.home), Box::new(ServiceBackend { paths: paths.clone(), cache: Mutex::new(None) })));
+    eprintln!("hub start bind={address} access-check={access_check} version={}", env!("CARGO_PKG_VERSION"));
+    let hub = Arc::new(Hub::new(Store::new(&paths.home), Box::new(ServiceBackend { paths: paths.clone(), cache: Mutex::new(None) }), access_check));
     hub.serve(listener);
     Ok(())
 }
 
 fn pair(paths: &Paths, name_hint: Option<&str>) -> Result<(), ApiError> {
-    let bind = read_hub_bind(&paths.home)?;
+    let config = read_hub_config(&paths.home)?;
     let code = Store::new(&paths.home).create_code(now_ms())?;
+    let invite = Invite { url: config.url, code, access_client_id: config.access_client_id, access_client_secret: config.access_client_secret };
     if let Some(hint) = name_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        println!("{hint}에서 등록할 코드예요.");
+        println!("{hint}에서 등록할 초대 문자열이에요.");
     }
-    println!("1회용 코드: {code}");
-    println!("10분 안에, 등록할 기기에서 아래 명령을 실행해 주세요. 코드는 한 번만 쓸 수 있고 다시 보여 주지 않아요.");
-    println!("  aam hub join http://{bind} {code}");
+    println!("10분 안에, 등록할 기기에서 aam hub join 을 실행한 뒤 아래 한 줄을 붙여 넣어 주세요.");
+    println!("한 번만 쓸 수 있고 다시 보여 주지 않아요. 서비스 토큰이 들어 있으니 다른 곳에 남기지 마세요.");
+    println!("{}", invite.encode());
     Ok(())
 }
 
@@ -174,7 +201,8 @@ fn main() {
     let result = Paths::discover()
         .map_err(|_| ApiError::new("PATHS_UNAVAILABLE", "앱 폴더를 확인하지 못했어요."))
         .and_then(|paths| match cli.command {
-            Action::Serve { bind, allow_loopback } => serve(&paths, bind.as_deref(), allow_loopback),
+            Action::Setup { url, access_client_id } => setup(&paths, &url, &access_client_id),
+            Action::Serve { port, no_access_check } => serve(&paths, port, !no_access_check),
             Action::Pair { name_hint } => pair(&paths, name_hint.as_deref()),
             Action::Devices { json } => devices(&paths, json),
             Action::Revoke { device_id } => revoke(&paths, &device_id),

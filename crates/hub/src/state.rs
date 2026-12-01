@@ -156,18 +156,39 @@ fn atomic_write(home: &Path, file: &str, text: &str) -> std::io::Result<()> {
     result
 }
 
-/// `serve`가 실제로 연 주소를 `hub.json`에 적어요. `pair`가 이 주소로 안내 명령을 만들어요.
-pub fn write_hub_file(home: &Path, bind: std::net::SocketAddr) -> Result<(), ApiError> {
-    let text = serde_json::json!({"version": 1, "bind": bind.to_string()}).to_string();
-    atomic_write(home, HUB_FILE, &text).map_err(|_| error("HUB_STATE_WRITE_FAILED", "hub.json을 쓰지 못했어요. 앱 폴더 권한을 확인해 주세요."))
+/// `aam-hub setup`이 적는 공개 주소와 Cloudflare Access 서비스 토큰(`hub.json`, 사용자 전용).
+/// `pair`가 초대 문자열을 만들 때만 읽어요. 서비스 토큰이 들어 있어 `Debug`를 두지 않아요.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubConfig {
+    version: u32,
+    pub url: String,
+    pub access_client_id: String,
+    pub access_client_secret: String,
 }
 
-/// `hub.json`의 주소. `serve`를 한 번도 실행하지 않았으면 오류예요.
-pub fn read_hub_bind(home: &Path) -> Result<std::net::SocketAddr, ApiError> {
-    let missing = || error("HUB_NOT_STARTED", "허브 주소를 찾지 못했어요. 먼저 aam-hub serve를 실행해 주세요.");
+impl HubConfig {
+    pub fn new(url: String, access_client_id: String, access_client_secret: String) -> Self {
+        Self { version: 1, url, access_client_id, access_client_secret }
+    }
+}
+
+pub fn write_hub_config(home: &Path, config: &HubConfig) -> Result<(), ApiError> {
+    let failed = || error("HUB_STATE_WRITE_FAILED", "hub.json을 쓰지 못했어요. 앱 폴더 권한을 확인해 주세요.");
+    let text = serde_json::to_string(config).map_err(|_| failed())?;
+    atomic_write(home, HUB_FILE, &text).map_err(|_| failed())
+}
+
+/// `setup`을 하지 않았거나 내용이 맞지 않으면 오류예요.
+pub fn read_hub_config(home: &Path) -> Result<HubConfig, ApiError> {
+    let missing = || error("HUB_NOT_SET_UP", "허브 주소와 서비스 토큰이 없어요. 먼저 aam-hub setup --url <주소> --access-client-id <ID>를 실행해 주세요.");
     let text = fs::read_to_string(home.join(HUB_FILE)).map_err(|_| missing())?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| missing())?;
-    value.get("bind").and_then(|bind| bind.as_str()).and_then(|bind| bind.parse().ok()).ok_or_else(missing)
+    let config: HubConfig = serde_json::from_str(&text).map_err(|_| missing())?;
+    let valid = config.version == 1
+        && aam_protocol::hub::normalize_url(&config.url).as_deref() == Some(config.url.as_str())
+        && aam_protocol::hub::access_value(&config.access_client_id)
+        && aam_protocol::hub::access_value(&config.access_client_secret);
+    valid.then_some(config).ok_or_else(missing)
 }
 
 #[cfg(unix)]
@@ -427,14 +448,25 @@ mod tests {
     }
 
     #[test]
-    fn hub_file_round_trip_and_missing() {
+    fn hub_config_round_trips_privately_and_rejects_a_stale_or_edited_file() {
         let home = TempHome::new();
-        assert_eq!(read_hub_bind(&home.0).unwrap_err().code, "HUB_NOT_STARTED");
-        let address: std::net::SocketAddr = "100.64.1.2:4030".parse().unwrap();
-        write_hub_file(&home.0, address).unwrap();
-        assert_eq!(read_hub_bind(&home.0).unwrap(), address);
-        let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.0.join(HUB_FILE)).unwrap()).unwrap();
-        assert_eq!(value, serde_json::json!({"version":1,"bind":"100.64.1.2:4030"}));
+        assert_eq!(read_hub_config(&home.0).err().unwrap().code, "HUB_NOT_SET_UP");
+        let config = HubConfig::new("https://hub.example.com".into(), "0a1b.access".into(), "cfast_Secret9".into());
+        write_hub_config(&home.0, &config).unwrap();
+        assert!(read_hub_config(&home.0).ok() == Some(config));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(home.0.join(HUB_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for stale in [
+            r#"{"version":1,"bind":"100.64.1.2:4030"}"#,
+            r#"{"version":1,"url":"http://hub.example.com","accessClientId":"a","accessClientSecret":"b"}"#,
+            r#"{"version":1,"url":"https://hub.example.com","accessClientId":"a","accessClientSecret":"b\r\nX: 1"}"#,
+        ] {
+            fs::write(home.0.join(HUB_FILE), stale).unwrap();
+            assert_eq!(read_hub_config(&home.0).err().unwrap().code, "HUB_NOT_SET_UP", "{stale}");
+        }
     }
 
     #[test]

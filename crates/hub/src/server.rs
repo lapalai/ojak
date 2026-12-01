@@ -1,12 +1,16 @@
 //! 허브 HTTP 서버. 연결마다 스레드 하나, 동시 연결은 64개까지예요.
 //!
+//! 이 기기 안 주소에만 열리고, 다른 기기의 요청은 같은 기기의 cloudflared가 넘겨줘요. Cloudflare Access를
+//! 거친 요청에는 `Cf-Access-Jwt-Assertion`이 붙어요. 이 헤더가 없으면 Access가 꺼졌거나 우회 정책인 것이라 받지 않아요
+//! (서명 검증은 cloudflared의 `access.required`가 해요. 여기서는 설정이 빠진 것을 알아채는 용도예요).
+//!
 //! 사람이 쓰는 경로(`healthz`·`pair`·`accounts`)는 본문 1 MiB까지만 받아요. `native` 경로는 같은 기기의
-//! `aam-service` 내부 listener로 그대로 전달하는 프록시예요. 요청 본문(1 MiB 이하)은 전달 전에 다 받아서,
+//! `aam-service` 내부 listener로 전달하는 프록시예요. 요청 본문(1 MiB 이하)은 전달 전에 다 받아서,
 //! 받다 끊긴 요청이 내부 listener에 반쯤 전달되는 일이 없게 해요. 응답은 상대가 보낸 길이·chunked 그대로
 //! 버퍼 없이 흘려요. 요청을 다른 계정이나 다시 보내는 일은 하지 않아요.
 
 use crate::state::{normalize_code, validate_name, Auth, Store};
-use aam_protocol::{now_ms, ApiError};
+use aam_protocol::{hub::MARKER_HEADER, now_ms, ApiError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -59,6 +63,8 @@ pub trait Backend: Send + Sync {
 pub struct Hub {
     store: Store,
     backend: Box<dyn Backend>,
+    /// Cloudflare Access를 거친 요청만 받을지. 시험에서만 끈다.
+    access_check: bool,
     failures: Mutex<HashMap<IpAddr, Vec<i64>>>,
     last_auth_log: AtomicI64,
     open: AtomicUsize,
@@ -104,11 +110,12 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// 허브가 만든 모든 응답에는 `MARKER_HEADER`가 붙어요. 기기는 이것으로 Cloudflare가 대신 만든 응답과 구분해요.
 fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
     let text = body.to_string();
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{MARKER_HEADER}: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         reason(status),
         text.len()
     );
@@ -238,10 +245,12 @@ fn safe_rest(rest: &str) -> bool {
 }
 
 const HOP_BY_HOP: [&str; 9] = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "upgrade", "expect"];
+/// 내부 listener로 넘기는 요청 헤더. Cloudflare가 붙인 헤더(접속 주소, Access 토큰 등)는 넘기지 않아요.
+const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-auth-broker-capabilities"];
 
 impl Hub {
-    pub fn new(store: Store, backend: Box<dyn Backend>) -> Self {
-        Self { store, backend, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0) }
+    pub fn new(store: Store, backend: Box<dyn Backend>, access_check: bool) -> Self {
+        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0) }
     }
 
     /// 연결을 받는 루프. 돌려주지 않아요.
@@ -267,7 +276,7 @@ impl Hub {
     pub fn handle(&self, mut stream: TcpStream) {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
-        let peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let socket_peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let mut request = match read_request(&mut stream, deadline) {
             Ok(request) => request,
             Err(Refusal::Reply(status, code, message)) => return respond_error(&mut stream, status, code, message),
@@ -280,6 +289,15 @@ impl Hub {
         match (request.method.as_str(), route.as_str()) {
             ("GET", "healthz") => return respond(&mut stream, 200, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})),
             (_, "healthz") => return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요."),
+            _ => {}
+        }
+        if self.access_check && request.header("cf-access-jwt-assertion").is_none_or(|value| value.trim().is_empty()) {
+            self.log_throttled("hub access-missing");
+            return respond_error(&mut stream, 403, "HUB_ACCESS_REQUIRED", "Cloudflare Access를 거치지 않은 요청이에요. 허브 주소에 Access 애플리케이션과 Service Auth 정책이 걸려 있는지 확인해 주세요.");
+        }
+        // 연결은 모두 같은 기기의 cloudflared에서 오므로, 틀린 코드 잠금은 Cloudflare가 적어 준 실제 기기 주소로 나눠요.
+        let peer = request.header("cf-connecting-ip").and_then(|value| value.trim().parse().ok()).unwrap_or(socket_peer);
+        match (request.method.as_str(), route.as_str()) {
             ("POST", "pair") => return self.pair(&mut stream, &mut request, peer, deadline),
             (_, "pair") => return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요."),
             _ => {}
@@ -304,7 +322,7 @@ impl Hub {
     }
 
     fn authenticate(&self, request: &Request) -> Result<String, (u16, &'static str, String)> {
-        let unauthorized = || (401, "HUB_DEVICE_UNAUTHORIZED", "이 기기는 허브에 등록돼 있지 않거나 폐기됐어요. 허브에서 새 코드를 받아 aam hub join으로 다시 등록해 주세요.".to_string());
+        let unauthorized = || (401, "HUB_DEVICE_UNAUTHORIZED", "이 기기는 허브에 등록돼 있지 않거나 폐기됐어요. 허브에서 새 초대 문자열을 받아 aam hub join으로 다시 등록해 주세요.".to_string());
         let Some(key) = bearer(request) else {
             self.log_auth_failure(None);
             return Err(unauthorized());
@@ -325,13 +343,18 @@ impl Hub {
 
     /// 인증 실패 로그는 기기 번호만 남기고, 같은 종류가 몰려도 5초에 한 줄만 써요.
     fn log_auth_failure(&self, device: Option<&str>) {
+        match device {
+            Some(id) => self.log_throttled(&format!("hub auth-failure reason=revoked device={id}")),
+            None => self.log_throttled("hub auth-failure reason=unknown-key"),
+        }
+    }
+
+    /// 거절 로그 전체를 5초에 한 줄로 묶어요. 인터넷에서 오는 요청이 로그를 채우지 못하게 해요.
+    fn log_throttled(&self, line: &str) {
         let now = now_ms();
         let last = self.last_auth_log.load(Ordering::Relaxed);
         if now - last >= AUTH_LOG_INTERVAL_MS && self.last_auth_log.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            match device {
-                Some(id) => eprintln!("hub auth-failure reason=revoked device={id}"),
-                None => eprintln!("hub auth-failure reason=unknown-key"),
-            }
+            eprintln!("{line}");
         }
     }
 
@@ -379,8 +402,8 @@ impl Hub {
         };
         let rejected = |hub: &Hub, stream: &mut TcpStream| {
             hub.pair_failed(peer, now);
-            eprintln!("hub pair-rejected");
-            respond_error(stream, 403, "HUB_PAIR_REJECTED", "코드가 맞지 않거나 이미 썼거나 10분이 지났어요. 허브에서 새 코드를 만들어 다시 시도해 주세요.");
+            hub.log_throttled("hub pair-rejected");
+            respond_error(stream, 403, "HUB_PAIR_REJECTED", "초대 문자열이 맞지 않거나 이미 썼거나 10분이 지났어요. 허브에서 aam-hub pair로 새로 만들어 다시 시도해 주세요.");
         };
         let Ok(value) = serde_json::from_slice::<Value>(&body) else {
             return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"code\":…,\"name\":…} 형식의 JSON이어야 해요.");
@@ -433,11 +456,9 @@ impl Hub {
         let target = if request.query.is_empty() { format!("/native/{id}/{suffix}") } else { format!("/native/{id}/{suffix}?{}", request.query) };
         let mut head = format!("{} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n", request.method, listing.native_port);
         for (name, value) in &request.headers {
-            let lower = name.to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&lower.as_str()) || matches!(lower.as_str(), "authorization" | "host" | "content-length") {
-                continue;
+            if FORWARDED.contains(&name.to_ascii_lowercase().as_str()) {
+                head.push_str(&format!("{name}: {value}\r\n"));
             }
-            head.push_str(&format!("{name}: {value}\r\n"));
         }
         if !body.is_empty() || request.content_length > 0 || request.method == "POST" || request.method == "PUT" {
             head.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -479,13 +500,15 @@ fn forward_response(client: &mut TcpStream, upstream: &mut TcpStream) {
     let mut out = format!("HTTP/1.1 {code} {text}\r\n");
     for line in lines {
         let Some((name, _)) = line.split_once(':') else { return invalid(client) };
-        if HOP_BY_HOP.contains(&name.trim().to_ascii_lowercase().as_str()) {
+        let lower = name.trim().to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "cache-control" || lower == MARKER_HEADER {
             continue;
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
-    out.push_str("Connection: close\r\n\r\n");
+    // access token이 Cloudflare나 중간 캐시에 남지 않게 항상 no-store로 내보내요.
+    out.push_str(&format!("Cache-Control: no-store\r\n{MARKER_HEADER}: 1\r\nConnection: close\r\n\r\n"));
     if client.write_all(out.as_bytes()).is_err() || client.write_all(&buffer[end..]).is_err() || client.flush().is_err() {
         return;
     }
@@ -536,7 +559,7 @@ mod tests {
 
     fn start(listing: Result<Listing, &'static str>, token: Option<&str>) -> Fixture {
         let home = TempHome::new();
-        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing, token: token.map(str::to_string) })));
+        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing, token: token.map(str::to_string) }), false));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = Arc::clone(&hub);
@@ -650,7 +673,7 @@ mod tests {
     #[test]
     fn lockout_window_expires_per_ip() {
         let home = TempHome::new();
-        let hub = Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Err("X"), token: None }));
+        let hub = Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Err("X"), token: None }), false);
         let ip: IpAddr = "100.64.0.9".parse().unwrap();
         let other: IpAddr = "100.64.0.10".parse().unwrap();
         for _ in 0..5 {
@@ -711,7 +734,7 @@ mod tests {
         let reply = send(
             fixture.addr,
             &format!(
-                "POST /hub/v1/native/acct-1/v1/refresh?wait=5&x=y HTTP/1.1\r\nHost: hub.example\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nIf-None-Match: \"6\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /hub/v1/native/acct-1/v1/refresh?wait=5&x=y HTTP/1.1\r\nHost: hub.example\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nIf-None-Match: \"6\"\r\nCF-Access-Client-Secret: cf-secret\r\nCf-Access-Jwt-Assertion: jwt-value\r\nCF-Connecting-IP: 203.0.113.9\r\nCookie: a=b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         );
@@ -720,6 +743,7 @@ mod tests {
         assert_eq!(reply.header("etag"), Some("\"7\""));
         assert_eq!(reply.header("connection"), Some("close"));
         assert!(reply.header("keep-alive").is_none());
+        assert_eq!((reply.header("cache-control"), reply.header(MARKER_HEADER)), (Some("no-store"), Some("1")));
         let seen = up.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         let raw = String::from_utf8(seen[0].clone()).unwrap();
@@ -732,6 +756,9 @@ mod tests {
         assert_eq!(lower.matches("authorization:").count(), 1);
         assert!(raw.ends_with(body), "{raw}");
         assert!(!raw.contains(&sha256_hex(&key)));
+        for leaked in ["cf-secret", "jwt-value", "203.0.113.9", "cookie"] {
+            assert!(!lower.contains(leaked), "Cloudflare가 붙인 헤더가 내부 listener로 넘어갔어요: {leaked}");
+        }
     }
 
     #[test]
@@ -805,5 +832,50 @@ mod tests {
         assert_eq!(send(fixture.addr, "POST /hub/v1/pair HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").status, 411);
         assert_eq!(send(fixture.addr, "POST /hub/v1/healthz HTTP/1.1\r\n\r\n").status, 405);
         assert_eq!(send(fixture.addr, "GET /other HTTP/1.1\r\n\r\n").status, 404);
+    }
+
+    /// 운영 모드: Cloudflare Access가 붙이는 헤더가 없는 요청은 기기 키가 맞아도 받지 않아요(Access가 꺼졌거나 우회 정책인 상태).
+    #[test]
+    fn requests_that_did_not_pass_cloudflare_access_are_refused() {
+        let home = TempHome::new();
+        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), token: None }), true));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&hub);
+        thread::spawn(move || server.serve(listener));
+        let code = hub.store.create_code(now_ms()).unwrap();
+        let pair = |extra: &str| {
+            let body = json!({"code": code, "name": "기기"}).to_string();
+            send(addr, &format!("POST /hub/v1/pair HTTP/1.1\r\nHost: hub\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+        };
+        let refused = pair("");
+        assert_eq!((refused.status, refused.json()["error"]["code"].as_str()), (403, Some("HUB_ACCESS_REQUIRED")));
+        assert_eq!(refused.header(MARKER_HEADER), Some("1"));
+        assert_eq!(pair("Cf-Access-Jwt-Assertion:  \r\n").status, 403);
+        assert!(hub.store.devices().unwrap().is_empty(), "Access를 거치지 않은 요청이 코드를 썼어요");
+        let paired = pair("Cf-Access-Jwt-Assertion: jwt\r\n");
+        assert_eq!(paired.status, 200);
+        let key = paired.json()["token"].as_str().unwrap().to_owned();
+        assert_eq!(get(addr, "/hub/v1/accounts", Some(&key)).status, 403);
+        let accounts = send(addr, &format!("GET /hub/v1/accounts HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nCf-Access-Jwt-Assertion: jwt\r\nConnection: close\r\n\r\n"));
+        assert_eq!(accounts.status, 200);
+        // healthz는 터널이 살아 있는지 보는 용도라 Access 헤더 없이도 답해요(비밀이 없어요).
+        assert_eq!(get(addr, "/hub/v1/healthz", None).status, 200);
+    }
+
+    /// cloudflared 뒤에서는 모든 연결이 같은 기기에서 와요. 틀린 코드 잠금은 Cloudflare가 적어 준 주소별로 걸려요.
+    #[test]
+    fn pair_lockout_follows_the_address_cloudflare_reports() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let code = fixture.hub.store.create_code(now_ms()).unwrap();
+        let pair = |ip: &str, code: &str| {
+            let body = json!({"code": code, "name": "기기"}).to_string();
+            send(fixture.addr, &format!("POST /hub/v1/pair HTTP/1.1\r\nHost: hub\r\nCF-Connecting-IP: {ip}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+        };
+        for _ in 0..5 {
+            assert_eq!(pair("203.0.113.9", "AAAAA-AAAAA").status, 403);
+        }
+        assert_eq!(pair("203.0.113.9", &code).status, 429);
+        assert_eq!(pair("198.51.100.4", &code).status, 200, "다른 기기까지 잠기면 안 돼요");
     }
 }

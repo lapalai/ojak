@@ -1,48 +1,105 @@
 # hub
 
 ## 개요
-`aam-hub`(`crates/hub`)는 구독 로그인을 가진 기기(허브, 지금은 110 서버)의 `aam-service` 앞에서 다른 기기(devices)를 인증하는 작은 HTTP 프로그램이다. 기기는 1회용 코드로 한 번 등록하고, 이후 기기의 omp `auth-gateway`가 허브 주소를 broker로 써서 **access token만** 받는다. 설계: `docs/specs/2026-11-30-linux-and-device-hub.md`(2·3단계). API 키 중계·원격 배정·`claude` CLI 경로·Linux는 이 문서의 범위 밖이다.
+`aam-hub`(`crates/hub`)는 구독 로그인을 가진 기기(허브, 지금은 110 서버)의 `aam-service` 앞에서 다른 기기(devices)를 인증하는 작은 HTTP 프로그램이다. 기기는 초대 문자열로 한 번 등록하고, 이후 기기의 omp `auth-gateway`가 허브에서 **access token만** 받는다. 설계: `docs/specs/2026-11-30-linux-and-device-hub.md`(2·3단계). API 키 중계·원격 배정·`claude` CLI 경로·Linux는 이 문서의 범위 밖이다.
+
+허브는 이 기기 안 주소(`127.0.0.1`)에만 열린다. 다른 기기는 **Cloudflare Tunnel + Cloudflare Access(서비스 토큰)** 를 거쳐 `https://<허브 호스트>`로 들어온다. 기기에는 Ojak 말고 따로 깔 것이 없다(나가는 HTTPS만 쓴다).
+
+```mermaid
+flowchart LR
+  subgraph DEV["기기"]
+    G["omp auth-gateway"] -->|"내부 토큰"| S2["aam-service 내부 listener<br/>/hub/&lt;계정&gt;"]
+  end
+  S2 -->|"HTTPS + 서비스 토큰 + 기기 키"| CF["Cloudflare<br/>Access: Service Auth"]
+  subgraph HUB["허브: 110 서버"]
+    C["cloudflared<br/>access.required"] -->|"127.0.0.1:4030"| H["aam-hub"]
+    H -->|"127.0.0.1 내부 listener<br/>/native/&lt;계정&gt;"| S["aam-service"]
+  end
+  CF --> C
+```
 
 ## 보안 불변식
-- **bind 규칙**: `serve`는 Tailscale 범위(IPv4 `100.64.0.0/10`, IPv6 `fd7a:115c:a1e0::/48`)가 아니면 시작하지 않는다. `0.0.0.0`·`::`·loopback·LAN 주소는 거절한다. 숨은 `--allow-loopback`은 시험과 이 기기 안 확인 전용으로 `127.0.0.1`만 허용한다. `--bind`를 비우면 `tailscale ip -4` 첫 줄(PATH 또는 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`)을 쓰고 기본 포트는 4030이다.
+- **listen 주소**: `serve`는 `127.0.0.1:<포트>`에만 연다(기본 4030). 다른 주소를 고르는 옵션은 없다. 밖에서 들어오는 길은 같은 기기의 cloudflared뿐이다.
+- **인증은 세 겹이다.**
+  1. Cloudflare Access 서비스 토큰(`CF-Access-Client-Id`·`CF-Access-Client-Secret`). 맞지 않으면 요청이 허브 기기에 오지 않는다. 모든 기기가 같은 토큰을 쓴다(기기 구분용이 아니라 인터넷에서 허브를 가리는 용도).
+  2. cloudflared의 `access.required`가 Access JWT의 서명과 AUD를 확인한다(운영자가 ingress에 설정).
+  3. Ojak 기기 키. 기기마다 다르고 기기 단위로 폐기한다.
+- 허브는 `Cf-Access-Jwt-Assertion` 헤더가 **있는지만** 본다(`healthz` 제외). 없으면 403 `HUB_ACCESS_REQUIRED`. Access 애플리케이션이 지워졌거나 Bypass 정책으로 바뀐 것을 알아채기 위한 것이고, 서명 검증은 2번이 한다. 숨은 `--no-access-check`는 시험과 이 기기 안 확인 전용이다.
 - 허브 밖으로 나가는 것은 access token뿐이다. refresh token과 API 키는 나가지 않는다. 허브는 토큰을 직접 읽지 않고 `aam-service` 내부 listener(`/native/<id>/...`)로 요청을 전달만 한다. API 키 계정(`tool=="api"`)은 `hub.accounts` 목록에 없어 원격에서 보이지 않는다.
-- 기기 키(32바이트 hex)와 페어링 코드는 sha256만 저장한다. 키 해시는 `devices` 출력에도 내지 않는다. 비교는 상수 시간이다. 코드는 `pair` 실행 터미널에 한 번만 나온다.
-- 로그는 stderr에 사건당 한 줄(`hub pair device=<id>`, `hub revoke device=<id>`, `hub auth-failure reason=...`)만 남기고 IP·키·코드·이메일은 넣지 않는다. 인증 실패 로그는 5초에 한 줄이다. IP는 잠금 계산을 위해 메모리에만 둔다.
-- 내부 listener 토큰(`AAM_HOME/bridge-native.token`)은 프록시할 때마다 읽고 들고 있지 않는다. 기기의 `Authorization`은 이 토큰으로 바뀌어 전달된다.
+- 내부 listener로 넘기는 요청 헤더는 `Accept`·`Content-Type`·`If-None-Match`·`OMP-Auth-Broker-Capabilities`뿐이다. Cloudflare가 붙인 헤더(접속 주소, Access JWT, 서비스 토큰)는 넘기지 않는다. 기기의 `Authorization`은 내부 listener 토큰(`AAM_HOME/bridge-native.token`, 프록시할 때마다 읽고 들고 있지 않는다)으로 바뀐다.
+- 허브가 만든 모든 응답에는 `x-ojak-hub: 1`과 `Cache-Control: no-store`가 붙는다. 기기는 이 표시가 없는 401·403(Cloudflare가 만든 것)을 "기기 폐기"로 읽지 않는다.
+- 기기 키(32바이트 hex)와 페어링 코드는 sha256만 저장한다. 키 해시는 `devices` 출력에도 내지 않는다. 비교는 상수 시간이다.
+- 서비스 토큰의 Client Secret은 argv로 받지 않는다(`setup`이 표준 입력으로 읽는다). `hub.json`(0600)에 저장하고 `pair`가 초대 문자열에 넣을 때만 읽는다. 로그·오류에는 넣지 않는다.
+- 로그는 stderr에 사건당 한 줄(`hub pair device=<id>`, `hub revoke device=<id>`, `hub auth-failure reason=...`, `hub pair-rejected`, `hub access-missing`)만 남기고 IP·키·코드·서비스 토큰·이메일은 넣지 않는다. 거절 로그는 통틀어 5초에 한 줄이다. IP는 잠금 계산을 위해 메모리에만 둔다.
 - 이미 출력이 시작됐을 수 있는 요청을 다른 계정으로 다시 보내지 않는다. 프록시는 요청 한 번을 한 계정에만 전달하고 재시도하지 않는다.
 
 ## 명령
 | 명령 | 동작 |
 |---|---|
-| `aam-hub serve [--bind <ip[:port]>]` | bind 규칙을 검사하고 `hub.json`을 쓴 뒤 HTTP API를 연다 |
-| `aam-hub pair [--name-hint <메모>]` | 10분짜리 1회용 코드(`ABCDE-FGHJK`)와 기기에서 실행할 `aam hub join http://<bind> <코드>`를 출력. `hub.json`이 없으면 실패 |
+| `aam-hub setup --url <https://호스트> --access-client-id <ID>` | Client Secret을 표준 입력으로 읽어(터미널이면 화면에 보이지 않게) 공개 주소와 서비스 토큰을 `hub.json`에 저장 |
+| `aam-hub serve [--port <포트>]` | `127.0.0.1:<포트>`(기본 4030)에 HTTP API를 연다 |
+| `aam-hub pair [--name-hint <메모>]` | 10분짜리 1회용 코드를 만들고 초대 문자열 한 줄을 출력. `setup` 전이면 `HUB_NOT_SET_UP` |
 | `aam-hub devices [--json]` | 번호·이름·등록·마지막 사용·폐기 여부 |
 | `aam-hub revoke <기기 번호>` | 폐기. 실행 중인 `serve`는 요청마다 파일을 다시 읽어 재시작 없이 적용 |
 
+초대 문자열(`aam_protocol::hub::Invite`): `ojak-hub-1,<주소>,<코드>,<Client ID>,<Client Secret>`. 서비스 토큰이 들어 있으므로 기기에서는 `aam hub join` 실행 뒤 표준 입력으로 붙여 넣는다(명령 인자로 받지 않는다). 코드는 한 번만 쓸 수 있지만 **서비스 토큰은 계속 유효하다.** 초대 문자열을 채팅·메모에 남기지 않는다.
+
 ## 파일(`AAM_HOME`)
-- `hub.json`: `{"version":1,"bind":"<ip>:<port>"}` — `serve`가 실제로 연 주소.
+- `hub.json`(0600): `{"version":1,"url","accessClientId","accessClientSecret"}`. `setup`이 쓴다. 형식이 다르면(예전 `bind` 형식 포함) `HUB_NOT_SET_UP`으로 다시 `setup`하게 한다.
 - `hub-devices.json`(0600): `{"version":1,"pending":[{"codeSha256","expiresAt"}],"devices":[{"id","name","keySha256","createdAt","lastSeenAt","revoked"}]}`. `hub-devices.lock`(flock)과 프로세스 mutex로 막고, 읽고 고쳐서 임시 파일에 쓴 뒤 rename한다. 형식이 깨졌으면 덮어쓰지 않고 `HUB_STATE_UNREADABLE`로 멈춘다. `lastSeenAt`은 기기당 1분에 한 번만 갱신한다.
-- 기기 쪽 `hub-client.json`은 launcher(`aam hub join`)와 `aam-service`가 다룬다([launcher](launcher.md)).
+- 기기 쪽 `hub-client.json`은 launcher(`aam hub join`)와 `aam-service`가 다룬다([launcher](launcher.md), [omp-bridge](omp-bridge.md)).
 - `hub.accounts` RPC(`aam-service`)가 허브에 계정 목록과 내부 포트를 준다. 허브는 2초만 캐시한다. 옛 서비스(`METHOD_NOT_FOUND`)나 연결 실패는 503 `HUB_SERVICE_UNAVAILABLE`이고, 옛 서비스일 때는 Ojak 업데이트를 안내한다.
 
-## HTTP (`/hub/v1`, 평문, 전송 암호화는 WireGuard)
-오류는 `{"error":{"code","message"}}`(한국어).
+## HTTP (`/hub/v1`)
+허브 프로세스는 평문 HTTP다. 전송 암호화는 기기↔Cloudflare(TLS)와 Cloudflare↔cloudflared(터널)가 맡는다. 오류는 `{"error":{"code","message"}}`(한국어).
 
 | 경로 | 인증 | 동작 |
 |---|---|---|
-| `GET /healthz` | 없음 | `{"ok":true,"version"}` |
-| `POST /pair` | 코드 | `{"code","name"}` → `{"deviceId","token"}`. 코드는 1회용·10분. 틀림/만료/사용됨 403 `HUB_PAIR_REJECTED`, 같은 IP 10분 안 5회 실패 뒤 429 `HUB_PAIR_LOCKED` |
+| `GET /healthz` | 없음(Access 헤더도 보지 않음) | `{"ok":true,"version"}` |
+| `POST /pair` | 코드 | `{"code","name"}` → `{"deviceId","token"}`. 코드는 1회용·10분. 틀림/만료/사용됨 403 `HUB_PAIR_REJECTED`, 같은 주소 10분 안 5회 실패 뒤 429 `HUB_PAIR_LOCKED` |
 | `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey}]}` |
 | `ANY /native/<accountId>/<rest>` | 기기 키 | `127.0.0.1:<nativePort>/native/<accountId>/<rest>?<쿼리>`로 전달. 목록에 없는 계정은 404 `HUB_ACCOUNT_UNAVAILABLE`, 서비스·listener 불가는 503 |
 기기 키가 없거나 모르거나 폐기됐으면 401 `HUB_DEVICE_UNAUTHORIZED`.
 
-서버 한도: 동시 연결 64(넘으면 503 `HUB_BUSY`), 요청 머리 16 KiB, 본문 1 MiB, 요청 수신 30초, 내부 listener 응답 대기 45초(snapshot long-poll 최대 25초). 프록시는 `Connection: close`로 내부에 요청하고 응답 머리의 hop-by-hop 헤더만 빼고 본문을 EOF까지 버퍼 없이 흘린다. 요청 본문은 Content-Length만 받는다(chunked는 411). 경로 조각의 `.`·`..`·빈 조각은 400이다.
+- 틀린 코드 잠금은 `CF-Connecting-IP`(Cloudflare가 적는 실제 접속 주소)별로 건다. 연결은 모두 같은 기기의 cloudflared에서 오므로 소켓 주소로는 나눌 수 없다. 이 헤더가 없으면 소켓 주소를 쓴다.
+- 서버 한도: 동시 연결 64(넘으면 503 `HUB_BUSY`), 요청 머리 16 KiB, 본문 1 MiB, 요청 수신 30초, 내부 listener 응답 대기 45초. 프록시는 `Connection: close`로 내부에 요청하고 응답 머리의 hop-by-hop 헤더만 빼고 본문을 EOF까지 버퍼 없이 흘린다. 요청 본문은 Content-Length만 받는다(chunked는 411). 경로 조각의 `.`·`..`·빈 조각은 400이다.
+- 기기는 snapshot long-poll을 허브까지 걸지 않는다(기기의 `aam-service`가 재운 뒤 짧은 요청 한 번으로 바꾼다, [omp-bridge](omp-bridge.md)). 허브가 받는 요청은 모두 짧다.
+
+실측(2026-12-01, cloudflared 2026.3.0 quick tunnel + echo 서버): 터널은 origin에 HTTP/1.1로 넘기고 본문 있는 POST·DELETE와 빈 POST를 모두 `Content-Length`로 준다(chunked 아님). `Authorization`·`If-None-Match`·`CF-Access-*` 요청 헤더와 `ETag`·`x-ojak-hub`·`Cache-Control` 응답 헤더가 그대로 지나간다.
+
+## 운영 설정(110 서버)
+한 번만 한다. Cloudflare 대시보드 작업(1~3)은 계정 주인이 직접 한다.
+
+1. **서비스 토큰**: Zero Trust → Access controls → Service credentials → Service Tokens → Create. Client ID와 Client Secret을 복사한다(Secret은 이때만 보인다). 만료 기간을 정하고, 만료 1주 전 알림을 켜 둔다.
+2. **Access 애플리케이션**: Self-hosted, 도메인 `<허브 호스트>`(예: `ojak-hub.lapal.ai`). 정책은 **Action = Service Auth**, Include = 위 서비스 토큰 하나만. Allow·Bypass 정책을 함께 두지 않는다. 애플리케이션의 **AUD 태그**를 복사한다.
+3. Zero Trust 설정에서 **Strict service token authentication**을 켠다(거절이 302 로그인 리다이렉트가 아니라 401/403으로 온다. 꺼져 있어도 기기는 302를 Access 거절로 읽는다).
+4. **cloudflared ingress**(`~/.cloudflared/config.yml`): `*.lapal.ai` 와일드카드보다 **앞에** 넣는다. 적용 순서는 delivery 리포 `deploy/README.md`의 무중단 절차(replica 등록 → config 교체 → kickstart → 확인 → replica 제거)를 따른다.
+   ```yaml
+   - hostname: ojak-hub.lapal.ai
+     service: http://127.0.0.1:4030
+     originRequest:
+       access:
+         required: true
+         teamName: <Zero Trust 팀 이름>
+         audTag:
+           - <2에서 복사한 AUD 태그>
+   ```
+   DNS는 `cloudflared tunnel route dns <터널> ojak-hub.lapal.ai`(또는 대시보드의 CNAME). `*.lapal.ai` 와일드카드가 이미 같은 터널을 가리키면 생략해도 된다.
+5. `aam-hub setup --url https://ojak-hub.lapal.ai --access-client-id <ID>` 실행 뒤 Secret을 붙여 넣는다.
+6. `aam-hub serve`를 상주시킨다(LaunchAgent 등록은 아직 수동이다. 스펙 §10).
+7. 기기마다: 허브에서 `aam-hub pair` → 기기에서 `aam hub join` 실행 뒤 초대 문자열 붙여 넣기.
+
+확인: 서비스 토큰 없이 `curl -i https://ojak-hub.lapal.ai/hub/v1/healthz`가 **403**(Cloudflare가 막음)이어야 한다. 200이면 Access 정책이 걸리지 않은 것이다.
+
+서비스 토큰을 바꿀 때(만료·유출): Cloudflare에서 Rotate → 허브에서 `setup` 다시 → 기기마다 `aam hub leave` 뒤 새 초대 문자열로 `join`. 기기는 Access 거절을 폐기로 읽지 않으므로 그 사이 받아 둔 계정 연결은 유지하지만 새 access token은 받지 못한다.
 
 ## 알려진 한계
+- **Cloudflare가 access token을 볼 수 있는 위치에 있다.** TLS가 Cloudflare에서 풀린다. refresh token과 API 키는 이 경로로 가지 않는다.
+- **허브 주소는 인터넷에서 이름으로 보인다.** 서비스 토큰이 없으면 Cloudflare가 막지만, 서비스 토큰은 모든 기기가 같이 쓰고 초대 문자열에 들어 있다. 기기 하나가 털리면 그 기기의 기기 키와 서비스 토큰이 함께 나간다(기기 키는 `revoke`, 서비스 토큰은 Rotate).
 - 폐기해도 이미 발급된 access token은 만료까지 유효하다. 즉시 차단하려면 해당 계정을 허브에서 다시 로그인한다.
-- 허브가 꺼지면 기기는 이미 받은 토큰이 만료될 때까지만 동작한다.
-- 허브 인증은 Ojak 기기 키 한 겹이다. Tailscale grants로 허브 포트에 들어올 기기를 제한하는 것은 운영자가 한다.
+- 허브·터널·Cloudflare 중 하나가 꺼지면 기기는 이미 받은 토큰이 만료될 때까지만 동작한다.
 - 페어링 실패 잠금은 프로세스 메모리에만 있어 `serve`를 다시 시작하면 초기화된다.
+- 허브의 Access 확인은 헤더 유무뿐이다. cloudflared의 `access.required`를 빼면 서명 검증이 없다(같은 기기의 다른 프로그램이 `127.0.0.1:4030`에 헤더를 지어내 보낼 수 있다. 그래도 기기 키는 필요하다).
 
 ## 테스트
-`~/.cargo/bin/cargo test -p aam-hub` — bind 규칙, 코드 1회용·만료·잠금, 401, 프록시 전달·Authorization 교체·상태/본문 보존·계정 거절. 모두 loopback과 가짜 내부 listener만 쓴다.
+`~/.cargo/bin/cargo test -p aam-hub` — 설정 파일 왕복·예전 형식 거절, 코드 1회용·만료·잠금(Cloudflare가 적은 주소별), Access 헤더 없는 요청 거절, 401, 프록시 전달·Authorization 교체·Cloudflare 헤더 제거·상태/본문 보존·계정 거절. 모두 loopback과 가짜 내부 listener만 쓴다. 주소·초대 문자열 규칙은 `cargo test -p aam-protocol hub`.

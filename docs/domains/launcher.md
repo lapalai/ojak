@@ -204,13 +204,14 @@ shim / 숨은 argv 모드 (main.rs:806-830, clap 이전 분기)
 
 `crates/launcher/src/hub.rs`. 허브(항상 켜 둔 기기의 `aam-hub`)에 로그인된 구독 계정을 이 기기에서 받아 쓰도록 등록하는 기기 쪽 명령이다. 설계는 `docs/specs/2026-11-30-linux-and-device-hub.md`.
 
-- `aam hub join <URL> <CODE> [--name <이름>]`: 허브에서 `aam-hub pair`로 받은 1회용 코드로 등록한다. URL은 `http://<IP 주소>:<포트>`만 받는다(호스트 이름·https·경로·계정 정보 거절). 코드는 대시 유무·대소문자 상관없이 정규화해 보낸다. 이름 기본값은 호스트 이름(60자까지). 이미 `hub-client.json`이 있으면 `aam hub leave` 먼저 안내하고 멈춘다. `GET /hub/v1/healthz`로 닿는지 먼저 보고(안 닿으면 Tailscale 안내), `POST /hub/v1/pair`로 등록한다. `HUB_PAIR_REJECTED`·`HUB_PAIR_LOCKED`는 쉬운 말로 안내한다.
+- `aam hub join [--name <이름>]`: 허브에서 `aam-hub pair`가 출력한 초대 문자열(`ojak-hub-1,<주소>,<코드>,<Client ID>,<Client Secret>`)을 **표준 입력으로** 받아 등록한다. 터미널이면 화면에 보이지 않게 읽는다(`aam_protocol::secure::read_secret_line`). 서비스 토큰이 들어 있어 명령 인자로는 받지 않는다. 주소는 `https://<호스트 이름>`만(평문 http는 이 기기 안 주소만) 받고, 코드는 대시 유무·대소문자 상관없이 정규화한다. 이름 기본값은 호스트 이름(60자까지). 이미 `hub-client.json`이 있으면 `aam hub leave` 먼저 안내하고 멈춘다. `GET /hub/v1/healthz`로 닿는지 먼저 보고 `POST /hub/v1/pair`로 등록한다. 형식 오류는 `HUB_INVITE_INVALID`(어디에도 접속하지 않음), `HUB_PAIR_REJECTED`·`HUB_PAIR_LOCKED`는 쉬운 말로 안내한다.
 - `aam hub leave`: `hub-client.json`을 지운다(없어도 성공). 허브 계정은 서비스 동기화 주기(1분쯤) 안에 멈춘다. **허브에 등록된 기기 키는 그대로 유효**하므로 출력하는 기기 ID로 허브에서 `aam-hub revoke <ID>`를 해야 한다.
-- `aam hub status [--json]`: 연결 여부, 허브 주소, 기기 ID, 등록 시각(UTC), `healthz` 도달 여부, `GET /hub/v1/accounts`의 공급자별 계정 수를 보여 준다. 401이면 "폐기됐다"고 알린다.
+- `aam hub status [--json]`: 연결 여부, 허브 주소, 기기 ID, 등록 시각(UTC), `healthz` 도달 여부, `GET /hub/v1/accounts`의 공급자별 계정 수를 보여 준다. 허브가 낸 401이면 "폐기됐다"고 알린다.
+- 모든 요청에 서비스 토큰 헤더(`CF-Access-Client-Id`·`-Secret`)를 붙인다. 허브가 직접 만든 응답(`x-ojak-hub` 표시)만 허브의 답으로 읽는다. 표시 없는 401·403·3xx와 허브의 `HUB_ACCESS_REQUIRED`는 `HUB_ACCESS_DENIED`(서비스 토큰·Access 정책 확인 안내), 표시 없는 5xx는 `HUB_UNREACHABLE`(허브 기기의 `aam-hub serve`·cloudflared 확인 안내), 표시 없는 200은 `HUB_RESPONSE_INVALID`다.
 
-쓰는 파일: `AAM_HOME/hub-client.json` = `{"version":1,"url","deviceId","token","joinedAt"}`. 이 파일이 있으면 서비스 브릿지가 허브 연결을 켠다.
+쓰는 파일: `AAM_HOME/hub-client.json` = `{"version":1,"url","deviceId","token","accessClientId","accessClientSecret","joinedAt"}`. 이 파일이 있으면 서비스 브릿지가 허브 연결을 켠다.
 
 보안:
-- 파일은 임시 파일에 현재 사용자 전용(Unix 0600, Windows 소유자 전용 ACL)으로 쓴 뒤 이름을 바꿔 넣는다. Linux 키링 저장은 나중 단계이며 지금은 이 파일이 기기 키의 유일한 저장소다.
-- 기기 키·페어링 코드는 출력·오류·`--json`에 넣지 않는다(기기 ID만 표시). HTTP는 프록시 환경 변수와 리다이렉트를 쓰지 않고, 연결 5초·전체 15초·응답 64 KiB로 제한한다. 전송 암호화는 Tailscale(WireGuard)이 맡는다.
+- 파일은 임시 파일에 현재 사용자 전용(Unix 0600, Windows 소유자 전용 ACL)으로 쓴 뒤 이름을 바꿔 넣는다. Linux 키링 저장은 나중 단계이며 지금은 이 파일이 기기 키와 서비스 토큰의 유일한 저장소다.
+- 기기 키·서비스 토큰·초대 문자열은 출력·오류·`--json`에 넣지 않는다(기기 ID만 표시). HTTP는 프록시 환경 변수와 리다이렉트를 쓰지 않고, 연결 5초·전체 15초·응답 64 KiB로 제한한다. 전송 암호화는 Cloudflare까지의 TLS다.
 - `leave`는 허브 쪽 폐기가 아니다. 이미 받은 access token은 만료까지 유효하다.

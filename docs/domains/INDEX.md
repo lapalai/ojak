@@ -26,5 +26,5 @@ sub_projects:
 | [adapters](adapters.md) | `crates/adapters/**` | 공식 CLI 탐지·identity·quota·안전 검사 |
 | [launcher](launcher.md) | `crates/launcher/src/{main,lib,arguments,supervisor,descendants,install,shell,hosts}.rs` | `aam` CLI + claude/codex shim + 설치 |
 | [omp-observer](omp-observer.md) | `integrations/omp/aam-observer*`, `crates/launcher/src/omp_{observer,extension}.rs` | 읽기 전용 omp 세션 관측 |
-| [hub](hub.md) | `crates/hub/**` | `aam-hub`: Tailscale 주소 전용 기기 허브(페어링·기기 인증·native broker 프록시) |
+| [hub](hub.md) | `crates/hub/**` | `aam-hub`: Cloudflare Tunnel·Access 뒤의 기기 허브(페어링·기기 인증·native broker 프록시) |
 | [desktop](desktop.md) | `apps/desktop/**`, `scripts/*.{mjs,py,ps1}` | Tauri + React 대시보드 |

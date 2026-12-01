@@ -10,8 +10,11 @@ mod native;
 mod admission;
 #[path = "bridge_api_key.rs"]
 mod api_key;
+#[path = "bridge_hub.rs"]
+mod hub;
 
 use crate::{scheduler, store::{accounts, policy}, Service};
+use hub::{hub_accounts, read_hub_client, HubAccount, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,11 @@ const BROKER_PORT: u16 = 8765;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// native broker 요청 하나의 전체 마감(헤더 수신부터). long-poll 최대 25초에 인증 확인 여유를 더한다.
 const NATIVE_REQUEST_DEADLINE: Duration = Duration::from_secs(45);
+/// 허브 계정 gateway의 long-poll을 이 서비스가 대신 재우는 최대 시간과, 깨어나 허브에 한 번 묻는 데 남겨 두는 시간.
+/// omp는 `wait + 1초`(최소 10초) 뒤 요청을 끊으므로, 재우는 시간과 묻는 시간의 합이 `wait`를 넘지 않게 한다.
+const HUB_POLL_MAX: Duration = Duration::from_secs(25);
+const HUB_POLL_FETCH: Duration = Duration::from_secs(5);
+const HUB_POLL_SLICE: Duration = Duration::from_millis(500);
 /// 같은 종류의 포화 로그 최소 간격.
 const OVERLOAD_LOG_INTERVAL_MS: i64 = 5_000;
 /// gateway 응답 대기. 긴 추론에서도 토큰 사이 간격은 이보다 짧다.
@@ -803,28 +811,12 @@ impl Gateway {
     }
 }
 
-/// 기기 허브 연결 하나(`AAM_HOME/hub-client.json`). 토큰은 로그·상태·오류에 넣지 않는다.
-#[derive(Clone, PartialEq, Eq)]
-struct HubClient {
-    url: String,
-    device_id: String,
-    token: String,
-}
-
 /// 허브가 내주는 계정 하나에 묶인 gateway의 연결 정보. 허브 주소·기기·계정이 바뀌면 gateway를 다시 띄운다.
 #[derive(Clone, PartialEq, Eq)]
 struct HubBinding {
     url: String,
     device_id: String,
     account: String,
-}
-
-/// 허브가 알려 준 계정 하나. 이메일이 든 identity는 화면 표시와 gateway 계정 풀에만 쓰고 로그에는 `account_key`만 남긴다.
-#[derive(Clone, PartialEq, Eq)]
-struct HubAccount {
-    id: String,
-    provider: String,
-    identity: String,
 }
 
 /// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
@@ -1456,8 +1448,12 @@ impl Bridge {
                     failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
                     Vec::new()
                 }
+                Err(HubFailure::AccessDenied) => {
+                    failures.push("HUB_ACCESS_DENIED: Cloudflare Access가 이 기기의 서비스 토큰을 받아 주지 않았어요. 토큰이 만료됐거나 지워졌는지 확인하고, 새 토큰을 만들었다면 `aam hub leave` 뒤 다시 등록해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                    known.unwrap_or_default()
+                }
                 Err(HubFailure::Unreachable) => {
-                    failures.push("기기 허브에 닿지 못했어요. Tailscale 연결을 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                    failures.push("기기 허브에 닿지 못했어요. 인터넷 연결과 허브 기기의 터널 상태를 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
                     known.unwrap_or_default()
                 }
             };
@@ -1471,8 +1467,9 @@ impl Bridge {
         }
         self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| native_ids.contains(id));
         self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| api_ids.contains(id));
-        // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다.
-        self.admission.set_native_profiles(native_ids.len() + api_ids.len());
+        // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다. 허브 계정 gateway도 내부 listener에 long-poll을 건다.
+        let hub_gateways = desired.values().filter(|origin| matches!(origin, Origin::Hub(_))).count();
+        self.admission.set_native_profiles(native_ids.len() + api_ids.len() + hub_gateways);
         let mut state = self.state();
         state.synced_at = now_ms();
         state.error = None;
@@ -1499,7 +1496,7 @@ impl Bridge {
                 org,
                 native_account: origin.native().cloned(),
                 api_credit: origin.native().is_some_and(|id| api_ids.contains(id)),
-                native_port: origin.native().map_or(0, |_| native_port),
+                native_port: if matches!(origin, Origin::Broker) { 0 } else { native_port },
                 hub: match origin { Origin::Hub(binding) => Some(binding.clone()), _ => None },
                 port,
                 child: None,
@@ -1813,6 +1810,9 @@ impl Bridge {
     }
 
     fn handle_native(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>, read_deadline: Instant, request_deadline: Instant) {
+        if request.path.starts_with("/hub/") {
+            return self.handle_hub(client, permit, request, rest, read_deadline, request_deadline);
+        }
         let Some((id, suffix)) = request.path.strip_prefix("/native/").and_then(|path| path.split_once('/')) else {
             return respond(client, 404, &json!({"error":"Unknown native profile."}));
         };
@@ -1869,6 +1869,59 @@ impl Bridge {
         };
         // 헤더 수신부터 같은 마감을 쓴다. 본문을 늦게 보낸 요청에 처리 시간을 새로 부여하지 않는다.
         source.handle(client, &request, &route, request_deadline)
+    }
+
+    /// 허브 계정 gateway의 broker 요청(`/hub/<허브 계정 ID>/v1/…`). 내부 listener 토큰을 확인하고 허브로 넘긴다(`bridge_hub.rs`).
+    /// `wait=`가 있는 snapshot은 허브까지 붙잡지 않는다. 여기서 재운 뒤 짧은 요청 한 번으로 바꿔, 허브와 Cloudflare에
+    /// 기기 수 × 계정 수만큼의 긴 연결이 쌓이지 않게 한다. 그래서 허브 쪽 변경은 기기에 최대 `HUB_POLL_MAX` 늦게 보인다.
+    fn handle_hub(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>, read_deadline: Instant, request_deadline: Instant) {
+        let Some((id, suffix)) = request.path.strip_prefix("/hub/").and_then(|path| path.split_once('/')).map(|(id, suffix)| (id.to_owned(), suffix.to_owned())) else {
+            return respond(client, 404, &json!({"error":"Unknown hub profile."}));
+        };
+        if request.method == "GET" && suffix == "v1/healthz" {
+            return respond(client, 200, &json!({"ok":true}));
+        }
+        if !self.enabled.load(Ordering::SeqCst) {
+            return respond(client, 503, &json!({ "error": "Ojak 계정 연결이 꺼져 있어요." }));
+        }
+        let token = read_secret(self.paths.home.join("bridge-native.token"));
+        let presented = request.header("authorization").and_then(|s| s.strip_prefix("Bearer ")).unwrap_or("");
+        if token.as_deref().is_none_or(|secret| !constant_eq(presented, secret)) {
+            return respond(client, 401, &json!({"error":"Native broker authentication failed."}));
+        }
+        // 이 계정으로 떠 있는 허브 gateway가 있고, 그때의 허브 연결이 그대로일 때만 넘긴다.
+        let binding = self.state().gateways.iter().filter_map(|gateway| gateway.hub.as_ref()).find(|binding| binding.account == id).cloned();
+        let hub = binding.and_then(|binding| read_hub_client(&self.paths).filter(|hub| hub.url == binding.url && hub.device_id == binding.device_id));
+        let Some(hub) = hub else { return respond(client, 404, &json!({"error":"Hub profile is unavailable."})); };
+        let wait = if request.method == "GET" && suffix == "v1/snapshot" { wait_ms(&request.query) } else { 0 };
+        if wait > 0 {
+            if let Err(overload) = permit.promote() {
+                return self.refuse(client, overload);
+            }
+        }
+        // long-poll은 `wait=`만 쓰므로 쿼리를 빼고 넘긴다. 허브는 바로 지금 상태를 돌려준다.
+        let route = if wait > 0 || request.query.is_empty() { suffix } else { format!("{suffix}?{}", request.query) };
+        let request = match read_body(client, request, rest, read_deadline.min(request_deadline)) {
+            Ok(request) => request,
+            Err(_) => return respond(client, 400, &json!({"error":"Invalid hub broker request."})),
+        };
+        let mut deadline = request_deadline;
+        if wait > 0 {
+            let budget = Duration::from_millis(wait).min(HUB_POLL_MAX);
+            let started = Instant::now();
+            // 처음 묻는 요청(`If-None-Match` 없음)은 내부 broker처럼 바로 답한다.
+            if request.header("if-none-match").is_some() {
+                let until = started + budget.saturating_sub(HUB_POLL_FETCH);
+                while Instant::now() < until {
+                    if native::client_gone(client) || !self.enabled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(HUB_POLL_SLICE));
+                }
+            }
+            deadline = deadline.min(started + budget.max(HUB_POLL_FETCH));
+        }
+        hub::relay(client, &hub, &id, request, &route, deadline)
     }
 
     fn models(&self, client: &mut TcpStream) {
@@ -2618,10 +2671,17 @@ fn parse_broker_identities(body: &Value) -> Result<BrokerIdentities, String> {
 /// 내부 포트를 아직 열지 못했으면 공개 포트로 대신하지 않고 실패한다.
 fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), String> {
     if let Some(binding) = &gateway.hub {
-        // 허브 주소와 기기 토큰은 spawn할 때 다시 읽는다. 연결을 끊었거나 다른 허브로 바꿨으면 이 gateway는 뜨지 않는다.
-        let client = read_hub_client(paths).filter(|client| client.url == binding.url && client.device_id == binding.device_id)
+        // 허브 연결은 spawn할 때 다시 읽는다. 연결을 끊었거나 다른 허브로 바꿨으면 이 gateway는 뜨지 않는다.
+        read_hub_client(paths).filter(|client| client.url == binding.url && client.device_id == binding.device_id)
             .ok_or("기기 허브 연결 정보가 바뀌었어요.")?;
-        return Ok((format!("{}/hub/v1/native/{}", client.url, binding.account), client.token));
+        if gateway.native_port == 0 {
+            return Err("허브 인증 연결 포트가 아직 준비되지 않았어요.".into());
+        }
+        // gateway는 허브에 직접 가지 않는다. 기기 키와 서비스 토큰은 gateway 프로세스에 주지 않고,
+        // 서비스의 내부 listener가 그것들을 붙여 대신 넘긴다(`handle_hub`).
+        let token = ensure_secret(&paths.home.join("bridge-native.token"))
+            .map_err(|_| "공식 CLI 연결 토큰을 만들지 못했어요.".to_owned())?;
+        return Ok((format!("http://127.0.0.1:{}/hub/{}", gateway.native_port, binding.account), token));
     }
     if let Some(id) = &gateway.native_account {
         if gateway.native_port == 0 {
@@ -2641,7 +2701,7 @@ fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, Stri
         let keep = desired
             .get(&(gateway.provider.clone(), gateway.identity.clone()))
             .is_some_and(|origin| origin == &Origin::of(gateway))
-            && (gateway.native_account.is_none() || gateway.native_port == native_port);
+            && (matches!(Origin::of(gateway), Origin::Broker) || gateway.native_port == native_port);
         if !keep {
             gateway.stop();
         }
@@ -3543,67 +3603,6 @@ fn http_get(port: u16, path: &str, token: &str) -> io::Result<Value> {
 }
 fn get_json(port: u16, path: &str, token: &str) -> io::Result<Value> {
     http_get(port, path, token)
-}
-
-enum HubFailure {
-    /// 허브가 이 기기 키를 거절했다(폐기 또는 다른 허브).
-    Unauthorized,
-    /// 닿지 못했거나 응답을 읽지 못했다. 일시 장애로 본다.
-    Unreachable,
-}
-
-/// 허브 주소는 `http://<IP>:<포트>`만 받는다. 호스트 이름·https·경로·loopback 아닌 형식 오류는 연결하지 않는다.
-/// 전송 암호화는 Tailscale(WireGuard)이 맡는다.
-fn hub_address(url: &str) -> Option<std::net::SocketAddr> {
-    let address: std::net::SocketAddr = url.strip_prefix("http://")?.parse().ok()?;
-    (address.port() != 0 && !address.ip().is_unspecified()).then_some(address)
-}
-
-/// `AAM_HOME/hub-client.json`. 없거나 형식이 틀리면 허브를 쓰지 않는다.
-fn read_hub_client(paths: &Paths) -> Option<HubClient> {
-    let value: Value = serde_json::from_slice(&fs::read(paths.home.join("hub-client.json")).ok()?).ok()?;
-    let text = |name: &str| value.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
-    let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")? };
-    // 토큰은 요청 헤더에 그대로 들어가므로 줄바꿈 같은 제어 문자를 받지 않는다.
-    (value.get("version").and_then(Value::as_u64) == Some(1)
-        && hub_address(&client.url).is_some()
-        && client.token.bytes().all(|byte| byte.is_ascii_graphic())
-        && client.device_id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-    .then_some(client)
-}
-
-/// 허브가 지금 내줄 수 있는 계정 목록. 응답은 1 MiB까지만 읽는다.
-fn hub_accounts(client: &HubClient) -> Result<Vec<HubAccount>, HubFailure> {
-    let address = hub_address(&client.url).ok_or(HubFailure::Unreachable)?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).map_err(|_| HubFailure::Unreachable)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    write!(stream, "GET /hub/v1/accounts HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", client.token)
-        .map_err(|_| HubFailure::Unreachable)?;
-    let mut response = Vec::new();
-    stream.take(1 << 20).read_to_end(&mut response).map_err(|_| HubFailure::Unreachable)?;
-    let end = head_end(&response).ok_or(HubFailure::Unreachable)?;
-    let head = String::from_utf8_lossy(&response[..end]).to_ascii_lowercase();
-    let status = head.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok()).ok_or(HubFailure::Unreachable)?;
-    if status == 401 {
-        return Err(HubFailure::Unauthorized);
-    }
-    if status != 200 {
-        return Err(HubFailure::Unreachable);
-    }
-    let body = if head.contains("transfer-encoding: chunked") { dechunk(&response[end..]) } else { response[end..].to_vec() };
-    parse_hub_accounts(&serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?).ok_or(HubFailure::Unreachable)
-}
-
-/// 형식이 맞지 않는 응답은 빈 목록이 아니라 실패다(빈 목록으로 보면 떠 있는 gateway를 모두 내린다).
-fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
-    body.get("accounts")?.as_array()?.iter().map(|row| {
-        let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)).map(str::to_owned);
-        let id = text("id")?;
-        // 계정 ID는 허브 URL 경로에 들어간다.
-        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_').then_some(())?;
-        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")? })
-    }).collect()
 }
 
 /// broker에 Ojak 로그인만 올린다. 요청 본문과 토큰은 오류에 넣지 않는다. 기존 자격 증명은 지우지 않는다.
@@ -4789,57 +4788,68 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    /// 한 응답만 내는 가짜 허브. 받은 요청 머리를 돌려준다.
-    fn fake_hub(response: impl Into<String>) -> (String, std::thread::JoinHandle<String>) {
-        let response = response.into();
+    /// 응답 목록을 차례로 내는 가짜 허브. 받은 요청(머리+본문)을 돌려준다. 실제 허브처럼 127.0.0.1의 평문 HTTP다.
+    fn fake_hub(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut seen = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while head_end(&seen).is_none() {
-                let read = stream.read(&mut chunk).unwrap();
-                seen.extend_from_slice(&chunk[..read]);
-            }
-            stream.write_all(response.as_bytes()).unwrap();
-            String::from_utf8(seen).unwrap()
+            responses.into_iter().map(|response| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    if let Some(end) = head_end(&seen) {
+                        let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if seen.len() >= end + length {
+                            break;
+                        }
+                    }
+                    let read = stream.read(&mut chunk).unwrap();
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+                String::from_utf8(seen).unwrap()
+            }).collect()
         });
         (url, served)
     }
-
-    #[test]
-    fn hub_client_file_accepts_only_an_ip_literal_http_address_and_a_header_safe_token() {
-        let home = std::env::temp_dir().join(format!("ojak-hub-client-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&home).unwrap();
-        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
-        assert!(read_hub_client(&paths).is_none());
-        let write = |url: &str, token: &str| fs::write(home.join("hub-client.json"), json!({"version":1,"url":url,"deviceId":"ab12cd34","token":token,"joinedAt":1}).to_string()).unwrap();
-        write("http://100.64.0.7:4030", "k3y");
-        let client = read_hub_client(&paths).unwrap();
-        assert_eq!((client.url.as_str(), client.device_id.as_str()), ("http://100.64.0.7:4030", "ab12cd34"));
-        // 호스트 이름·https·경로·포트 없음·지정되지 않은 주소, 그리고 헤더를 깨는 토큰은 허브를 쓰지 않는다.
-        for url in ["http://hub.example:4030", "https://100.64.0.7:4030", "http://100.64.0.7:4030/x", "http://100.64.0.7", "http://0.0.0.0:4030", "100.64.0.7:4030"] {
-            write(url, "k3y");
-            assert!(read_hub_client(&paths).is_none(), "{url}");
+    /// 허브가 직접 만든 응답(`x-ojak-hub` 표시)과 Cloudflare가 대신 만든 응답(표시 없음).
+    fn hub_reply(status: &str, marked: bool, extra: &str, body: &str) -> String {
+        let marker = if marked { "x-ojak-hub: 1\r\n" } else { "" };
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{marker}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+    fn hub_client(url: &str) -> HubClient {
+        HubClient { url: url.into(), device_id: "ab12cd34".into(), token: "device-key".into(), access_id: "0a1b.access".into(), access_secret: "cfast_Secret9".into() }
+    }
+    fn write_hub_client(home: &Path, url: &str) {
+        fs::write(home.join("hub-client.json"), json!({"version":1,"url":url,"deviceId":"ab12cd34","token":"device-key","accessClientId":"0a1b.access","accessClientSecret":"cfast_Secret9","joinedAt":1}).to_string()).unwrap();
+    }
+    fn hub_gateway(url: &str, account: &str, native_port: u16) -> Gateway {
+        Gateway {
+            provider: "anthropic".into(), identity: format!("email:{account}@example.test|org:o"), email: String::new(), org: String::new(),
+            native_account: None, api_credit: false, native_port,
+            hub: Some(HubBinding { url: url.into(), device_id: "ab12cd34".into(), account: account.into() }),
+            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }
-        write("http://100.64.0.7:4030", "bad\r\nX-Injected: 1");
-        assert!(read_hub_client(&paths).is_none());
-        fs::remove_dir_all(home).unwrap();
     }
 
+    /// 허브 계정 gateway는 허브가 아니라 이 서비스의 내부 listener를 broker로 받는다. 기기 키와 서비스 토큰은 gateway에 가지 않는다.
     #[test]
-    fn hub_gateway_reads_its_credential_from_the_hub_with_the_device_token() {
+    fn hub_gateway_broker_is_the_local_relay_and_never_carries_hub_secrets() {
         let home = std::env::temp_dir().join(format!("ojak-hub-broker-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
         let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
-        fs::write(home.join("hub-client.json"), json!({"version":1,"url":"http://100.64.0.7:4030","deviceId":"ab12cd34","token":"device-key","joinedAt":1}).to_string()).unwrap();
-        let binding = HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: "acc-9".into() };
-        let mut gateway = Gateway {
-            provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), email: String::new(), org: String::new(),
-            native_account: None, api_credit: false, native_port: 0, hub: Some(binding), port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
-        };
-        assert_eq!(gateway_broker(&paths, &gateway).unwrap(), ("http://100.64.0.7:4030/hub/v1/native/acc-9".to_owned(), "device-key".to_owned()));
+        write_hub_client(&home, "https://hub.example.com");
+        let mut gateway = hub_gateway("https://hub.example.com", "acc-9", 49_321);
+        let (url, token) = gateway_broker(&paths, &gateway).unwrap();
+        assert_eq!(url, "http://127.0.0.1:49321/hub/acc-9");
+        assert_eq!(token, read_secret(home.join("bridge-native.token")).unwrap());
+        assert!(token != "device-key" && token != "cfast_Secret9");
+        // 내부 포트가 아직 없으면 뜨지 않는다.
+        gateway.native_port = 0;
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        gateway.native_port = 49_321;
         // 다른 허브나 다른 기기로 바뀐 뒤에는 예전 연결로 띄우지 않는다. 연결을 끊은 뒤에도 마찬가지다.
         gateway.hub.as_mut().unwrap().device_id = "ffffffff".into();
         assert!(gateway_broker(&paths, &gateway).is_err());
@@ -4850,46 +4860,111 @@ mod tests {
     }
 
     #[test]
-    fn hub_account_list_distinguishes_revoked_from_unreachable_and_never_reads_a_malformed_list_as_empty() {
-        let client = |url: String| HubClient { url, device_id: "ab12cd34".into(), token: "device-key".into() };
+    fn hub_account_list_tells_revoked_from_cloudflare_denial_from_outage_and_never_reads_a_malformed_list_as_empty() {
         let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
-        let (url, served) = fake_hub(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
-        let accounts = hub_accounts(&client(url)).ok().unwrap();
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", body)]);
+        let accounts = hub_accounts(&hub_client(&url)).ok().unwrap();
         assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into() }]);
-        let request = served.join().unwrap();
-        assert!(request.starts_with("GET /hub/v1/accounts HTTP/1.1\r\n"), "{request}");
-        assert!(request.contains("Authorization: Bearer device-key\r\n"));
+        let request = served.join().unwrap().remove(0).to_ascii_lowercase();
+        assert!(request.starts_with("get /hub/v1/accounts http/1.1\r\n"), "{request}");
+        for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+            assert!(request.contains(header), "{header} 없음: {request}");
+        }
 
-        let (url, served) = fake_hub("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-        assert!(matches!(hub_accounts(&client(url)), Err(HubFailure::Unauthorized)));
-        served.join().unwrap();
-        for response in [
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Length: 62\r\nConnection: close\r\n\r\n{\"accounts\":[{\"id\":\"../x\",\"provider\":\"anthropic\",\"identityKey\":\"i\"}]}",
-        ] {
-            let (url, served) = fake_hub(response);
-            assert!(matches!(hub_accounts(&client(url)), Err(HubFailure::Unreachable)), "{response}");
+        let outcome = |response: String| {
+            let (url, served) = fake_hub(vec![response]);
+            let result = hub_accounts(&hub_client(&url));
             served.join().unwrap();
+            result
+        };
+        // 허브가 직접 낸 401만 폐기다.
+        assert!(matches!(outcome(hub_reply("401 Unauthorized", true, "", "{}")), Err(HubFailure::Unauthorized)));
+        // Cloudflare Access가 만든 거절과 로그인 리다이렉트, 그리고 허브가 Access 헤더가 없다고 거절한 것은 폐기가 아니다.
+        for response in [
+            hub_reply("401 Unauthorized", false, "", "{}"),
+            hub_reply("403 Forbidden", false, "", "<html>"),
+            hub_reply("302 Found", false, "Location: https://team.cloudflareaccess.com/login\r\n", ""),
+            hub_reply("403 Forbidden", true, "", r#"{"error":{"code":"HUB_ACCESS_REQUIRED"}}"#),
+        ] {
+            assert!(matches!(outcome(response.clone()), Err(HubFailure::AccessDenied)), "{response}");
+        }
+        for response in [
+            hub_reply("503 Service Unavailable", true, "", "{}"),
+            hub_reply("530 Origin Error", false, "", "error code: 1033"),
+            // 표시 없는 200은 허브가 아닌 다른 서버다.
+            hub_reply("200 OK", false, "", body),
+            hub_reply("200 OK", true, "", "{}"),
+            hub_reply("200 OK", true, "", r#"{"accounts":[{"id":"../x","provider":"anthropic","identityKey":"i"}]}"#),
+        ] {
+            assert!(matches!(outcome(response.clone()), Err(HubFailure::Unreachable)), "{response}");
         }
         // 아무도 듣지 않는 주소도 일시 장애다.
         let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
-        assert!(matches!(hub_accounts(&client(format!("http://{free}"))), Err(HubFailure::Unreachable)));
+        assert!(matches!(hub_accounts(&hub_client(&format!("http://{free}"))), Err(HubFailure::Unreachable)));
+    }
+
+    /// gateway → 내부 listener(`/hub/<계정>`) → 허브. 내부 토큰으로만 들어오고, 허브로는 기기 키와 서비스 토큰이 붙어 한 번만 나간다.
+    #[test]
+    fn hub_relay_adds_the_device_and_access_credentials_and_hides_cloudflare_failures_from_the_gateway() {
+        let h = harness(Duration::from_secs(5));
+        let snapshot = r#"{"generation":3,"credentials":[]}"#;
+        let (url, served) = fake_hub(vec![
+            hub_reply("200 OK", true, "ETag: \"3\"\r\n", snapshot),
+            hub_reply("401 Unauthorized", true, "", r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED"}}"#),
+            hub_reply("403 Forbidden", false, "", "<html>access denied</html>"),
+        ]);
+        write_hub_client(&h.home, &url);
+        h.bridge.state().gateways.push(hub_gateway(&url, "acc-9", h.native.port()));
+        // 실제 sync는 허브 gateway 수를 내부 long-poll 예약에 더한다.
+        h.bridge.admission.set_native_profiles(1);
+
+        // 내부 토큰이 없거나 공개 토큰이면 허브에 닿기 전에 거절한다. 모르는 계정도 마찬가지다.
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", None).starts_with("HTTP/1.1 401 "));
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.public_token)).starts_with("HTTP/1.1 401 "));
+        assert!(get(h.native, "/hub/acc-other/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 404 "));
+        // 공개 listener에는 이 경로가 없다. 내부 토큰을 들고 와도 허브로 넘기지 않는다.
+        assert!(get(h.public, "/hub/acc-9/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 401 "));
+
+        // long-poll: 쿼리를 뺀 짧은 요청 한 번으로 바뀌어 나가고 응답은 그대로 돌아온다.
+        let response = exchange(h.native, &format!(
+            "GET /hub/acc-9/v1/snapshot?wait=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nIf-None-Match: \"2\"\r\nOMP-Auth-Broker-Capabilities: codex-meter-block-scopes\r\nConnection: close\r\n\r\n", h.native_token));
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("ETag: \"3\"\r\n") && response.ends_with(snapshot), "{response}");
+        // 허브가 직접 낸 거절은 그대로 전한다(폐기).
+        let body = r#"{"providerKey":"anthropic"}"#;
+        let refused = post(h.native, "/hub/acc-9/v1/credential/1/refresh", &h.native_token, body);
+        assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
+        // Cloudflare가 만든 403은 "로그인이 거절됐다"가 아니라 일시 장애로 전한다.
+        let hidden = get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.native_token));
+        assert!(hidden.starts_with("HTTP/1.1 503 ") && !hidden.contains("access denied"), "{hidden}");
+
+        let requests = served.join().unwrap();
+        assert!(requests[0].starts_with("GET /hub/v1/native/acc-9/v1/snapshot HTTP/1.1\r\n"), "{}", requests[0]);
+        assert!(requests[1].starts_with("POST /hub/v1/native/acc-9/v1/credential/1/refresh HTTP/1.1\r\n") && requests[1].ends_with(body), "{}", requests[1]);
+        for request in &requests {
+            let lower = request.to_ascii_lowercase();
+            for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+                assert!(lower.contains(header), "{header} 없음: {request}");
+            }
+            assert!(!request.contains(&h.native_token), "내부 listener 토큰이 허브로 나갔어요");
+            assert!(!lower.contains("x-ojak-admission"), "gateway의 다른 헤더가 허브로 나갔어요");
+        }
+        let lower = requests[0].to_ascii_lowercase();
+        assert!(lower.contains("if-none-match: \"2\"\r\n") && lower.contains("omp-auth-broker-capabilities: codex-meter-block-scopes\r\n"), "{}", requests[0]);
+
+        // 허브 연결을 끊으면 떠 있는 gateway가 물어도 넘기지 않는다.
+        fs::remove_file(h.home.join("hub-client.json")).unwrap();
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 404 "));
     }
 
     #[test]
     fn hub_gateways_survive_only_while_the_hub_binding_is_unchanged_and_never_shadow_a_local_login() {
-        let make = |identity: &str, native: Option<&str>, hub: Option<&str>| Gateway {
-            provider: "anthropic".into(), identity: identity.into(), email: String::new(), org: String::new(),
-            native_account: native.map(str::to_owned), api_credit: false, native_port: native.map_or(0, |_| 5000),
-            hub: hub.map(|account| HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: account.into() }),
-            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
-        };
-        let hub = |account: &str, device: &str| Origin::Hub(HubBinding { url: "http://100.64.0.7:4030".into(), device_id: device.into(), account: account.into() });
-        let mut gateways = vec![make("same", None, Some("h1")), make("rejoined", None, Some("h2")), make("local-now", None, Some("h3")), make("gone", None, Some("h4"))];
+        let make = |identity: &str, account: &str| Gateway { identity: identity.into(), ..hub_gateway("https://hub.example.com", account, 5000) };
+        let hub = |account: &str, device: &str| Origin::Hub(HubBinding { url: "https://hub.example.com".into(), device_id: device.into(), account: account.into() });
+        let mut gateways = vec![make("same", "h1"), make("rejoined", "h2"), make("local-now", "h3"), make("gone", "h4")];
         let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
         desired.insert(("anthropic".into(), "same".into()), hub("h1", "ab12cd34"));
-        // 다시 등록해 기기 ID가 바뀌면 예전 토큰으로 뜬 gateway는 내린다.
+        // 다시 등록해 기기 ID가 바뀌면 예전 연결로 뜬 gateway는 내린다.
         desired.insert(("anthropic".into(), "rejoined".into()), hub("h2", "ffffffff"));
         // 같은 계정에 이 기기 로그인이 생기면 그쪽이 이긴다.
         desired.insert(("anthropic".into(), "local-now".into()), Origin::Native("n1".into()));
@@ -4898,17 +4973,15 @@ mod tests {
         // `entry().or_insert_with`가 sync에서 쓰는 우선순위다: 이미 있는 원천을 허브가 덮지 않는다.
         desired.entry(("anthropic".into(), "local-now".into())).or_insert_with(|| hub("h3", "ab12cd34"));
         assert!(desired[&("anthropic".to_owned(), "local-now".to_owned())] == Origin::Native("n1".into()));
+        // 허브 gateway도 내부 listener를 broker로 쓰므로, 내부 포트가 바뀌면 다시 띄운다.
+        retain_gateways(&mut gateways, &desired, 5001);
+        assert!(gateways.is_empty());
     }
 
     /// 기기에는 허브 계정의 계정 행(사용량 관측)이 없다. 그래도 꺼진 계정이나 소진된 계정으로 보지 않고 고른다.
     #[test]
     fn hub_gateway_without_a_local_account_row_is_selectable() {
-        let gateway = Gateway {
-            provider: "anthropic".into(), identity: "email:hub@example.test|org:o".into(), email: "hub@example.test".into(), org: "o".into(),
-            native_account: None, api_credit: false, native_port: 0,
-            hub: Some(HubBinding { url: "http://100.64.0.7:4030".into(), device_id: "ab12cd34".into(), account: "acc-9".into() }),
-            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
-        };
+        let gateway = Gateway { email: "hub@example.test".into(), org: "o".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
         let (buckets, enabled, pinned, paid) = account_view(&gateway, &[], None, &PaidPolicy::default(), 1);
         assert!(buckets.is_empty() && enabled && !pinned && paid.is_none());
         let pool = [candidate(&gateway.key(), buckets)];

@@ -124,10 +124,15 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 
 ### 기기 허브 연결 (0.32.0, [hub](hub.md), [스펙](../specs/2026-11-30-linux-and-device-hub.md))
 - 허브 기기: RPC `hub.accounts`(`bridge::hub_accounts_or_empty`)가 `{nativePort, accounts:[{id,provider,identityKey,accountKey}]}`를 돌려준다. 목록은 내부 listener가 access token을 내주는 공식 CLI 계정(`native_sources`)뿐이다. API 키 계정(`api_sources`)은 넣지 않고, 브릿지가 꺼져 있거나 내부 listener가 없으면 `nativePort: 0`·빈 목록이다. `aam-hub`만 이 RPC를 쓴다.
-- 다른 기기: `AAM_HOME/hub-client.json`(`aam hub join`이 쓴다)이 있으면 sync마다 `GET <허브>/hub/v1/accounts`를 기기 키로 조회해, 이 기기에 없는 `(공급자, identity)`만 gateway로 더한다. 이 기기의 omp broker 로그인과 공식 CLI 프로필이 항상 먼저다(`Origin::{Broker,Native,Hub}`). 허브 gateway의 broker는 `<허브>/hub/v1/native/<계정 ID>`이고 broker 토큰은 기기 키다(`gateway_broker`). 허브 주소·기기 ID·계정이 바뀌면 그 gateway를 다시 띄운다.
-- 허브 주소는 `http://<IP>:<포트>`만 받는다(호스트 이름·https·경로 거절). 전송 암호화는 Tailscale이 맡는다. 기기 키에 제어 문자가 있으면 쓰지 않는다.
-- 실패: 허브에 닿지 못하거나 응답 형식이 틀리면 마지막으로 받은 목록으로 떠 있는 gateway를 유지하고 `bridge.status.error`에 알린다(형식이 틀린 응답을 빈 목록으로 읽지 않는다). 허브가 401로 거절하면(폐기) 허브 gateway를 내리고 `HUB_DEVICE_UNAUTHORIZED`를 알린다. `hub-client.json`을 지우면 다음 sync에 내린다.
-- access token은 gateway 프로세스의 메모리에만 있다. 기기에는 허브 계정의 계정 행·사용량 관측이 없으므로 한도 여유를 모른 채 고른다(`account_view`는 빈 버킷·배정 포함으로 본다). 한도 응답을 받으면 기존 차단 규칙이 그대로 적용된다. 기기 간 합산 배정은 아직 없다.
+- 다른 기기: `AAM_HOME/hub-client.json`(`aam hub join`이 쓴다)이 있으면 sync마다 `GET <허브>/hub/v1/accounts`를 조회해(`bridge_hub.rs::hub_accounts`), 이 기기에 없는 `(공급자, identity)`만 gateway로 더한다. 이 기기의 omp broker 로그인과 공식 CLI 프로필이 항상 먼저다(`Origin::{Broker,Native,Hub}`). 허브 주소·기기 ID·계정이 바뀌면 그 gateway를 다시 띄운다.
+- **gateway는 허브에 직접 가지 않는다.** 허브는 Cloudflare Access 뒤에 있어 요청마다 서비스 토큰 헤더가 필요한데 omp gateway는 broker 요청에 헤더를 더할 수 없다. 그래서 허브 gateway의 broker는 이 서비스의 내부 listener `http://127.0.0.1:<nativePort>/hub/<허브 계정 ID>`이고 토큰은 `bridge-native.token`이다(`gateway_broker`). `handle_hub`가 내부 토큰을 확인한 뒤 기기 키(`Authorization`)와 서비스 토큰(`CF-Access-Client-Id`·`-Secret`)을 붙여 `<허브>/hub/v1/native/<계정>/<경로>`로 **한 번** 넘기고 상태·`Content-Type`·`ETag`·본문을 돌려준다(`bridge_hub.rs::relay`). 기기 키와 서비스 토큰은 gateway 프로세스의 환경에 들어가지 않는다. 공개 listener(4020)에는 `/hub/` 경로가 없다.
+- long-poll: `GET v1/snapshot?wait=…`은 허브까지 붙잡지 않는다. 서비스가 `wait`(최대 25초)에서 5초를 뺀 만큼 재운 뒤 쿼리 없는 요청 한 번으로 바꿔 보낸다. `If-None-Match`가 없는 첫 요청은 재우지 않는다. 그래서 허브 쪽 변경(토큰 갱신, 한도 차단)은 기기에 최대 20초쯤 늦게 보이고, 허브와 Cloudflare에는 긴 연결이 쌓이지 않는다. 허브 gateway 수는 내부 listener의 long-poll 예약(`set_native_profiles`)에 더한다.
+- 허브 주소는 `https://<호스트 이름>[:포트]`만 받는다. 평문 `http://`는 이 기기 안 주소(시험, SSH 포워딩)만 받는다(`aam_protocol::hub::normalize_url`). 기기 키·서비스 토큰에 헤더를 깨는 글자가 있으면 `hub-client.json` 전체를 쓰지 않는다. 허브 요청은 프록시 환경 변수를 쓰지 않고 리다이렉트를 따라가지 않는다.
+- **허브가 만든 응답과 Cloudflare가 만든 응답을 구분한다.** 허브의 모든 응답에는 `x-ojak-hub` 헤더가 있다.
+  - 계정 목록: 표시 있는 401 → 폐기(`HUB_DEVICE_UNAUTHORIZED`, 허브 gateway를 내림). 표시 없는 401·403·3xx 또는 허브의 403 → Access 거절(`HUB_ACCESS_DENIED`, 받아 둔 연결 유지). 그 밖의 실패·형식 오류·표시 없는 200 → 일시 장애(받아 둔 연결 유지, 형식이 틀린 응답을 빈 목록으로 읽지 않는다). 모두 `bridge.status.error`에 알린다.
+  - 중계: 표시 없는 응답과 연결 실패는 gateway에 503으로 돌려준다. Cloudflare의 401·403을 gateway가 "로그인이 거절됐다"로 읽어 자격 증명을 끄는 일을 막는다.
+  - `hub-client.json`을 지우면 다음 sync에 gateway를 내리고, 그 전에도 중계는 404로 거절한다.
+- access token은 응답 본문으로 서비스를 지나갈 뿐 저장하지 않고, gateway 프로세스의 메모리에만 남는다. 기기에는 허브 계정의 계정 행·사용량 관측이 없으므로 한도 여유를 모른 채 고른다(`account_view`는 빈 버킷·배정 포함으로 본다). 한도 응답을 받으면 기존 차단 규칙이 그대로 적용된다. 기기 간 합산 배정은 아직 없다.
 - `bridge.status.gateways[].source`가 로그인이 있는 곳을 알려 준다: `broker`·`native`·`api`·`hub`.
 
 ## 주의
