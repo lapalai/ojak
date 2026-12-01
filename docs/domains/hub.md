@@ -72,7 +72,7 @@ flowchart LR
 
 1. **서비스 토큰**: Zero Trust → Access controls → Service credentials → Service Tokens → Create. Client ID와 Client Secret을 복사한다(Secret은 이때만 보인다). 만료 기간을 정하고, 만료 1주 전 알림을 켜 둔다.
 2. **Access 애플리케이션**: Self-hosted, 도메인 `<허브 호스트>`(예: `ojak-hub.lapal.ai`). 정책은 **Action = Service Auth**, Include = 위 서비스 토큰 하나만. Allow·Bypass 정책을 함께 두지 않는다. 애플리케이션의 **AUD 태그**를 복사한다.
-3. Zero Trust 설정에서 **Strict service token authentication**을 켠다(거절이 302 로그인 리다이렉트가 아니라 401/403으로 온다. 꺼져 있어도 기기는 302를 Access 거절로 읽는다).
+3. (선택) Zero Trust 설정의 **Strict service token authentication**. 계정 전체 설정이라 서비스 토큰을 쓰는 다른 애플리케이션의 거절 응답도 바뀐다. 켜지 않아도 된다: Service Auth 정책만 있는 애플리케이션은 지금도 403으로 거절하고, 기기는 302도 Access 거절로 읽는다.
 4. **cloudflared ingress**(`~/.cloudflared/config.yml`): `*.lapal.ai` 와일드카드보다 **앞에** 넣는다. 적용 순서는 delivery 리포 `deploy/README.md`의 무중단 절차(replica 등록 → config 교체 → kickstart → 확인 → replica 제거)를 따른다.
    ```yaml
    - hostname: ojak-hub.lapal.ai
@@ -90,6 +90,14 @@ flowchart LR
 7. 기기마다: 허브에서 `aam-hub pair` → 기기에서 `aam hub join` 실행 뒤 초대 문자열 붙여 넣기.
 
 확인: 서비스 토큰 없이 `curl -i https://ojak-hub.lapal.ai/hub/v1/healthz`가 **403**(Cloudflare가 막음)이어야 한다. 200이면 Access 정책이 걸리지 않은 것이다.
+
+현재 상태(2026-12-01, Cloudflare 계정 `lapal.ai.ko@gmail.com`, 팀 `sparkling-river-902c`):
+- 서비스 토큰 `ojak-hub devices`(만료 2027-12-01). Client ID·Secret은 개발 Mac의 `~/.config/ojak-hub/access-service-token.json`(0600)에 있다. 110에서 `aam-hub setup`에 넣은 뒤 지운다.
+- Access 애플리케이션 `Ojak Hub`: `ojak-hub.lapal.ai`, 정책 `Ojak Hub devices (service token)`(Service Auth, 위 토큰만). AUD `7af15843777a3fed619ff85c6a2cf95356947f21f3eec9aed650f9ec56200433`.
+- Strict service token authentication은 켜지 않았다(같은 계정의 `lio SSH`·`R2D2` 애플리케이션이 서비스 토큰을 쓴다).
+- DNS는 `*.lapal.ai` 와일드카드가 110 터널(`lapal-mbp-server`)을 가리켜 따로 만들지 않았다.
+- 밖에서 확인: 토큰 없음·틀린 토큰 → 403(Cloudflare), 맞는 토큰 → 502(Access 통과, 110에 아직 ingress·허브가 없어 와일드카드 규칙의 `localhost:80`으로 감).
+- 남은 것: 4~7(110의 ingress, Ojak·`aam-hub` 설치, `setup`, 기기 등록).
 
 서비스 토큰을 바꿀 때(만료·유출): Cloudflare에서 Rotate → 허브에서 `setup` 다시 → 기기마다 `aam hub leave` 뒤 새 초대 문자열로 `join`. 기기는 Access 거절을 폐기로 읽지 않으므로 그 사이 받아 둔 계정 연결은 유지하지만 새 access token은 받지 못한다.
 
