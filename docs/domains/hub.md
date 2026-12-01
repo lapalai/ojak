@@ -86,18 +86,20 @@ flowchart LR
    ```
    DNS는 `cloudflared tunnel route dns <터널> ojak-hub.lapal.ai`(또는 대시보드의 CNAME). `*.lapal.ai` 와일드카드가 이미 같은 터널을 가리키면 생략해도 된다.
 5. `aam-hub setup --url https://ojak-hub.lapal.ai --access-client-id <ID>` 실행 뒤 Secret을 붙여 넣는다.
-6. `aam-hub serve`를 상주시킨다(LaunchAgent 등록은 아직 수동이다. 스펙 §10).
+6. `aam-hub serve`를 상주시킨다. 110에서는 `~/Library/LaunchAgents/ai.aam.hub.plist`(`RunAtLoad`·`KeepAlive`, 로그 `AAM_HOME/logs/hub.{stdout,stderr}.log`)를 손으로 만들어 `launchctl bootstrap gui/<uid>`로 올렸다. `aam`의 설치·제거가 관리하지 않는 파일이다.
 7. 기기마다: 허브에서 `aam-hub pair` → 기기에서 `aam hub join` 실행 뒤 초대 문자열 붙여 넣기.
 
 확인: 서비스 토큰 없이 `curl -i https://ojak-hub.lapal.ai/hub/v1/healthz`가 **403**(Cloudflare가 막음)이어야 한다. 200이면 Access 정책이 걸리지 않은 것이다.
 
 현재 상태(2026-12-01, Cloudflare 계정 `lapal.ai.ko@gmail.com`, 팀 `sparkling-river-902c`):
-- 서비스 토큰 `ojak-hub devices`(만료 2027-12-01). Client ID·Secret은 개발 Mac의 `~/.config/ojak-hub/access-service-token.json`(0600)에 있다. 110에서 `aam-hub setup`에 넣은 뒤 지운다.
+- 서비스 토큰 `ojak-hub devices`(만료 2027-12-01). 110의 `hub.json`에 들어 있다. 개발 Mac의 `~/.config/ojak-hub/access-service-token.json`(0600)에도 사본이 있다(지워도 된다. 다시 필요하면 Rotate).
 - Access 애플리케이션 `Ojak Hub`: `ojak-hub.lapal.ai`, 정책 `Ojak Hub devices (service token)`(Service Auth, 위 토큰만). AUD `7af15843777a3fed619ff85c6a2cf95356947f21f3eec9aed650f9ec56200433`.
 - Strict service token authentication은 켜지 않았다(같은 계정의 `lio SSH`·`R2D2` 애플리케이션이 서비스 토큰을 쓴다).
 - DNS는 `*.lapal.ai` 와일드카드가 110 터널(`lapal-mbp-server`)을 가리켜 따로 만들지 않았다.
-- 밖에서 확인: 토큰 없음·틀린 토큰 → 403(Cloudflare), 맞는 토큰 → 502(Access 통과, 110에 아직 ingress·허브가 없어 와일드카드 규칙의 `localhost:80`으로 감).
-- 남은 것: 4~7(110의 ingress, Ojak·`aam-hub` 설치, `setup`, 기기 등록).
+- 110: `~/Applications/Ojak.app` 0.32.2(`ai.aam.service`), `~/.local/bin/aam-hub` 0.32.2(`ai.aam.hub`, 127.0.0.1:4030). cloudflared ingress에 `ojak-hub.lapal.ai`(Access 검증 포함)를 넣었고 이전 설정은 `~/.cloudflared/config.before-ojak-hub-20261201.yml`에 있다. 110에는 omp가 없어 브릿지 공개 포트(4020)와 gateway는 뜨지 않는다(허브 전용).
+- 밖에서 확인(개발 Mac → Cloudflare → 110): 토큰 없음 → 403(Cloudflare), 토큰 있음 `healthz` → 200, 기기 키 없음 → 401 `HUB_DEVICE_UNAUTHORIZED`, 초대 문자열 등록 → 계정 목록(Codex 1개) → `native/<계정>/v1/snapshot` 200(access token 있음, `refresh`는 자리표시 `__remote__`) → `revoke` 뒤 401.
+- **110의 Claude 계정은 허브 목록에 없다(`auth-required`).** Claude는 로그인을 macOS Keychain에 두는데, 110의 로그인 키체인이 잠겨 있어 백그라운드 서비스가 읽지 못한다(SSH 세션에서는 읽힌다). 110 화면에서 키체인을 풀거나 `claude`에 다시 로그인해야 한다.
+- 남은 것: 실제 omp가 허브 계정으로 모델을 호출하는 확인, 맥북 등 실제 기기 등록.
 
 서비스 토큰을 바꿀 때(만료·유출): Cloudflare에서 Rotate → 허브에서 `setup` 다시 → 기기마다 `aam hub leave` 뒤 새 초대 문자열로 `join`. 기기는 Access 거절을 폐기로 읽지 않으므로 그 사이 받아 둔 계정 연결은 유지하지만 새 access token은 받지 못한다.
 

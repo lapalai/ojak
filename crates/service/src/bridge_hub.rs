@@ -55,6 +55,11 @@ pub(super) enum HubFailure {
     Unreachable,
 }
 
+/// 이 기기가 허브인지: `aam-hub setup`이 쓴 `AAM_HOME/hub.json`이 있다. 내용은 `aam-hub`만 읽는다.
+pub(super) fn is_hub_host(paths: &Paths) -> bool {
+    paths.home.join("hub.json").is_file()
+}
+
 /// `AAM_HOME/hub-client.json`. 없거나 형식이 틀리면 허브를 쓰지 않는다.
 /// 기기 키와 서비스 토큰은 요청 헤더에 그대로 들어가므로 줄바꿈 같은 제어 문자를 받지 않는다.
 pub(super) fn read_hub_client(paths: &Paths) -> Option<HubClient> {

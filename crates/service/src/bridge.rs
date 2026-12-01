@@ -1265,7 +1265,11 @@ impl Bridge {
         // broker 감독은 브릿지가 꺼져 있어도 돈다. 첫 연결은 broker가 떠야 브릿지 설정까지 진행되기 때문이다.
         #[cfg(windows)]
         self.supervise_broker();
-        let enabled = read_settings(&self.paths).enabled;
+        // 허브 기기(`aam-hub setup`을 마친 기기)는 omp 연결을 켜지 않았어도 내부 인증 listener가 필요하다.
+        // 그 경우 공개 포트와 gateway는 띄우지 않고, 공식 CLI 계정의 토큰 창구만 연다.
+        let connected = read_settings(&self.paths).enabled;
+        let hub_only = !connected && hub::is_hub_host(&self.paths);
+        let enabled = connected || hub_only;
         self.enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             let mut state = self.state();
@@ -1281,6 +1285,13 @@ impl Bridge {
             self.state().error = Some(format!("Ojak 연결 토큰을 만들지 못했어요: {error}"));
             return;
         }
+        // 허브 전용 기기는 gateway를 띄우지 않아 내부 listener 토큰을 만들 곳이 없다. `aam-hub`가 읽을 수 있게 여기서 만든다.
+        if hub_only {
+            if let Err(error) = ensure_secret(&self.paths.home.join("bridge-native.token")) {
+                self.state().error = Some(format!("Ojak 내부 인증 토큰을 만들지 못했어요: {error}"));
+                return;
+            }
+        }
         if !self.native_listening.load(Ordering::SeqCst) {
             // 내부 인증 broker는 loopback의 OS 할당 포트를 쓴다. gateway는 이 포트를 URL에 받는다.
             match TcpListener::bind(("127.0.0.1", 0)) {
@@ -1291,7 +1302,7 @@ impl Bridge {
                 }
             }
         }
-        if !self.listening.load(Ordering::SeqCst) {
+        if !hub_only && !self.listening.load(Ordering::SeqCst) {
             match TcpListener::bind(("127.0.0.1", PORT)) {
                 Ok(listener) => self.serve(listener, admission::Scope::Public),
                 Err(error) => {
@@ -1324,7 +1335,10 @@ impl Bridge {
                 value
             }
             Err(message) => {
-                failures.push(message);
+                // 허브 전용 기기에는 omp broker가 없는 것이 정상이다.
+                if read_settings(&self.paths).enabled {
+                    failures.push(message);
+                }
                 self.state().broker_known.clone().unwrap_or_default()
             }
         };
@@ -1470,6 +1484,18 @@ impl Bridge {
         // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다. 허브 계정 gateway도 내부 listener에 long-poll을 건다.
         let hub_gateways = desired.values().filter(|origin| matches!(origin, Origin::Hub(_))).count();
         self.admission.set_native_profiles(native_ids.len() + api_ids.len() + hub_gateways);
+        // 허브 전용 기기(omp 연결 꺼짐): 토큰 창구(native source)만 유지하고 gateway는 띄우지 않는다.
+        if !read_settings(&self.paths).enabled {
+            let mut state = self.state();
+            state.synced_at = now_ms();
+            state.error = (!failures.is_empty()).then(|| failures.join(" "));
+            state.native_errors = native_errors;
+            for gateway in &mut state.gateways {
+                gateway.stop();
+            }
+            state.gateways.clear();
+            return;
+        }
         let mut state = self.state();
         state.synced_at = now_ms();
         state.error = None;
