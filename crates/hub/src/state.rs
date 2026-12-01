@@ -25,6 +25,8 @@ const CLAIM_TOTAL_LIMIT: usize = 20;
 const CLAIM_ADDRESS_LIMIT: usize = 3;
 const CLAIM_WINDOW_MS: i64 = 10 * 60 * 1000;
 const APPROVE_FAILURE_LIMIT: usize = 5;
+/// 승인된 요청을 받아 간 뒤에도 다시 받을 수 있는 최소 시간(응답이 끊긴 경우).
+const COLLECT_GRACE_MS: i64 = 2 * 60 * 1000;
 const CLAIMS_FILE: &str = "hub-claims.json";
 const CLAIMS_LOCK_FILE: &str = "hub-claims.lock";
 const STATE_FILE: &str = "hub-devices.json";
@@ -420,6 +422,9 @@ struct Claim {
     expires_at: i64,
     approved: bool,
     address_sha256: String,
+    /// 받아 간 뒤의 기기 ID. "받았다"는 알림(DELETE) 전까지 남아 다시 받을 때 쓰인 적 없는 기기를 바꾸는 데 써요.
+    #[serde(default)]
+    device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,9 +505,7 @@ impl Store {
         let limited = || error("HUB_CLAIM_LIMITED", "승인 요청이 너무 많아요. 10분쯤 뒤에 다시 시도해 주세요.");
         let address_hash = sha256_hex(address);
         let created = self.mutate_claims(|state| {
-            let before = state.claims.len();
-            state.claims.retain(|claim| claim.expires_at > now);
-            let pruned = state.claims.len() != before;
+            let pruned = self.prune_claims(state, now)?;
             let from_address = state.claims.iter().filter(|claim| claim.address_sha256 == address_hash && now - claim.created_at < CLAIM_WINDOW_MS).count();
             if state.claims.len() >= CLAIM_TOTAL_LIMIT || from_address >= CLAIM_ADDRESS_LIMIT {
                 return Ok((None, pruned));
@@ -527,6 +530,7 @@ impl Store {
                 expires_at,
                 approved: false,
                 address_sha256: address_hash.clone(),
+                device_id: None,
             });
             Ok((Some(NewClaim { id, secret, code: code.0, expires_at }), true))
         })?;
@@ -539,9 +543,7 @@ impl Store {
     pub fn collect_claim(&self, id: &str, secret: &str, now: i64) -> Result<Collected, ApiError> {
         let secret_hash = sha256_hex(secret);
         self.mutate_claims(|state| {
-            let before = state.claims.len();
-            state.claims.retain(|claim| claim.expires_at > now);
-            let pruned = state.claims.len() != before;
+            let pruned = self.prune_claims(state, now)?;
             let mut matched = None;
             for (index, claim) in state.claims.iter().enumerate() {
                 if claim.id == id && constant_eq(&claim.secret_sha256, &secret_hash) {
@@ -553,20 +555,47 @@ impl Store {
                 return Ok((Collected::Pending { expires_at: state.claims[index].expires_at }, pruned));
             }
             let config = read_hub_config(&self.home)?;
-            let name = state.claims[index].name.clone();
-            let (device_id, key) = self.mutate(|devices| Ok((add_device(devices, &name, now), true)))?;
-            state.claims.remove(index);
+            let claim = &state.claims[index];
+            let (name, previous) = (claim.name.clone(), claim.device_id.clone());
+            // 받아 간 응답이 도중에 끊겨도 다시 받을 수 있게 요청은 남겨 둬요. 다시 받으면 쓰인 적 없는 이전 기기를 지우고 새 키를 줘요.
+            // 요청을 만든 PC는 `hub-client.json`을 쓴 뒤 DELETE로 받았다고 알리고, 알리지 못해도 만료 때 쓰인 적 없는 기기만 지워져요.
+            let (device_id, key) = self.mutate(|devices| {
+                if let Some(previous) = previous.as_deref() {
+                    devices.devices.retain(|device| device.id != previous || device.last_seen_at.is_some());
+                }
+                Ok((add_device(devices, &name, now), true))
+            })?;
+            let claim = &mut state.claims[index];
+            claim.device_id = Some(device_id.clone());
+            claim.expires_at = claim.expires_at.max(now + COLLECT_GRACE_MS);
             Ok((Collected::Approved { device_id, key, config }, true))
         })
     }
 
-    /// 요청을 만든 쪽의 취소. 없으면 `false`.
+    /// 만료된 요청을 지워요. 받아 갔지만 받았다는 알림이 없었고 한 번도 쓰이지 않은 기기는 함께 지워요(응답이 끊겨 주인 없는 기기).
+    /// 요청 잠금을 잡은 채 기기 잠금을 잡아요(`collect_claim`과 같은 순서).
+    fn prune_claims(&self, state: &mut ClaimState, now: i64) -> Result<bool, ApiError> {
+        let expired: Vec<Option<String>> = state.claims.iter().filter(|claim| claim.expires_at <= now).map(|claim| claim.device_id.clone()).collect();
+        if expired.is_empty() {
+            return Ok(false);
+        }
+        let orphans: Vec<String> = expired.into_iter().flatten().collect();
+        if !orphans.is_empty() {
+            self.mutate(|devices| {
+                let before = devices.devices.len();
+                devices.devices.retain(|device| !orphans.contains(&device.id) || device.last_seen_at.is_some());
+                Ok(((), devices.devices.len() != before))
+            })?;
+        }
+        state.claims.retain(|claim| claim.expires_at > now);
+        Ok(true)
+    }
+
+    /// 요청을 만든 쪽의 취소. 이미 받아 간 요청이면 "받았다"는 알림이라 기기는 그대로 두고 요청만 지워요. 없으면 `false`.
     pub fn cancel_claim(&self, id: &str, secret: &str, now: i64) -> Result<bool, ApiError> {
         let secret_hash = sha256_hex(secret);
         self.mutate_claims(|state| {
-            let before = state.claims.len();
-            state.claims.retain(|claim| claim.expires_at > now);
-            let pruned = state.claims.len() != before;
+            let pruned = self.prune_claims(state, now)?;
             let matched = state.claims.iter().position(|claim| claim.id == id && constant_eq(&claim.secret_sha256, &secret_hash));
             match matched {
                 Some(index) => {
@@ -603,9 +632,7 @@ impl Store {
         }
         let code = normalize_claim_code(code);
         let name = self.mutate_claims(|state| {
-            let before = state.claims.len();
-            state.claims.retain(|claim| claim.expires_at > now);
-            let pruned = state.claims.len() != before;
+            let pruned = self.prune_claims(state, now)?;
             let Some(code) = code.as_deref() else { return Ok((None, pruned)) };
             let mut matched = None;
             for (index, claim) in state.claims.iter().enumerate() {
@@ -752,6 +779,29 @@ mod tests {
             fs::write(home.0.join(HUB_FILE), stale).unwrap();
             assert_eq!(read_hub_config(&home.0).err().unwrap().code, "HUB_NOT_SET_UP", "{stale}");
         }
+    }
+
+    #[test]
+    fn a_collected_claim_nobody_acknowledged_drops_its_device_at_expiry_only_if_unused() {
+        let home = TempHome::new();
+        write_hub_config(&home.0, &HubConfig::new("https://hub.example.com".into(), "0a1b.access".into(), "cfast_Secret9".into())).unwrap();
+        let store = Store::new(&home.0);
+        let collect = |store: &Store, name: &str, used: bool| {
+            let claim = store.create_claim(name, name, 0).unwrap();
+            store.approve_claim("host", &claim.code, 1).unwrap();
+            let Collected::Approved { key, .. } = store.collect_claim(&claim.id, &claim.secret, 2).unwrap() else { panic!("approved") };
+            if used {
+                assert!(matches!(store.authenticate(&key, 3).unwrap(), Auth::Device(_)));
+            }
+        };
+        // 응답이 끊겨 아무도 쓰지 않은 기기와, 받은 뒤 알림만 못 보낸 채 쓰이고 있는 기기.
+        collect(&store, "lost", false);
+        collect(&store, "working", true);
+        assert_eq!(store.devices().unwrap().len(), 2);
+        // 만료 뒤 다음 요청 처리 때 정리돼요. 쓰인 기기는 남아요.
+        store.create_claim("later", "later", CODE_TTL_MS + COLLECT_GRACE_MS + 10).unwrap();
+        let names: Vec<String> = store.devices().unwrap().into_iter().map(|device| device.name).collect();
+        assert_eq!(names, vec!["working".to_string()]);
     }
 
     #[test]

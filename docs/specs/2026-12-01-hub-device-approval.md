@@ -31,9 +31,9 @@ direction: approve-new-devices-from-a-joined-device
   - 코드는 대기 중인 요청끼리 겹치지 않는다.
 - `GET /hub/v1/claims/<claimId>` + `Authorization: Bearer <secret>` →
   - 대기 중: 200 `{"state":"pending","expiresAt":<ms>}`
-  - 승인됨: 200 `{"state":"approved","deviceId","token","url","accessClientId","accessClientSecret"}`. **이 응답을 만들 때 기기를 등록하고**(기기 키는 이때 처음 만든다, 저장은 해시만), 요청은 지운다. 두 번째 조회는 404.
-  - 모르는 ID·틀린 비밀·만료·거절·이미 받아 감: 모두 404 `HUB_CLAIM_NOT_FOUND`(구분하지 않는다). 비밀 비교는 상수 시간.
-- `DELETE /hub/v1/claims/<claimId>` + Bearer secret → 204(취소). 모르면 404.
+  - 승인됨: 200 `{"state":"approved","deviceId","token","url","accessClientId","accessClientSecret"}`. **이 응답을 만들 때 기기를 등록한다**(기기 키는 이때 처음 만든다, 저장은 해시만). 응답이 도중에 끊길 수 있으므로 요청은 남겨 두고(만료를 최소 2분 뒤로 늘림), 다시 받으면 쓰인 적 없는 이전 기기를 지우고 새 키를 준다.
+  - 모르는 ID·틀린 비밀·만료·거절·받았다고 알린 뒤: 모두 404 `HUB_CLAIM_NOT_FOUND`(구분하지 않는다). 비밀 비교는 상수 시간.
+- `DELETE /hub/v1/claims/<claimId>` + Bearer secret → 204. 받아 가기 전이면 취소, 받아 간 뒤면 "받았다"는 알림(요청만 지우고 기기는 남김). 모르면 404. 새 PC는 `hub-client.json`을 쓴 뒤 이 알림을 보낸다. 알림이 없던 요청이 만료되면 한 번도 쓰이지 않은 기기만 함께 지운다.
 - 모든 응답에 `x-ojak-hub` 표시. 본문 4 KiB 제한.
 
 ### 인증(4030, Access + 기기 키)

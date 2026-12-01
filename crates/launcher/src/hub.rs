@@ -556,6 +556,8 @@ fn request_with(paths: &Paths, url: &str, name: Option<&str>, interval: Duration
                     return Err(already());
                 }
                 write_client(paths, &record)?;
+                // 받았다고 알린다. 알리지 못해도 허브는 이 기기가 한 번 쓰이면 그대로 두고, 만료 때 쓰이지 않은 기기만 지운다.
+                cancel_claim(&client, &url, &claim);
                 emit(RequestEvent::Joined { device_id: &record.device_id, url: &record.url });
                 return Ok(());
             }

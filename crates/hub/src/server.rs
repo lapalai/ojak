@@ -1125,14 +1125,25 @@ mod tests {
         let raw = std::fs::read_to_string(fixture.home.0.join("hub-devices.json")).unwrap();
         assert!(!raw.contains(key), "기기 키 평문이 파일에 있어요");
         assert!(!std::fs::read_to_string(fixture.home.0.join("hub-claims.json")).unwrap().contains(key));
+        // 응답이 도중에 끊긴 경우: 다시 받으면 쓰인 적 없는 이전 기기를 지우고 새 키를 줘요.
+        let retry = claim_call(fixture.claim_addr, "GET", id, Some(secret));
+        assert_eq!((retry.status, retry.json()["state"].as_str()), (200, Some("approved")));
+        let retry = retry.json();
+        let (device_id, key) = (retry["deviceId"].as_str().unwrap(), retry["token"].as_str().unwrap());
+        assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some(taken["token"].as_str().unwrap())).status, 401, "버린 첫 키는 더는 통하지 않아요");
+        let devices = fixture.hub.store.devices().unwrap();
+        assert_eq!(devices.len(), 2, "쓰인 적 없는 첫 기기는 남지 않아요");
+        assert!(devices.iter().any(|device| device.id == device_id));
         // 받은 기기 키로 계정 목록이 열려요.
         assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some(key)).status, 200);
 
-        // 두 번째 조회와 취소는 404예요.
+        // 받았다는 알림(DELETE) 뒤에는 요청이 사라지고 기기는 남아요.
+        assert_eq!(claim_call(fixture.claim_addr, "DELETE", id, Some(secret)).status, 204);
         let again = claim_call(fixture.claim_addr, "GET", id, Some(secret));
         assert_eq!((again.status, again.json()["error"]["code"].as_str()), (404, Some("HUB_CLAIM_NOT_FOUND")));
         assert_eq!(claim_call(fixture.claim_addr, "DELETE", id, Some(secret)).status, 404);
         assert_eq!(fixture.hub.store.devices().unwrap().len(), 2);
+        assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some(key)).status, 200);
     }
 
     #[test]

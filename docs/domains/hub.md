@@ -75,11 +75,12 @@ flowchart LR
 | 경로 | 인증 | 동작 |
 |---|---|---|
 | `POST /hub/v1/claims` | 없음 | `{"name":"<1~60자>"}` → 201 `{"claimId":"<32 hex>","secret":"<43자 base64url>","code":"<6자리 숫자>","expiresAt":<ms>}`. 10분 유효. 대기 요청은 전체 20개, 같은 주소(`CF-Connecting-IP` 우선, 없으면 소켓 주소)에서 10분에 3개까지(넘으면 429 `HUB_CLAIM_LIMITED`). 코드는 대기 요청끼리 겹치지 않는다 |
-| `GET /hub/v1/claims/<claimId>` | `Authorization: Bearer <secret>` | 대기 중 200 `{"state":"pending","expiresAt"}`. 승인됨 200 `{"state":"approved","deviceId","token","url","accessClientId","accessClientSecret"}` — **이 응답을 만들 때 기기를 등록**하고 요청을 지운다(`url`·서비스 토큰은 `hub.json`에서, `setup` 전이면 503 `HUB_NOT_SET_UP`). 그 밖에는 모두 404 `HUB_CLAIM_NOT_FOUND`. 비밀 비교는 상수 시간 |
-| `DELETE /hub/v1/claims/<claimId>` | Bearer secret | 204(취소). 모르면 404 |
+| `GET /hub/v1/claims/<claimId>` | `Authorization: Bearer <secret>` | 대기 중 200 `{"state":"pending","expiresAt"}`. 승인됨 200 `{"state":"approved","deviceId","token","url","accessClientId","accessClientSecret"}` — **이 응답을 만들 때 기기를 등록**한다(`url`·서비스 토큰은 `hub.json`에서, `setup` 전이면 503 `HUB_NOT_SET_UP`). 응답이 도중에 끊길 수 있으므로 요청은 남기고(만료를 최소 2분 뒤로 늘림), 다시 받으면 **쓰인 적 없는** 이전 기기를 지우고 새 키를 준다. 그 밖에는 모두 404 `HUB_CLAIM_NOT_FOUND`. 비밀 비교는 상수 시간 |
+| `DELETE /hub/v1/claims/<claimId>` | Bearer secret | 204. 받아 가기 전이면 취소, 받아 간 뒤면 "받았다"는 알림이라 요청만 지우고 기기는 남긴다. 모르면 404 |
 
 - 이 listener는 위 세 경로만 받는다. 그 밖의 경로는 404, 허용되지 않은 메서드는 405, 본문 4 KiB 초과는 413. 연결은 별도 한도(64)를 센다.
 - 주소별 한도는 **대기 중인 요청**을 센다(받아 가거나 취소하면 줄어든다). 틀린 승인 코드 잠금은 프로세스 메모리에만 있어 `serve`를 다시 시작하면 초기화되고, 허브 CLI(`aam-hub approve`)의 시도는 그 프로세스 안에서 `host`로 센다.
+- 받아 갔지만 알림이 없던 요청이 만료되면, 그 기기가 한 번도 쓰이지 않았을 때만(`lastSeenAt` 없음) 함께 지운다. 응답이 끊겨 주인 없는 기기가 남지 않게 하고, 알림만 놓친 채 쓰이고 있는 기기는 지우지 않는다.
 
 - 틀린 코드 잠금은 `CF-Connecting-IP`(Cloudflare가 적는 실제 접속 주소)별로 건다. 연결은 모두 같은 기기의 cloudflared에서 오므로 소켓 주소로는 나눌 수 없다. 이 헤더가 없으면 소켓 주소를 쓴다.
 - 서버 한도: 동시 연결 64(넘으면 503 `HUB_BUSY`), 요청 머리 16 KiB, 본문 1 MiB, 요청 수신 30초, 내부 listener 응답 대기 45초. 프록시는 `Connection: close`로 내부에 요청하고 응답 머리의 hop-by-hop 헤더만 빼고 본문을 EOF까지 버퍼 없이 흘린다. 요청 본문은 Content-Length만 받는다(chunked는 411). 경로 조각의 `.`·`..`·빈 조각은 400이다.
