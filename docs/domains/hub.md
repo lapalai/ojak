@@ -126,10 +126,13 @@ flowchart LR
 - Access 애플리케이션 `Ojak Hub`: `ojak-hub.lapal.ai`, 정책 `Ojak Hub devices (service token)`(Service Auth, 위 토큰만). AUD `7af15843777a3fed619ff85c6a2cf95356947f21f3eec9aed650f9ec56200433`.
 - Strict service token authentication은 켜지 않았다(같은 계정의 `lio SSH`·`R2D2` 애플리케이션이 서비스 토큰을 쓴다).
 - DNS는 `*.lapal.ai` 와일드카드가 110 터널(`lapal-mbp-server`)을 가리켜 따로 만들지 않았다.
-- 110: `~/Applications/Ojak.app` 0.32.2(`ai.aam.service`), `~/.local/bin/aam-hub` 0.32.2(`ai.aam.hub`, 127.0.0.1:4030). cloudflared ingress에 `ojak-hub.lapal.ai`(Access 검증 포함)를 넣었고 이전 설정은 `~/.cloudflared/config.before-ojak-hub-20261201.yml`에 있다. 110에는 omp가 없어 브릿지 공개 포트(4020)와 gateway는 뜨지 않는다(허브 전용).
+- 110: `~/Applications/Ojak.app` 0.34.0(`ai.aam.service`), `~/.local/bin/aam-hub` 0.34.0(`ai.aam.hub`, 127.0.0.1:4030 + 승인 요청 127.0.0.1:4031). cloudflared ingress에 `ojak-hub.lapal.ai`(Access 검증 포함)와 그 앞의 승인 경로 규칙(`path: ^/hub/v1/claims(/[0-9a-f]{32})?$` → 4031)이 있다. 이전 설정은 `~/.cloudflared/config.before-ojak-hub-20261201.yml`·`config.before-ojak-hub-claims-20261202.yml`에 있다. 110에는 omp가 없어 브릿지 공개 포트(4020)와 gateway는 뜨지 않는다(허브 전용).
+- Access 애플리케이션 `Ojak Hub claims`: `ojak-hub.lapal.ai/hub/v1/claims`, 정책 `Ojak Hub claims (public)`(Bypass, Everyone), 2026-12-02.
+- `aam-hub` 실행 파일을 같은 자리에 덮어쓰면(`cp`) macOS가 이전 서명 캐시로 실행을 막는다(`OS_REASON_CODESIGNING`, LaunchAgent가 `spawn scheduled`에 머묾). 교체는 새 파일에 복사한 뒤 `mv`로 바꾼다.
 - 밖에서 확인(개발 Mac → Cloudflare → 110): 토큰 없음 → 403(Cloudflare), 토큰 있음 `healthz` → 200, 기기 키 없음 → 401 `HUB_DEVICE_UNAUTHORIZED`, 초대 문자열 등록 → 계정 목록(Codex 1개) → `native/<계정>/v1/snapshot` 200(access token 있음, `refresh`는 자리표시 `__remote__`) → `revoke` 뒤 401.
-- **110의 Claude 계정은 허브 목록에 없다(`auth-required`).** Claude는 로그인을 macOS Keychain에 두는데, 110의 로그인 키체인이 잠겨 있어 백그라운드 서비스가 읽지 못한다(SSH 세션에서는 읽힌다). 110 화면에서 키체인을 풀거나 `claude`에 다시 로그인해야 한다.
-- 남은 것: 실제 omp가 허브 계정으로 모델을 호출하는 확인, 맥북 등 실제 기기 등록.
+- **110의 Claude 계정은 허브 목록에 없다(`auth-required`).** 2026-12-02 확인: `claude auth status`는 로그인돼 있지만 로그인 키체인이 잠겨 있어 SSH·GUI 세션 모두 `security find-generic-password -w`가 거절된다(종료 코드 36). `~/.claude/.credentials.json`은 오래전 만료된 예전 로그인이며, 잠긴 키체인 대신 이 파일로 넘어가지 않게 일부러 막았다(`access_claude.rs`). 110 화면에서 로그인 키체인을 풀어야 한다(로그인 비밀번호 필요).
+- 밖에서 확인(2026-12-02, 개발 Mac → Cloudflare → 110): 토큰 없이 `healthz`·`accounts`·`approvals`·`claimsx`·`claims/../accounts` → 403, `POST /hub/v1/claims` → 201(`x-ojak-hub: 1`). 별도 데이터 폴더의 `aam hub request --url ojak-hub.lapal.ai` → 코드 → 이 Mac 서비스의 `hub.approvals`에 대기 표시 → 틀린 코드 거절 → `hub.approve` → 새 기기 등록·허브 계정 1개 수신 → 시험 기기 `revoke`.
+- 남은 것: 실제 omp가 허브 계정으로 모델을 호출하는 확인(이 Mac은 같은 Codex 계정이 로컬에 있어 허브 것을 쓰지 않는다), 다른 실제 PC 등록, Windows.
 
 서비스 토큰을 바꿀 때(만료·유출): Cloudflare에서 Rotate → 허브에서 `setup` 다시 → 기기마다 `aam hub leave` 뒤 새 초대 문자열로 `join`. 기기는 Access 거절을 폐기로 읽지 않으므로 그 사이 받아 둔 계정 연결은 유지하지만 새 access token은 받지 못한다.
 
