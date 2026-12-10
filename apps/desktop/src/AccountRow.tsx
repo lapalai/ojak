@@ -10,8 +10,8 @@ import { limitLabel, t } from "./i18n";
 import { summaryApiProvider } from "./api-credit";
 import { planLabel } from "./plan";
 import { creditCount, quotaReading, usdLimit, usdUsed } from "./limits";
-import { overviewOf, qualifiedLabel, quotaTone, watchable, watchedMembers } from "./overview";
-import type { Overview, UsageRow, When } from "./overview";
+import { overviewOf, qualifiedLabel, quotaTone, rowOverride, watchable, watchedMembers } from "./overview";
+import type { Overview, RowOverride, Tone, UsageRow, When } from "./overview";
 import type { Account, AccountQuotaSummary as Verdict, ApiError, ToolStatus } from "./types";
 import type { AccountWork } from "./usage-activity";
 import type { KeyCreditView } from "./credit-view";
@@ -26,6 +26,12 @@ function keyCreditLine(credit: KeyCreditView): { text: string; tone: "good" | "w
     case "upcoming": return { text: t("usage.keyCredit.upcoming", { time: shortTime(credit.grant!.startsAt) }), tone: "muted" };
     case "unknown": return { text: t("apiKey.credit.statusUnknown"), tone: "muted" };
   }
+}
+
+const OVERRIDE_TEXT = { hubExcluded: "allocation.excluded", hubLogin: "usage.hub.loginRequired", hubReady: "usage.verdict.available", keyExpired: "usage.credit.expiredIdle", keyUnset: "usage.credit.unsetShort" } as const satisfies Record<RowOverride["kind"], string>;
+function specialStatus(row: UsageRow, credit: KeyCreditView | null): { text: string; tone: Tone } | null {
+  const override = rowOverride(row, credit?.state ?? null);
+  return override && { text: t(OVERRIDE_TEXT[override.kind]), tone: override.tone };
 }
 
 export function formatPercent(value: number): string {
@@ -155,23 +161,25 @@ export function AccountRow(props: AccountRowProps) {
   const toolTags = [...new Set(row.group?.members.map(member => toolNames[member.tool] || member.tool))];
   const sharedProfiles = sharedProfileCount(row);
   const reason = row.verdict ? verdictReason(row.verdict, reserve) : null;
-  const status = !online ? t("usage.dashboard.offline") : overview && row.verdict ? stateLabel(overview, row.verdict) : row.notes[0] ?? t("account.unknown");
+  const special = specialStatus(row, props.credit);
+  const status = !online ? t("usage.dashboard.offline") : special ? special.text : overview && row.verdict ? stateLabel(overview, row.verdict) : row.notes[0] ?? t("account.unknown");
+  const tone = !online ? "neutral" : special?.tone ?? overview?.tone ?? "neutral";
   const common = row.quotas.flatMap(quota => {
     const reading = quotaReading(quota.bucket, quota.state);
     return !quota.bucket.model && reading.confirmed ? [{ quota, reading }] : [];
   }).sort((a, b) => Number(b.quota.label === overview?.limit?.label) - Number(a.quota.label === overview?.limit?.label)).slice(0, 2);
   const modelLimit = overview?.modelLimit;
-  return <div className={`acc${selected ? " selected" : ""}${row.off ? " off" : ""}`} data-tone={overview?.tone ?? "neutral"}>
+  return <div className={`acc${selected ? " selected" : ""}${row.off ? " off" : ""}`} data-tone={special?.tone ?? overview?.tone ?? "neutral"}>
     <div className="acc-head" onClick={event => { if (!(event.target as HTMLElement).closest("button, input, a, label") && button.current) props.onSelect(button.current); }}>
       <button ref={button} type="button" className="acc-name" aria-expanded={selected} aria-controls={selected ? "usage-account-detail" : undefined}
         aria-label={t("usage.row.show", { account: name })} onClick={event => props.onSelect(event.currentTarget)}>
-        <span className="acc-id"><strong title={masked ? undefined : name}>{name}</strong>
+        <span className="acc-id"><strong title={masked ? undefined : name}>{name}{row.hub && <span className="tag accent acc-origin">{t("hub.tag")}</span>}</strong>
           <small>{toolTags.join(" · ")}{props.pinned && <span className="pin-mark"> · {t("usage.pin.pinned")}</span>}{props.work.length > 0 && <span className="acc-work"> · {t("usage.dashboard.workCount", { count: props.work.length })}</span>}</small>
           {sharedProfiles > 1 && <small title={t("account.sharedQuota", { count: sharedProfiles })}>{t("account.sharedProfiles")}</small>}
         </span>
       </button>
-      <div className={`acc-state ${online ? overview?.tone ?? "neutral" : "neutral"}`} title={reason ?? undefined}><span className="dot" aria-hidden="true" /><span className="acc-state-text">{status}</span></div>
-      <div className="acc-limit">{props.credit ? (() => {
+      <div className={`acc-state ${tone}`} title={reason ?? undefined}><span className="dot" aria-hidden="true" /><span className="acc-state-text">{status}</span></div>
+      <div className="acc-limit">{row.hub ? <span className="muted">{row.hub.auth === "failing" || row.off ? "—" : t("usage.hub.quotaUnknown")}</span> : props.credit ? (() => {
         const line = keyCreditLine(props.credit);
         return <span className={`acc-credit ${line.tone}`}>{line.text}</span>;
       })() : common.length ? common.map(({ quota, reading }) => {
@@ -241,7 +249,11 @@ export function AccountDetails(props: AccountDetailsProps) {
   const ompLogin = overview?.state === "login" && group?.members.some(member => member.tool === "omp" && member.authStatus === "auth-required");
   const sharedProfiles = sharedProfileCount(row);
   return <div className="acc-detail">
-    {overview && verdict && <p className={`detail-status ${online ? overview.tone : "neutral"}`}><span className="dot" />{online ? stateLabel(overview, verdict) : t("usage.dashboard.offline")}</p>}
+    {(() => {
+      const special = specialStatus(row, props.credit);
+      const shown = special ?? (overview && verdict ? { text: stateLabel(overview, verdict), tone: overview.tone } : null);
+      return shown && <p className={`detail-status ${online ? shown.tone : "neutral"}`}><span className="dot" />{online ? shown.text : t("usage.dashboard.offline")}</p>;
+    })()}
     <AccountActions {...props} overview={overview} />
     {props.credit && <section aria-label={t("usage.detail.credit")} className="acc-credit-detail">
       <h4>{t("usage.detail.credit")}</h4>

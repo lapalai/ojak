@@ -140,8 +140,7 @@ export function AllocationSettings({ snapshot, online, masked, onReload }: { sna
   }
   function toggle(group: AccountGroup, enabled: boolean) {
     void action.run(async () => {
-      for (const member of group.members) await rpc<Account>("account.update", { id: member.id, enabled });
-      await onReload();
+      try { for (const member of group.members) await rpc<Account>("account.update", { id: member.id, enabled }); } finally { await onReload(); }
     }, () => enabled ? t("policy.included") : t("policy.excluded"));
   }
   function saveReserve() {

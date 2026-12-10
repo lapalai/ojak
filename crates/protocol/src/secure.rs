@@ -129,3 +129,41 @@ pub fn restrict_file(path: &Path) -> io::Result<()> {
         super::winutil::restrict_to_owner(path)
     }
 }
+
+/// 비밀 한 줄을 표준 입력에서 읽는다. 터미널이면 `prompt`를 stderr에 내고 입력을 화면에 보이지 않게 한다(Unix).
+/// 파이프면 그대로 한 줄을 읽는다. 앞뒤 공백은 지운다. 비밀을 argv·환경 변수로 받지 않기 위한 경로다.
+pub fn read_secret_line(prompt: &str) -> io::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = io::stdin();
+    let terminal = stdin.is_terminal();
+    #[cfg(unix)]
+    let restore = if terminal { hide_echo() } else { None };
+    if terminal {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    #[cfg(unix)]
+    if let Some(original) = restore {
+        // SAFETY: 방금 같은 fd에서 읽어 둔 설정을 그대로 되돌린다.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim().to_owned())
+}
+
+#[cfg(unix)]
+fn hide_echo() -> Option<libc::termios> {
+    // SAFETY: `termios`는 0으로 채워도 유효하고, 실패하면 값을 쓰지 않는다.
+    unsafe {
+        let mut original: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+            return None;
+        }
+        let mut hidden = original;
+        hidden.c_lflag &= !libc::ECHO;
+        (libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) == 0).then_some(original)
+    }
+}

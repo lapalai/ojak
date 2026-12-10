@@ -19,8 +19,17 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 
 const CLAUDE_LATEST: &str = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest";
 const CODEX_LATEST: &str = "https://registry.npmjs.org/@openai/codex/latest";
-/// omp는 Ojak 호환판만 쓴다. 최신은 upstream이 아니라 Ojak이 게시한 호환판이다.
+/// Ojak 수정본 omp(`-ojak.N`)의 최신은 Ojak이 게시한 호환판이고, 원본 omp의 최신은 npm에 게시된 원본이다.
 const OMP_RELEASES: &str = "https://api.github.com/repos/lapalai/ojak/releases?per_page=30";
+const OMP_UPSTREAM_LATEST: &str = "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest";
+/// 원본 omp 최신 버전의 metadata 키. 수정본 채널(`omp`)과 섞지 않는다.
+pub(crate) const OMP_UPSTREAM: &str = "omp-upstream";
+
+/// 이 도구의 최신 버전을 읽을 채널. 원본 omp(버전에 `-ojak.` 표식이 없음)만 원본 채널을 쓰고,
+/// 버전을 모르면 추정하지 않고 기존 채널을 쓴다.
+pub(crate) fn channel<'a>(tool: &'a str, installed: Option<&str>) -> &'a str {
+    if tool == "omp" && installed.is_some_and(|version| !version.contains("-ojak.")) { OMP_UPSTREAM } else { tool }
+}
 
 /// 마지막으로 확인한 도구별 최신 버전. 확인하지 못한 도구는 빠져 있다.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +95,7 @@ pub(crate) fn fetch(now: i64) -> Latest {
         if let Some(version) = npm_latest(&client, CLAUDE_LATEST) { versions.insert("claude".to_owned(), version); }
         if let Some(version) = npm_latest(&client, CODEX_LATEST) { versions.insert("codex".to_owned(), version); }
         if let Some(version) = json(&client, OMP_RELEASES).as_ref().and_then(newest_omp) { versions.insert("omp".to_owned(), version); }
+        if let Some(version) = npm_latest(&client, OMP_UPSTREAM_LATEST) { versions.insert(OMP_UPSTREAM.to_owned(), version); }
     }
     Latest { checked_at: now, versions }
 }
@@ -109,6 +119,13 @@ mod tests {
         assert!(outdated(Some("omp/18.18.9-ojak.1"), Some("18.22.2-ojak.1")));
         assert!(outdated(Some("omp/18.22.2-ojak.1"), Some("18.22.2-ojak.2")));
         assert!(!outdated(Some("omp/18.22.2-ojak.1"), Some("18.22.2-ojak.1")));
+        // 원본 omp는 원본 최신과 비교한다. 수정본 채널이 뒤처져 있어도 원본을 오래됐다고 하지 않는다.
+        assert_eq!(channel("omp", Some("omp/18.22.2-ojak.1")), "omp");
+        assert_eq!(channel("omp", Some("omp/19.4.0")), OMP_UPSTREAM);
+        assert_eq!(channel("omp", None), "omp");
+        assert_eq!(channel("codex", Some("codex-cli 0.170.0")), "codex");
+        assert!(outdated(Some("omp/19.3.0"), Some("19.4.0")));
+        assert!(!outdated(Some("omp/19.4.0"), Some("19.4.0")));
         // 모르면 오래됐다고 하지 않는다.
         assert!(!outdated(None, Some("1.0.0")));
         assert!(!outdated(Some("1.0.0"), None));

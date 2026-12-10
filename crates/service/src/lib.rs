@@ -160,6 +160,9 @@ pub struct Service {
     /// 테스트에서만 API 키 확인 요청을 공급자별 로컬 서버로 돌린다. 릴리스에는 필드 자체가 없어 사용자가 바꿀 수 없다.
     #[cfg(test)]
     api_base_override: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+    /// 테스트에서만 Keychain 키 삭제를 실패시켜 `account.remove`의 순서(키 먼저, 행은 성공 뒤)를 확인한다.
+    #[cfg(test)]
+    api_key_delete_fails: AtomicBool,
     /// Windows: 세션별 Job 핸들. 이름 있는 Job은 마지막 핸들이 닫히면 이름이 사라지므로 실행기가 살아 있는
     /// lease.started 때 열어 둔다. 서비스가 재시작되어 잃으면 종료 근거가 없으므로 슬롯을 유지한다.
     #[cfg(windows)]
@@ -314,11 +317,42 @@ struct AccountUpdate {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Reclaim {
+    session_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AccountRemove {
     id: String,
     /// 같은 계정의 omp 로그인(원래 공급자 자격 증명)도 broker에서 끈다. 기본은 끄지 않는다.
     #[serde(default)]
     omp_login: bool,
+}
+/// `account.remove`가 지울 수 있는 계정인지 한 트랜잭션 안에서 확인한다. 용량을 쥔 세션이 있으면 슬롯을 유지하려고 거절하고,
+/// 막는 세션이 모두 `SUSPECT`·`ORPHANED`면 프로세스가 이미 없을 수 있다는 해제 안내를 붙인다(코드는 `SESSION_BUSY` 그대로).
+fn removable_account(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Account, ApiError> {
+    let removed = account(tx, id)?;
+    if !matches!(removed.tool.as_str(), "claude" | "codex" | aam_adapters::api_credit::API_TOOL) {
+        return Err(ApiError::new(
+            "INVALID_PARAMS",
+            "이 계정은 omp가 보고한 것이라 Ojak에서 연결을 끊을 수 없어요.",
+        ));
+    }
+    expire(tx, now_ms())?;
+    let all = leases(tx)?;
+    let blocking: Vec<&Session> = all
+        .iter()
+        .map(|record| &record.session)
+        .filter(|session| session.account_id == removed.id && scheduler::holds_capacity(&session.state))
+        .collect();
+    if !blocking.is_empty() {
+        let message = match uncertain_release_hint(&blocking) {
+            Some(hint) => format!("이 계정을 쓰던 대화의 종료를 확인하지 못해 연결을 끊을 수 없어요. {hint}"),
+            None => "이 계정을 쓰는 대화가 남아 있어 연결을 끊을 수 없어요. 해당 대화를 종료한 뒤 다시 시도해 주세요.".into(),
+        };
+        return Err(ApiError::new("SESSION_BUSY", message));
+    }
+    Ok(removed)
 }
 /// 지운 공식 CLI 계정의 이메일·워크스페이스. identity 키(`<공급자>|email:<e>|workspace:<w>`)에서 읽는다.
 fn identity_parts(identity: &str) -> Option<(String, String)> {
@@ -487,6 +521,20 @@ fn authorize(record: &LeaseRecord, capability: &str) -> Result<(), ApiError> {
 fn terminal(session: &Session) -> bool {
     !scheduler::holds_capacity(&session.state)
 }
+/// 슬롯을 쥔 대화가 모두 `SUSPECT`·`ORPHANED`면 프로세스가 이미 사라졌는데 확인만 못 한 것일 수 있다.
+/// 그때 `SESSION_BUSY` 문장에 덧붙일 해제 안내를 돌려준다(하나라도 진행 중이면 `None`). 해제는 `lease.reclaim`이 종료를 직접 확인한 뒤에만 받는다.
+pub(crate) fn uncertain_release_hint(blocking: &[&Session]) -> Option<String> {
+    let first = blocking.first()?;
+    if !blocking.iter().all(|session| matches!(session.state.as_str(), "SUSPECT" | "ORPHANED")) {
+        return None;
+    }
+    let rest = blocking.len() - 1;
+    let more = if rest > 0 { format!(" 나머지 {rest}개도 같은 방법으로 해제해 주세요.") } else { String::new() };
+    Some(format!(
+        "대화의 프로세스가 이미 사라졌을 수 있어요. 터미널을 닫았다면 `aam session release {}`을 실행하거나 앱의 세션 화면에서 해제해 주세요.{more}",
+        first.id
+    ))
+}
 fn expire(connection: &rusqlite::Connection, now: i64) -> Result<(), ApiError> {
     for mut record in prepared_leases(connection)? {
         if record.session.state == "PREPARED" && now >= record.expires_at {
@@ -517,6 +565,8 @@ impl Service {
             api_key_add_gate: parking_lot::Mutex::new(()),
             #[cfg(test)]
             api_base_override: parking_lot::Mutex::new(Default::default()),
+            #[cfg(test)]
+            api_key_delete_fails: AtomicBool::new(false),
             #[cfg(windows)]
             jobs: Mutex::new(std::collections::HashMap::new()),
         }))
@@ -705,6 +755,14 @@ impl Service {
             "lease.validate-child" => value(self.validate_child(parse(params)?)?),
             "policy.update" => value(self.update_policy(parse(params)?)?),
             "bridge.status" => value(bridge::status_or_inactive(self.bridge.get())?),
+            "hub.accounts" => Ok(bridge::hub_accounts_or_empty(self.bridge.get())),
+            "hub.status" => Ok(bridge::hub_status(self.bridge.get(), &self.paths)),
+            "hub.approvals" => bridge::hub_approvals_rpc(&self.paths),
+            "hub.approve" => {
+                let request: bridge::HubApprove = parse(params)?;
+                bridge::hub_approve_rpc(&self.paths, request.code())
+            }
+            "hub.setAccountEnabled" => bridge::hub_set_account_enabled(self.bridge.get(), &self.paths, parse(params)?),
             "bridge.restartGateways" => match self.bridge.get() {
                 Some(bridge) => Ok(serde_json::json!({ "stopped": bridge.restart_gateways()? })),
                 None => Ok(serde_json::json!({ "stopped": 0 })),
@@ -744,6 +802,7 @@ impl Service {
             "lease.heartbeat" => value(self.heartbeat(parse(params)?, now_ms())?),
             "lease.release" => value(self.finish(parse(params)?, false, now_ms())?),
             "lease.abort" => value(self.finish(parse(params)?, true, now_ms())?),
+            "lease.reclaim" => value(self.reclaim(parse(params)?)?),
             _ => Err(ApiError::new(
                 "METHOD_NOT_FOUND",
                 "지원하지 않는 요청이에요.",
@@ -762,17 +821,19 @@ impl Service {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         expire(&tx, now_ms())?;
-        let (active, uncertain) = leases(&tx)?.iter()
-            .filter(|record| scheduler::holds_capacity(&record.session.state))
-            .fold((0usize, 0usize), |(active, uncertain), record| {
-                if record.session.state == "ACTIVE" { (active + 1, uncertain) }
-                else { (active, uncertain + 1) }
-            });
+        let all = leases(&tx)?;
+        let blocking: Vec<&Session> = all.iter()
+            .map(|record| &record.session)
+            .filter(|session| scheduler::holds_capacity(&session.state))
+            .collect();
+        let active = blocking.iter().filter(|session| session.state == "ACTIVE").count();
+        let uncertain = blocking.len() - active;
         if !restart && active + uncertain > 0 {
-            return Err(ApiError::new(
-                "SESSION_BUSY",
-                format!("Ojak이 관리하는 공식 CLI 대화가 남아 있어 사용을 중지할 수 없어요 (실행 중 {active}개, 시작·종료 확인 중 {uncertain}개). 해당 Claude·Codex 터미널에서 대화를 종료한 뒤 다시 시도해 주세요. 대화를 유지하려면 '앱만 닫기'를 선택해 주세요."),
-            ));
+            let message = match uncertain_release_hint(&blocking) {
+                Some(hint) => format!("Ojak이 관리하는 대화 {uncertain}개가 종료 확인 중이라 사용을 중지할 수 없어요. {hint}"),
+                None => format!("Ojak이 관리하는 공식 CLI 대화가 남아 있어 사용을 중지할 수 없어요 (실행 중 {active}개, 시작·종료 확인 중 {uncertain}개). 해당 Claude·Codex 터미널에서 대화를 종료한 뒤 다시 시도해 주세요. 대화를 유지하려면 '앱만 닫기'를 선택해 주세요."),
+            };
+            return Err(ApiError::new("SESSION_BUSY", message));
         }
         let permit = metadata::<Option<String>>(&tx, "uninstallPermit")?
             .flatten()
@@ -1251,30 +1312,33 @@ impl Service {
     /// 지운 프로필은 `dismissedProfiles`에 남겨 자동 탐색이 다시 연결하지 않게 하고, 같은 경로의 명시적 등록만 이를 푼다.
     /// 용량을 쥔 세션(불확실 상태 포함)이 있으면 슬롯을 유지하려고 거절한다.
     fn remove_account(&self, request: AccountRemove) -> Result<Value, ApiError> {
-        // 키 재등록은 기존 id를 이어 쓰므로, DB 삭제부터 Keychain 삭제까지 추가 요청과 직렬화한다.
+        // 키 재등록은 기존 id를 이어 쓰므로, 검증부터 Keychain 삭제·DB 삭제까지 추가 요청과 직렬화한다.
         // 계정 존재 여부를 읽기 전 잠가, 삭제된 id가 재등록되는 사이의 경쟁도 막는다. 잠금 순서는 gate → store다.
         let _api_key_gate = self.api_key_add_gate.lock();
+        // API 키는 Keychain 항목을 먼저 지우고 그다음 계정 행을 지운다. 순서가 반대면 키 삭제가 실패했을 때 행만 사라져
+        // 비밀이 Keychain에 남고 앱에서 지울 방법이 없어진다. 그래서 첫 트랜잭션에서 계정과 슬롯 점유만 검증하고 서비스 잠금을 놓은 뒤
+        // (Keychain 승인 대기가 다른 RPC·heartbeat를 막지 않게) 키를 지운다. 실패하면 아무것도 바뀌지 않은 채 오류를 돌려주고 사용자는 다시 시도할 수 있다.
+        // 키를 지운 뒤 아래 DB 단계가 실패해도 계정은 키가 없어 인증 필요 상태일 뿐이고, 같은 요청을 다시 보내면 마저 지워진다.
+        let key_to_delete = {
+            let mut store = self.lock()?;
+            let tx = store
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            let candidate = removable_account(&tx, &request.id)?;
+            tx.commit().map_err(db_error)?;
+            (candidate.tool == aam_adapters::api_credit::API_TOOL).then_some(candidate.id)
+        };
+        if let Some(id) = key_to_delete {
+            self.delete_api_key(&id)?;
+        }
+        // 키를 지우는 동안 상태가 바뀔 수 있으므로 같은 검증을 새 트랜잭션에서 다시 한다.
         let mut store = self.lock()?;
         let tx = store
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let removed = account(&tx, &request.id)?;
-        if !matches!(removed.tool.as_str(), "claude" | "codex" | aam_adapters::api_credit::API_TOOL) {
-            return Err(ApiError::new(
-                "INVALID_PARAMS",
-                "이 계정은 omp가 보고한 것이라 Ojak에서 연결을 끊을 수 없어요.",
-            ));
-        }
-        expire(&tx, now_ms())?;
-        if leases(&tx)?.iter().any(|record| {
-            record.session.account_id == removed.id && scheduler::holds_capacity(&record.session.state)
-        }) {
-            return Err(ApiError::new(
-                "SESSION_BUSY",
-                "이 계정을 쓰는 대화가 남아 있어 연결을 끊을 수 없어요. 해당 대화를 종료한 뒤 다시 시도해 주세요.",
-            ));
-        }
+        let removed = removable_account(&tx, &request.id)?;
         if removed.tool == aam_adapters::api_credit::API_TOOL {
             // 키를 지워도 이번 달 사용액은 원장에 남는다. 원장 행을 확인해 두고(없으면 0으로 만들어), 계정 행만 지운다.
             // 같은 키를 다시 등록하면 같은 계정 id·사용액·풀 소속을 이어 받도록 식별자 → id를 남긴다(키별 월 상한 우회 방지).
@@ -1328,13 +1392,14 @@ impl Service {
                 set_dismissed_profiles(&tx, &dismissed)?;
             }
         }
+        // 같은 공급자 계열에서 남는 키 수와 구독 계정이 마지막이었는지는 지운 결과 기준으로 센다(화면이 안내를 고르는 데 쓴다).
+        let remaining = accounts(&tx)?;
+        let api_keys_left = aam_adapters::api_credit::ApiProvider::of_tool(&removed.tool)
+            .map_or(0, |provider| remaining.iter().filter(|row| provider.owns(row)).count());
+        let last_subscription = matches!(removed.tool.as_str(), "claude" | "codex")
+            && !remaining.iter().any(|row| row.tool == removed.tool && row.enabled);
         tx.commit().map_err(db_error)?;
         drop(store);
-        // 계정 행이 사라진 뒤, 서비스 잠금 밖에서 키를 지운다(Keychain 승인 대기가 다른 RPC·heartbeat를 막지 않게).
-        // 키 삭제가 실패해도 계정은 이미 쓸 수 없고, 같은 id는 다시 만들어지지 않는다.
-        if removed.tool == aam_adapters::api_credit::API_TOOL {
-            aam_adapters::api_credit::delete_key(&removed.id)?;
-        }
         self.reset_web.drop_account(&removed.id);
         let profile_trashed = removed.profile_path.as_deref().is_some_and(|path| trash_managed_profile(&self.paths, path));
         let omp_logins = match (&parts, request.omp_login) {
@@ -1347,6 +1412,8 @@ impl Service {
             "removedObservations": removed_observations,
             "profileTrashed": profile_trashed,
             "ompLoginsRemoved": omp_logins,
+            "apiKeysLeft": api_keys_left,
+            "lastSubscription": last_subscription,
         }))
     }
     fn register(&self, request: Register) -> Result<Account, ApiError> {
@@ -2006,6 +2073,44 @@ impl Service {
         record.session.reason = Some(
             "시작 전 계정을 확인했습니다. 실행 중 upstream identity는 별도 검증 대상입니다.".into(),
         );
+        save_lease(&tx, &record)?;
+        tx.commit().map_err(db_error)?;
+        Ok(record.session)
+    }
+    /// 사용자가 터미널을 닫았는데 서비스가 종료를 확인하지 못해 `SUSPECT`·`ORPHANED`로 남은 슬롯을 직접 해제한다.
+    /// 기록된 모든 프로세스(`process`·`supervisor`·`backgroundProcesses`)가 reconcile과 같은 생존 확인(`process::inspect`)으로
+    /// 종료로 확정될 때만 `EXITED`로 바꾼다. 살아 있거나 확인하지 못했거나 기록된 identity가 없으면 거절하고 아무것도 쓰지 않는다.
+    /// 확인은 DB 쓰기 잠금을 쥔 채로 하지만 프로세스 조회만 하므로 짧고, 그래서 상태 읽기와 쓰기 사이에 끼어드는 전이가 없다.
+    fn reclaim(&self, request: Reclaim) -> Result<Session, ApiError> {
+        let mut store = self.lock()?;
+        let tx = store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut record = lease(&tx, &request.session_id)?;
+        if !matches!(record.session.state.as_str(), "SUSPECT" | "ORPHANED") {
+            return Err(ApiError::new(
+                "LEASE_NOT_RECLAIMABLE",
+                "종료 확인 중인 대화만 직접 해제할 수 있어요.",
+            ));
+        }
+        let identities: Vec<&ProcessIdentity> = record
+            .session
+            .process
+            .iter()
+            .chain(record.session.supervisor.iter())
+            .chain(record.session.background_processes.iter().flatten())
+            .collect();
+        let recorded = record.session.process.is_some() || record.session.supervisor.is_some();
+        if !recorded || identities.iter().any(|identity| process::inspect(identity) != Liveness::Dead) {
+            return Err(ApiError::new(
+                "LEASE_PROCESS_ALIVE",
+                "이 대화의 프로세스가 아직 실행 중이거나 종료를 확인하지 못했어요. 해당 터미널을 닫은 뒤 다시 시도해 주세요.",
+            ));
+        }
+        record.session.state = "EXITED".into();
+        record.session.reason = Some("사용자가 프로세스 종료를 확인한 뒤 직접 해제했어요.".into());
+        record.session.updated_at = now_ms();
         save_lease(&tx, &record)?;
         tx.commit().map_err(db_error)?;
         Ok(record.session)

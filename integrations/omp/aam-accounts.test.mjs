@@ -278,6 +278,91 @@ test('primary and ownerless advisor streams preserve terminal outcomes without r
   assert.equal(advisor.events[0].error.errorCode, 'BRIDGE_ADMISSION_STOPPED');
 });
 
+test('stock omp without the durable-session API still waits, sends once, and never replays an unknown outcome', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ojak-stock-'));
+  const priorHome = process.env.AAM_HOME;
+  t.after(() => {
+    if (priorHome === undefined) delete process.env.AAM_HOME;
+    else process.env.AAM_HOME = priorHome;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.AAM_HOME = dir;
+  writeFileSync(join(dir, 'bridge.token'), 'test');
+  copyFileSync(new URL('./aam-accounts.js', import.meta.url), join(dir, 'extension.mjs'));
+  const sdk = join(dir, 'node_modules', '@oh-my-pi', 'pi-ai');
+  mkdirSync(sdk, { recursive: true });
+  // 원본 omp가 내보내는 오류 분류 모듈. "취소됨" 분류(Abort)는 재시도·모델 fallback 대상이 아니다.
+  writeFileSync(join(sdk, 'package.json'), JSON.stringify({ type: 'module', exports: { '.': './index.js', './error': './error.js' } }));
+  writeFileSync(join(sdk, 'error.js'), `
+    export const Flag = { Class: 0x1000, Abort: 0x08000000 };
+    export const create = (...flags) => flags.reduce((bits, flag) => bits | flag, Flag.Class);
+  `);
+  writeFileSync(join(sdk, 'index.js'), `
+    export class AssistantMessageEventStream {
+      events = [];
+      finished = new Promise((resolve, reject) => { this.end = resolve; this.fail = reject; });
+      trackLocalWork(work) { return work; }
+      forwardLocalWorkFrom() {}
+      push(event) { this.events.push(event); }
+    }
+    export async function* streamSimple(model, context, options) {
+      const response = await options.fetch(model.baseUrl, { method: 'POST' });
+      yield await response.json();
+    }
+  `);
+  const { default: register } = await import(pathToFileURL(join(dir, 'extension.mjs')));
+  const handlers = new Map(), providers = new Map(), entries = [], statuses = [];
+  await register({
+    on: (name, fn) => handlers.set(name, fn), registerCommand() {},
+    registerProvider: (name, provider) => providers.set(name, provider),
+    appendEntry: (customType, data) => entries.push({ customType, data }),
+  });
+  // 원본 omp의 확장 context: persistSession·providerSessionId·resumePendingTurn이 없다.
+  const ctx = {
+    sessionManager: { getSessionId: () => 'stock', getBranch: () => [], getEntries: () => [] },
+    ui: { setStatus: (_key, text) => statuses.push(text), notify() {} },
+  };
+  handlers.get('session_start')({}, ctx);
+  const provider = providers.get('ojak-claude');
+  const model = { id: 'fixture', provider: 'ojak-claude', baseUrl: provider.baseUrl };
+  const run = async responses => {
+    let posts = 0;
+    // 원본 omp는 요청 출처(requestKind)를 넘기지 않는다.
+    const output = provider.streamSimple(model, {}, {
+      sessionId: 'provider-session', fetch: async (url, init) => {
+        if (url.endsWith('/v1/admission')) return Response.json({ version: 1, ready: true });
+        assert.equal(init.method, 'POST');
+        assert.equal(new Headers(init.headers).get('X-Ojak-Admission'), '1');
+        return responses[posts++]();
+      },
+    });
+    await output.finished;
+    return { posts, events: output.events };
+  };
+
+  const unknown = await run([() => Response.json({ type: 'error', error: { errorMessage: 'socket closed', errorStatus: 502, errorId: 502 } })]);
+  assert.equal(unknown.posts, 1);
+  assert.equal(unknown.events[0].error.errorCode, 'BRIDGE_EXECUTION_UNKNOWN');
+  assert.equal(unknown.events[0].error.errorStatus, undefined);
+  assert.equal(unknown.events[0].error.errorId, 0x08001000);
+
+  const refused = await run([() => Response.json({ type: 'error', error: { stopDetails: { type: 'refusal' }, errorMessage: 'Refusal (cyber)', errorStatus: 400 } })]);
+  assert.equal(refused.posts, 1);
+  assert.equal(refused.events[0].error.errorMessage, 'Refusal (cyber)');
+  assert.equal(refused.events[0].error.errorStatus, 400);
+
+  const waited = await run([
+    () => Response.json({ error: { type: 'admission_wait', submitted: false, code: 'BRIDGE_BUSY' } }, { status: 503 }),
+    () => Response.json({ type: 'done', message: {} }),
+  ]);
+  assert.equal(waited.posts, 2);
+  assert.equal(waited.events[0].type, 'done');
+  assert.ok(statuses.some(text => text?.includes('대기') && !text.includes('작업 저장됨')));
+  assert.equal(statuses.at(-1), undefined);
+  // 원본 omp에서는 대화 기록에 표식을 남기지 않는다.
+  assert.equal(entries.length, 0);
+});
+
 test('cancellation during readiness response cannot grant admission and frees the waiter', async () => {
   for (let attempt = 0; attempt < 33; attempt++) {
     const controller = new AbortController();

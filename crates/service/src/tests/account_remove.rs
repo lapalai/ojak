@@ -346,3 +346,105 @@ fn remove_drops_the_same_accounts_omp_rows_but_not_other_workspaces() {
     let left: Vec<String> = accounts(&fixture.service.lock().unwrap().connection).unwrap().into_iter().map(|account| account.id).collect();
     assert_eq!(left, vec!["other".to_owned()]);
 }
+
+fn api_key_row(id: &str, provider: &str, now: i64) -> Account {
+    let mut account = account_fixture(id, now);
+    account.tool = "api".into();
+    account.provider = provider.into();
+    account.identity_key = Some(format!("apikey:{id}"));
+    account.profile_path = None;
+    account.binary_path = None;
+    account.max_concurrency = 0;
+    account.verification = "api-key".into();
+    account
+}
+
+#[test]
+fn remove_reports_remaining_api_keys_and_whether_the_last_subscription_went() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    fixture.save(&account_fixture("sub-a", now));
+    fixture.save(&account_fixture("sub-b", now));
+    let mut codex = account_fixture("codex-sub", now);
+    codex.tool = "codex".into();
+    codex.provider = "openai".into();
+    fixture.save(&codex);
+    fixture.save(&api_key_row(&format!("key-a-{}", new_id()), "anthropic", now));
+    fixture.save(&api_key_row(&format!("key-b-{}", new_id()), "anthropic", now));
+    fixture.save(&api_key_row(&format!("key-o-{}", new_id()), "openai", now));
+
+    // 구독이 둘 남아 있으면 마지막이 아니다. 키는 같은 공급자(anthropic) 2개만 센다.
+    let first = remove(&fixture, "sub-a").unwrap();
+    assert_eq!(first["apiKeysLeft"], 2);
+    assert_eq!(first["lastSubscription"], false);
+    // 사용 안 함으로 바꾼 구독은 남은 구독으로 세지 않는다.
+    fixture.save(&{
+        let mut other = account_fixture("sub-b", now);
+        other.enabled = false;
+        other
+    });
+    fixture.save(&account_fixture("sub-c", now));
+    assert_eq!(remove(&fixture, "sub-b").unwrap()["lastSubscription"], false);
+    let last = remove(&fixture, "sub-c").unwrap();
+    assert_eq!(last["lastSubscription"], true);
+    assert_eq!(last["apiKeysLeft"], 2);
+    // codex는 openai 키만 센다.
+    let codex_result = remove(&fixture, "codex-sub").unwrap();
+    assert_eq!(codex_result["apiKeysLeft"], 1);
+    assert_eq!(codex_result["lastSubscription"], true);
+}
+
+#[test]
+fn removing_an_api_key_reports_zero_keys_left_and_is_not_a_subscription() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    let first = format!("key-a-{}", new_id());
+    let second = format!("key-b-{}", new_id());
+    fixture.save(&account_fixture("sub", now));
+    fixture.save(&api_key_row(&first, "anthropic", now));
+    fixture.save(&api_key_row(&second, "anthropic", now));
+    let result = remove(&fixture, &first).unwrap();
+    assert_eq!(result["apiKeysLeft"], 0);
+    assert_eq!(result["lastSubscription"], false);
+    assert!(result.get("removedRoutes").is_some() && result.get("ompLoginsRemoved").is_some());
+}
+
+#[test]
+fn api_key_removal_keeps_the_row_when_the_key_cannot_be_deleted_and_finishes_on_retry() {
+    let fixture = Fixture::new();
+    let id = format!("key-{}", new_id());
+    fixture.save(&api_key_row(&id, "anthropic", now_ms()));
+    let has_row = |fixture: &Fixture| accounts(&fixture.service.lock().unwrap().connection).unwrap().iter().any(|account| account.id == id);
+
+    fixture.service.api_key_delete_fails.store(true, std::sync::atomic::Ordering::Release);
+    let error = remove(&fixture, &id).unwrap_err();
+    assert_eq!(error.code, "NATIVE_KEYCHAIN_LOCKED");
+    // 키를 못 지웠으니 행·정책·원장 정보가 모두 그대로라서 사용자가 다시 시도할 수 있다.
+    assert!(has_row(&fixture));
+    assert_eq!(stored_policy(&fixture).revision, 1);
+    assert!(!store::ledger_knows(&fixture.service.lock().unwrap().connection, &id).unwrap());
+
+    fixture.service.api_key_delete_fails.store(false, std::sync::atomic::Ordering::Release);
+    remove(&fixture, &id).unwrap();
+    assert!(!has_row(&fixture));
+}
+
+#[test]
+fn api_key_removal_checks_for_busy_leases_before_touching_the_key() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    let id = format!("key-{}", new_id());
+    fixture.save(&api_key_row(&id, "anthropic", now));
+    fixture.save(&account_fixture("sub", now));
+    let grant = fixture.service.acquire(request("api-busy"), now).unwrap();
+    {
+        // 키 계정이 쓰는 대화가 남아 있는 상태를 직접 만든다.
+        let store = fixture.service.lock().unwrap();
+        let mut record = lease(&store.connection, &grant.session.id).unwrap();
+        record.session.account_id = id.clone();
+        save_lease(&store.connection, &record).unwrap();
+    }
+    // 키 삭제가 실패하도록 해 두고, 점유 검증이 먼저 막으면 키 삭제 오류가 아니라 SESSION_BUSY가 나와야 한다.
+    fixture.service.api_key_delete_fails.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(remove(&fixture, &id).unwrap_err().code, "SESSION_BUSY");
+}

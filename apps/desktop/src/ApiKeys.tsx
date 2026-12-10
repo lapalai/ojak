@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { ShieldCheck } from "lucide-react";
 import { rpc } from "./api";
 import { ActionFeedback, Badge, Busy, Modal, Switch } from "./components";
 import { ApiKeyCreditDialog } from "./ApiCreditGrantPanel";
+import { RowMenu } from "./RowMenu";
 import { API_KEY_PROVIDERS, apiAccounts, apiCreditAmount, apiCreditNotes, apiCreditSpend, apiKeyAddParams, apiKeyCap, apiKeyTotals } from "./api-credit";
 import { keyCreditView } from "./credit-view";
 import { fullTime, privacyText, timeZoneLabel, useAction } from "./state";
@@ -68,9 +68,17 @@ function KeyCredit({ account, snapshot }: { account: Account; snapshot: Snapshot
   </div>;
 }
 
-/// 연결 화면의 API 키 목록. 공급자별로 목록·추가 버튼·이번 달 합계·과금 안내를 묶고 구독 계정과 섞지 않는다.
-/// 키마다 배정 포함(켜기·끄기)·이름 바꾸기·제거를 할 수 있다. 키 값은 다시 보여 주지 않는다.
-export function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: Snapshot; masked: boolean; online: boolean; onReload: () => Promise<void> }) {
+/// 연결 → 계정 → `API 키` 줄의 [키 관리]가 여는 대화상자. 목록 자체는 `ApiKeyPanel`이다.
+export function ApiKeysDialog({ snapshot, masked, online, onReload, onClose }: { snapshot: Snapshot; masked: boolean; online: boolean; onReload: () => Promise<void>; onClose: () => void }) {
+  return <Modal title={t("apiKey.title")} subtitle={t("apiKey.manage.subtitle")} onClose={onClose} wide>
+    <div className="modal-body"><ApiKeyPanel snapshot={snapshot} masked={masked} online={online} onReload={onReload} /></div>
+    <div className="modal-footer"><button type="button" onClick={onClose}>{t("common.close")}</button></div>
+  </Modal>;
+}
+
+/// API 키 목록. 공급자별로 목록·추가 버튼·이번 달 합계·과금 안내를 묶고 구독 계정과 섞지 않는다.
+/// 키마다 배정 포함(켜기·끄기)·금액·기간을 줄에서 하고, 이름 바꾸기·제거는 `⋯` 메뉴에 둔다(둘 다 확인·입력 절차는 그대로). 키 값은 다시 보여 주지 않는다.
+function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: Snapshot; masked: boolean; online: boolean; onReload: () => Promise<void> }) {
   const [adding, setAdding] = useState<ApiKeyProvider | null>(null);
   const [removing, setRemoving] = useState<Account | null>(null);
   const [renaming, setRenaming] = useState<{ account: Account; label: string } | null>(null);
@@ -83,7 +91,7 @@ export function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: 
   useEffect(() => { if (creditId !== null && creditAccount === null) setCreditId(null); }, [creditId, creditAccount]);
   const remove = (account: Account) => {
     void removeAction.run(
-      async () => { const result = await rpc<{ id: string }>("account.remove", { id: account.id }); setRemoving(null); await onReload(); return result; },
+      async () => { try { return await rpc<{ id: string }>("account.remove", { id: account.id }); } finally { setRemoving(null); await onReload(); } },
       () => t("apiKey.remove.done", { name: privacyText(account.label, masked) }),
     );
   };
@@ -95,7 +103,6 @@ export function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: 
   };
   const renameValid = renaming !== null && renaming.label.trim() !== "" && renaming.label.trim().length <= 120;
   return <div className="panel api-keys">
-    <header><ShieldCheck size={15} className="muted" /><h2>{t("apiKey.title")}</h2></header>
     {API_KEY_PROVIDERS.map(provider => {
       const keys = apiAccounts(snapshot.accounts, provider);
       const openai = provider === "openai";
@@ -116,8 +123,10 @@ export function ApiKeyPanel({ snapshot, masked, online, onReload }: { snapshot: 
           <Switch checked={account.enabled} label={t("apiKey.enable.aria", { name })} disabled={!online || updateAction.pending}
             onChange={next => update(account, { enabled: next }, t(next ? "apiKey.enabled" : "apiKey.disabled", { name }))} />
           <button type="button" className="button" disabled={!online} aria-label={t("apiKey.credit.manageAria", { name })} onClick={() => setCreditId(account.id)}>{t("apiKey.credit.manage")}</button>
-          <button type="button" className="button" disabled={!online || updateAction.pending} aria-label={t("apiKey.rename.aria", { name })} onClick={() => { updateAction.clear(); setRenaming({ account, label: account.label }); }}>{t("apiKey.rename")}</button>
-          <button type="button" className="button" disabled={!online || removeAction.pending} aria-label={t("apiKey.remove.aria", { name })} onClick={() => { removeAction.clear(); setRemoving(account); }}>{t("common.remove")}</button>
+          <RowMenu label={t("connect.menu.aria", { name })} items={[
+            { key: "rename", label: t("apiKey.rename"), ariaLabel: t("apiKey.rename.aria", { name }), disabled: !online || updateAction.pending, onSelect: () => { updateAction.clear(); setRenaming({ account, label: account.label }); } },
+            { key: "remove", label: t("common.remove"), ariaLabel: t("apiKey.remove.aria", { name }), danger: true, disabled: !online || removeAction.pending, onSelect: () => { removeAction.clear(); setRemoving(account); } },
+          ]} />
         </div>
         <KeyCredit account={account} snapshot={snapshot} />
       </li>;

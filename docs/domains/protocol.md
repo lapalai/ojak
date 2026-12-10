@@ -24,6 +24,14 @@
 - Windows 서비스는 시작 시 자기 프로세스 DACL에 현재 사용자 SID의 `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`, 토큰 DACL에 `TOKEN_QUERY`만 추가해 관리자 SSH와 일반 데스크톱 사이에서도 기존 SID 검증을 수행할 수 있게 한다. 기존 ACE를 유지하고 강제 종료·메모리·토큰 수정 권한은 추가하지 않는다. 설정 실패는 `PEER_ACCESS_SETUP_FAILED`로 시작을 중단하며, 확인 실패를 같은 사용자로 간주하는 fallback은 없다. 0.16.6 격리 실행에서 관리자 서비스 → 일반 Session 1 조회와 일반 권한 서비스의 시작·응답을 확인했다.
 - `resetCredits.read({accountId,refresh?})`는 저장된 결과 또는 명시적 공급자 조회, `resetCredits.redeem({accountId,quoteId,creditId,requestId,confirmed})`는 확인된 한 번의 사용이다. 두 메서드만 RPC 읽기 제한 90초를 사용하며 나머지는 60초다(`lib.rs:738`, 쓰기 제한은 5초 `lib.rs:741`). 전송 실패를 mutation 재시도 근거로 쓰지 않는다.
 
+## 기기 허브 규칙 (`crates/protocol/src/hub.rs`)
+허브(`aam-hub`)·서비스·launcher가 같이 쓰는 규칙이다. 세 곳이 따로 구현하지 않는다. 동작은 [hub](hub.md).
+- `normalize_url`: 허브 주소는 `https://<호스트 이름>[:포트]` 또는 이 기기 안 주소의 `http://<loopback IP>:<포트>`만 받는다. 경로·질의·계정 정보·IP 주소로 된 https·기기 밖 평문 http는 `None`.
+- `Invite`(`encode`/`parse`): 초대 문자열 `ojak-hub-1,<주소>,<코드>,<Client ID>,<Client Secret>`. 서비스 토큰이 들어 있어 `Debug`가 없다.
+- `access_value`: Cloudflare Access 서비스 토큰 값으로 쓸 수 있는 글자(영문·숫자·`._-`, 256자 이하). 요청 헤더에 그대로 들어가므로 여기서 거른다.
+- 헤더 이름: `MARKER_HEADER`(`x-ojak-hub`, 허브가 만든 응답 표시), `ACCESS_ID_HEADER`·`ACCESS_SECRET_HEADER`.
+- `secure::read_secret_line(prompt)`: 비밀 한 줄을 표준 입력에서 읽는다(터미널이면 화면에 보이지 않게). API 키 등록, `aam-hub setup`, `aam hub join`이 쓴다.
+
 ## 주요 엔티티
 `Account`, `Session`, `Snapshot`, `Policy`(`Default` 구현 `lib.rs:337-357`), `ProcessIdentity`(`lib.rs:372`), `LaunchIntent`, `LeaseGrant`, `Decision`, `ProjectRoute`, `ApiError`, `CreditsState`, `ExtraUsageState`, `AccountQuotaSummary`(+`CreditsSummary`·`ExtraUsageSummary`·`ExpiringQuota`). `process_identity` 함수는 macOS `src/process.rs:70`, Windows `src/process.rs:113`에 구현이 있고 그 밖의 OS는 `UNSUPPORTED_PLATFORM` 오류를 돌려주는 stub(`src/process.rs:125`)이다.
 

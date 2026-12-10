@@ -3,6 +3,7 @@ mod process;
 mod reset;
 pub use reset::{ResetCredit, ResetInventory, ResetOperation, ResetWebConnection, ResetWebJob, ResetWebStatus};
 pub mod secure;
+pub mod hub;
 #[cfg(windows)]
 pub mod winutil;
 pub use ipc::{connect, peer_is_self, LocalListener, LocalStream};

@@ -38,6 +38,29 @@ pub fn read_snapshot(paths: &Paths) -> Result<Snapshot, ApiError> {
     decode(call(paths, "status.read", json!({}))?)
 }
 
+/// 대화 ID의 끝 8자. 사용자에게 어느 대화인지 알릴 때 쓴다.
+pub fn session_tail(id: &str) -> String {
+    let count = id.chars().count();
+    id.chars().skip(count.saturating_sub(8)).collect()
+}
+
+/// 종료 보고를 서비스에 저장하지 못했을 때의 안내. 서비스가 돌아와도 자리가 자동으로 풀린다고 약속하지 않는다.
+fn release_failed_notice(session_id: &str) -> String {
+    format!(
+        "aam: 대화 {}의 종료를 서비스에 저장하지 못했어요. 이 대화의 자리가 계속 잡혀 있을 수 있어요. 대화의 프로세스가 모두 끝났는데도 자리가 남아 있으면 `aam session release {session_id}`로 풀어 주세요.",
+        session_tail(session_id)
+    )
+}
+
+/// 서비스에 닿지 못한 경우(전송 실패)만 연결이 끊겼다고 말한다. 서비스가 오류를 돌려준 경우는 그 이유를 보여 준다.
+fn heartbeat_warning(error: &ApiError) -> String {
+    if error.code == "DAEMON_UNAVAILABLE" {
+        "aam: 서비스 연결이 끊겼어요. 돌아가고 있는 작업은 멈추지 않고, 계정 사용은 그대로 둬요.".into()
+    } else {
+        format!("aam: 서비스가 이 대화의 상태 보고를 처리하지 못했어요. 돌아가고 있는 작업은 멈추지 않아요. ({}) {}", error.code, error.message)
+    }
+}
+
 // heartbeat와 종료 보고가 native 종료·신호 전달을 장시간 붙잡지 않도록 제한합니다.
 fn lifecycle_call(paths: &Paths, method: &str, params: Value) -> Result<Value, ApiError> {
     bounded_call(paths, method, params, Duration::from_secs(3))
@@ -352,8 +375,8 @@ impl Heartbeat {
                         json!({"sessionId":grant.session.id,"capability":grant.capability}),
                     )
                 };
-                if result.is_err() && !warned {
-                    eprintln!("aam: 서비스 연결이 끊겼어요. 돌아가고 있는 작업은 멈추지 않고, 계정 사용은 그대로 둬요.");
+                if let (Err(error), false) = (&result, warned) {
+                    eprintln!("{}", heartbeat_warning(error));
                     warned = true;
                 }
                 match receive.recv_timeout(Duration::from_secs(10)) {
@@ -708,10 +731,15 @@ fn run_inner(
     let mut intent = intent;
     let mut args = native_args;
     let mut original = original_args;
+    // 한도 소진으로 옮기는 흐름에서 옛 프로세스는 이미 멈춘 상태다. 그 뒤 단계가 실패하면 대화가 멈춰 있다고 알린다.
+    let mut handed_off = false;
     loop {
-        match run_once(paths, intent, args, original, &mut chain)? {
+        let step = run_once(paths, intent, args, original, &mut chain);
+        let step = if handed_off { step.map_err(handoff::failed_midway) } else { step };
+        match step? {
             RunStep::Finished(status) => return Ok(status),
             RunStep::Continue(next) => {
+                handed_off = true;
                 intent = next;
                 args = chain.as_ref().map(handoff::Chain::carry).unwrap_or_default();
                 original = None;
@@ -768,7 +796,7 @@ fn run_once(
         }
         (Err(error), Some((tool, cwd, args))) if management_unavailable(&error.code) =>
         {
-            let error = fallback_notice(paths, tool, error);
+            let error = fallback_notice(paths, tool, error, false);
             return Err(passthrough(paths, tool, cwd, args.clone(), &error));
         }
         (Err(error), _) => return Err(error),
@@ -781,7 +809,7 @@ fn run_once(
     let grant: LeaseGrant = match (acquired, &fallback) {
         (Ok(value) , _) => decode(value)?,
         (Err(error), Some((tool, cwd, args))) if management_unavailable(&error.code) => {
-            let error = fallback_notice(paths, tool, error);
+            let error = fallback_notice(paths, tool, error, intent.resume_session_id.is_some() && !intent.continue_elsewhere);
             return Err(passthrough(paths, tool, cwd, args.clone(), &error));
         }
         (Err(error), _) => return retry_unparented(&error).unwrap_or(Err(error)),
@@ -1071,7 +1099,7 @@ fn run_once(
             let released = lifecycle_call(paths, "lease.release", json!({"sessionId":grant.session.id,"capability":grant.capability,"exitCode":code,"reason":reason,"sessionPersisted":session_persisted,"backgroundProcesses":outcome.background_processes,"nativeSessionId":discovered}))
                 .and_then(decode::<Session>);
             if released.is_err() {
-                eprintln!("aam: 종료를 저장하지 못했어요. 서비스가 돌아오면 조심스럽게 정리해요.");
+                eprintln!("{}", release_failed_notice(&grant.session.id));
             }
             if let Some(current) = chain.as_ref() {
                 let facts = handoff::Facts {
@@ -1737,22 +1765,52 @@ fn exhausted_fallback_line(tool: &str, earliest_reset: Option<&str>, original_ac
     format!("Ojak 계정이 모두 한도를 다 썼어요. {until} 원래 {tool}은 {original_account} 계정을 써요. 자세한 내용은 aam explain --tool {tool}에서 확인해 주세요.")
 }
 
-fn fallback_notice(paths: &Paths, tool: &str, mut error: ApiError) -> ApiError {
-    let rewrite = error.message.contains("배정 설명")
-        || matches!(error.code.as_str(), "NO_ELIGIBLE_ACCOUNT" | "QUOTA_EXHAUSTED");
-    if !rewrite {
+/// 서비스가 계정을 못 고른 이유가 동시 대화 수 제한(`CAPACITY_RESERVED`)인지. 코드가 그 이유이거나, 제외 사유 목록에 들어 있다.
+fn capacity_reserved(error: &ApiError) -> bool {
+    error.code == "CAPACITY_RESERVED"
+        || error.message.split_once("제외 사유:").is_some_and(|(_, rest)| {
+            rest.split(')').next().unwrap_or("").split(',').any(|code| code.trim() == "CAPACITY_RESERVED")
+        })
+}
+
+fn capacity_fallback_line(tool: &str, original_account: &str) -> String {
+    format!("동시에 쓸 수 있는 대화 수가 가득 찬 Ojak 계정이 있어서 계정을 배정하지 못했어요. 끝난 대화가 자리를 잡고 있다면 aam status에서 그 대화 ID를 찾아 aam session release <대화 ID>로 풀 수 있어요. 원래 {tool}은 {original_account} 계정을 써요. 자세한 내용은 aam explain --tool {tool}에서 확인해 주세요.")
+}
+
+fn pinned_exhausted_fallback_line(tool: &str, original_account: &str) -> String {
+    format!("이 대화를 처음 연 계정이 한도를 다 썼어요. 같은 대화는 그 계정에서만 다시 열 수 있어요. 한도가 풀릴 때까지 기다리거나, aam continue로 다른 계정에서 이어 갈 수 있어요. 원래 {tool}은 {original_account} 계정을 써요.")
+}
+
+fn fallback_rewrites(error: &ApiError) -> bool {
+    error.message.contains("배정 설명")
+        || capacity_reserved(error)
+        || matches!(error.code.as_str(), "NO_ELIGIBLE_ACCOUNT" | "QUOTA_EXHAUSTED")
+}
+
+/// 원본 통과 안내 문장. 오류 코드와 통과 판단은 바꾸지 않고 사용자에게 보이는 이유만 고른다.
+fn fallback_message(tool: &str, error: &ApiError, pinned_resume: bool, snapshot_exhausted: bool, earliest_reset: Option<&str>, original: &str) -> String {
+    if capacity_reserved(error) {
+        capacity_fallback_line(tool, original)
+    } else if pinned_resume && error.code == "QUOTA_EXHAUSTED" {
+        pinned_exhausted_fallback_line(tool, original)
+    } else if error.code == "QUOTA_EXHAUSTED" || snapshot_exhausted {
+        exhausted_fallback_line(tool, earliest_reset, original)
+    } else {
+        format!("쓸 수 있는 Ojak 계정이 없어요. 원래 {tool}은 {original} 계정을 써요. 자세한 내용은 aam explain --tool {tool}에서 확인해 주세요.")
+    }
+}
+
+/// `pinned_resume`: 이어 여는 대화가 처음 쓴 계정에 묶여 있다(다른 계정으로 옮기는 `aam continue`가 아니다).
+fn fallback_notice(paths: &Paths, tool: &str, mut error: ApiError, pinned_resume: bool) -> ApiError {
+    if !fallback_rewrites(&error) {
         return error;
     }
     let snapshot = read_snapshot(paths).ok();
     let masked = privacy_masked(paths);
     let original = snapshot.as_ref().map(|snapshot| default_profile_label(snapshot, tool, masked)).unwrap_or_else(|| "공식 CLI 기본 프로필".into());
-    let quota = error.code == "QUOTA_EXHAUSTED" || snapshot.as_ref().is_some_and(|snapshot| all_quota_exhausted(snapshot, tool));
-    error.message = if quota {
-        let reset = snapshot.as_ref().and_then(|snapshot| earliest_reset_phrase(snapshot, tool));
-        exhausted_fallback_line(tool, reset.as_deref(), &original)
-    } else {
-        format!("쓸 수 있는 Ojak 계정이 없어요. 원래 {tool}은 {original} 계정을 써요. 자세한 내용은 aam explain --tool {tool}에서 확인해 주세요.")
-    };
+    let snapshot_exhausted = snapshot.as_ref().is_some_and(|snapshot| all_quota_exhausted(snapshot, tool));
+    let reset = snapshot.as_ref().and_then(|snapshot| earliest_reset_phrase(snapshot, tool));
+    error.message = fallback_message(tool, &error, pinned_resume, snapshot_exhausted, reset.as_deref(), &original);
     error
 }
 
@@ -1890,6 +1948,55 @@ mod bridge_tests {
         assert!(!fallback.contains("배정 설명"), "{fallback}");
     }
 
+    #[test]
+    fn session_tail_is_the_last_eight_characters() {
+        assert_eq!(session_tail("11111111-2222-4333-8444-555555555555"), "55555555");
+        assert_eq!(session_tail("abc"), "abc");
+        assert_eq!(session_tail(""), "");
+    }
+
+    #[test]
+    fn capacity_full_is_named_instead_of_no_usable_account() {
+        let by_code = ApiError::new("CAPACITY_RESERVED", "배정할 수 없어요.");
+        let line = fallback_message("claude", &by_code, false, false, None, "공식 CLI 기본 프로필");
+        assert!(line.contains("동시"), "{line}");
+        assert!(line.contains("aam session release"), "{line}");
+        assert!(!line.contains("쓸 수 있는 Ojak 계정이 없어요"), "{line}");
+        let listed = ApiError::new("NO_ELIGIBLE_ACCOUNT", "배정할 수 있는 계정이 없어요 (제외 사유: CAPACITY_RESERVED, QUOTA_STALE). aam explain --tool claude로 제외 이유를 확인해 주세요.");
+        assert!(capacity_reserved(&listed));
+        assert!(fallback_message("claude", &listed, false, false, None, "x").contains("aam session release"));
+        let other = ApiError::new("NO_ELIGIBLE_ACCOUNT", "배정할 수 있는 계정이 없어요 (제외 사유: QUOTA_STALE). 확인해 주세요.");
+        assert!(!capacity_reserved(&other));
+        assert!(fallback_message("claude", &other, false, false, None, "x").contains("쓸 수 있는 Ojak 계정이 없어요"));
+    }
+
+    #[test]
+    fn pinned_resume_with_an_exhausted_account_suggests_continue() {
+        let exhausted = ApiError::new("QUOTA_EXHAUSTED", "한도를 다 썼어요.");
+        let pinned = fallback_message("claude", &exhausted, true, true, Some("3시간 뒤"), "공식 CLI 기본 프로필");
+        assert!(pinned.contains("aam continue"), "{pinned}");
+        assert!(!pinned.contains("계정이 모두 한도를 다 썼어요"), "{pinned}");
+        let fresh = fallback_message("claude", &exhausted, false, true, Some("3시간 뒤"), "공식 CLI 기본 프로필");
+        assert!(fresh.contains("모두 한도를 다 썼어요") && fresh.contains("3시간 뒤"), "{fresh}");
+    }
+
+    #[test]
+    fn release_failure_says_the_slot_may_stay_held_and_how_to_free_it() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let notice = release_failed_notice(id);
+        assert!(notice.contains("55555555"), "{notice}");
+        assert!(notice.contains(&format!("aam session release {id}")), "{notice}");
+        assert!(!notice.contains("돌아오면"), "{notice}");
+    }
+
+    #[test]
+    fn heartbeat_warning_blames_the_connection_only_for_transport_failures() {
+        let lost = heartbeat_warning(&ApiError::new("DAEMON_UNAVAILABLE", "서비스에 상태를 알리지 못했어요."));
+        assert!(lost.contains("연결이 끊겼어요"), "{lost}");
+        let refused = heartbeat_warning(&ApiError::new("LEASE_NOT_ACTIVE", "이 대화는 더 이상 실행 중이 아니에요."));
+        assert!(!refused.contains("연결이 끊겼어요"), "{refused}");
+        assert!(refused.contains("LEASE_NOT_ACTIVE"), "{refused}");
+    }
 
     fn session(id: &str, cwd: &str, account: &str, started: i64, state: &str) -> Session {
         serde_json::from_value(json!({

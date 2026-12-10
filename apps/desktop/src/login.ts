@@ -106,6 +106,51 @@ export function findLoginJob(list: readonly LoginStatus[], request: Pick<LoginRe
   return finished && !acknowledged.has(finished.id) ? finished : null;
 }
 
+/// 이 요청의 시작을 `LOGIN_BUSY`로 막는 같은 공급자의 다른 작업(가장 최근 것). 네이티브 `existing_job`과 같은 규칙이다:
+/// Claude·Codex는 `syncing`에서 이미 계정을 등록했으므로 다른 대상을 막지 않고, xAI·Google은 끝날 때까지 막는다.
+export function blockingLogin(list: readonly LoginStatus[], request: Pick<LoginRequest, "provider" | "accountId">): LoginStatus | null {
+  const native = request.provider === "anthropic" || request.provider === "openai-codex";
+  let found: LoginStatus | null = null;
+  for (const item of list) {
+    if (item.provider !== request.provider || isTerminalLogin(item.state) || matchesRequest(item, request)) continue;
+    if (native && item.state === "syncing") continue;
+    if (!found || newer(item, found)) found = item;
+  }
+  return found;
+}
+
+/// 사용자가 취소할 수 있는 단계. `syncing`은 계정 반영 중이라 취소 버튼을 보이지 않는다(LoginPanel과 같다).
+export function cancelableLogin(state: LoginState): boolean {
+  return state === "starting" || state === "waiting" || state === "verifying";
+}
+
+export interface CancelWaitDeps {
+  cancel: (id: string) => Promise<LoginStatus>;
+  status: (id: string) => Promise<LoginStatus>;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+}
+
+/// 앞선 작업을 취소하고 실제로 끝날 때까지 기다린다. 네이티브 취소는 입력만 닫고 진행 중 상태를 그대로 돌려주며,
+/// 공급자 자리는 공식 로그인 프로세스가 끝난 뒤에야 비므로 끝(성공·실패·취소)을 확인하기 전에는 새 로그인을 시작하면 안 된다.
+/// 제한 시간 안에 끝나지 않으면 `LOGIN_CANCEL_TIMEOUT`을 던진다.
+export async function cancelAndWait(id: string, deps: CancelWaitDeps, timeoutMs = 20_000, pollMs = 500): Promise<LoginStatus> {
+  let current = await deps.cancel(id);
+  const deadline = deps.now() + timeoutMs;
+  while (!isTerminalLogin(current.state)) {
+    if (deps.now() >= deadline) throw { code: "LOGIN_CANCEL_TIMEOUT", message: "", retryable: true } satisfies ApiError;
+    await deps.sleep(pollMs);
+    current = await deps.status(id);
+  }
+  return current;
+}
+
+/// 앞선 작업이 끝난 뒤 할 일. 창이 이미 닫혔으면(`open` false) 아무것도 시작하지 않는다: 사용자가 보지 않는 브라우저 로그인을 열면 안 된다.
+export function afterBlockerStopped(final: Pick<LoginStatus, "state">, open: boolean): "start" | "succeeded" | "none" {
+  if (!open) return "none";
+  return final.state === "succeeded" ? "succeeded" : "start";
+}
+
 /// 다시 로그인을 시작할 수 있는 구성원에서 요청을 만든다. 공식 CLI 계정이 우선이고, 없으면 omp가 만료를 보고한 계정이다.
 /// omp 계정이 Claude·Codex 것이면 앱이 공식 CLI로 로그인하므로 그 CLI가 설치돼 있어야 한다. xAI·Google은 omp의 공식 로그인을 쓴다.
 export function reloginRequest(members: readonly Account[], installed: (tool: string) => boolean): LoginRequest | null {

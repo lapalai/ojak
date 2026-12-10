@@ -29,6 +29,10 @@ const MAX_WAIT_BYTES = 256 * 1024 * 1024;
 let waitingBytes = 0;
 const liveContexts = new Map();
 const waiters = new Set();
+// 작업 보존 API(`persistSession`)는 Ojak 수정본 omp에만 있다. 원본 omp에서는 기록 없이 대기·전송만 한다.
+// 첫 세션이 연결되기 전에는 어느 쪽인지 모른다(undefined).
+let durableHost;
+let terminalErrorId;
 
 function admissionError(code, message) {
   const error = new Error(`[${code}] ${message}`);
@@ -73,10 +77,11 @@ function abortableDelay(ms, signal) {
 
 // Polling is a readiness hint, never a reservation. Only explicit pre-upstream
 // rejection permits another POST; a lost POST response is not retried.
-export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWait = () => {}, deadline = Date.now() + WAIT_LIMIT_MS, bytes = 0 }) {
+export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWait = () => {}, deadline = Date.now() + WAIT_LIMIT_MS, bytes = 0, saved = true }) {
   const key = Symbol();
+  const next = saved ? '작업은 저장되어 있어요. /ojak-resume으로 이어갈 수 있어요.' : '요청은 보내지 않았어요. 같은 메시지를 다시 보내 주세요.';
   if (waiters.size >= MAX_WAITERS || bytes > MAX_WAIT_BYTES - waitingBytes) {
-    throw admissionError('BRIDGE_ADMISSION_PAUSED', '대기열이 가득 찼어요. 작업은 저장되어 있어요. /ojak-resume으로 이어갈 수 있어요.');
+    throw admissionError('BRIDGE_ADMISSION_PAUSED', `대기열이 가득 찼어요. ${next}`);
   }
   waiters.add(key);
   waitingBytes += bytes;
@@ -84,7 +89,7 @@ export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWai
     for (;;) {
       signal?.throwIfAborted();
       if (Date.now() >= deadline) {
-        throw admissionError('BRIDGE_ADMISSION_PAUSED', '15분 동안 자리가 나지 않아 대기를 멈췄어요. 작업은 저장되어 있어요. /ojak-resume으로 이어갈 수 있어요.');
+        throw admissionError('BRIDGE_ADMISSION_PAUSED', `15분 동안 자리가 나지 않아 대기를 멈췄어요. ${next}`);
       }
       let response;
       try {
@@ -171,17 +176,19 @@ function durableNativeStream(ai, model, context, options = {}) {
   const output = new ai.AssistantMessageEventStream();
   const binding = [...liveContexts.values()].find(({ ctx }) => ctx.providerSessionId === options.sessionId);
   (async () => {
-    const ephemeral = options.requestKind === 'ephemeral';
-    if (!ephemeral && (options.requestKind !== 'primary' || !options.sessionId || !binding || typeof binding.ctx.persistSession !== 'function')) {
-      throw admissionError('BRIDGE_ADMISSION_STOPPED', '작업 보존 기능이 있는 omp 수정본과 현재 작업 소유권이 필요해요. 요청은 보내지 않았어요.');
+    // 원본 omp(요청 출처 표시가 없음)와 수정본의 보조 호출은 대화 기록에 손대지 않는다. 대기와 미전송 재대기는 그대로 한다.
+    const plain = options.requestKind === 'ephemeral' || (durableHost !== true && options.requestKind !== 'primary');
+    if (!plain && (options.requestKind !== 'primary' || !options.sessionId || !binding || typeof binding.ctx.persistSession !== 'function')) {
+      throw admissionError('BRIDGE_ADMISSION_STOPPED', '이 요청이 어느 대화의 것인지 확인하지 못했어요. 요청은 보내지 않았어요.');
     }
-    const { pi, ctx } = ephemeral ? {} : binding;
+    const { pi, ctx } = plain ? {} : binding;
+    const ui = ctx?.ui ?? (durableHost === false && liveContexts.size === 1 ? liveContexts.values().next().value.ctx.ui : undefined);
     const previous = ctx && lastAdmission(ctx);
     const job = { id: previous?.phase === 'queued' ? previous.id : randomUUID(), sessionId: ctx?.sessionManager.getSessionId(), provider: model.provider, model: model.id, phase: 'queued', createdAt: Date.now() };
     let submitted = false;
     const save = async phase => {
       job.phase = phase;
-      if (ephemeral) return;
+      if (plain) return;
       try {
         if (ctx.providerSessionId !== options.sessionId || ctx.sessionManager.getSessionId() !== job.sessionId) throw new Error('Owner changed');
         pi.appendEntry(ADMISSION_ENTRY, { ...job, updatedAt: Date.now() });
@@ -190,13 +197,13 @@ function durableNativeStream(ai, model, context, options = {}) {
         throw admissionError(submitted ? 'BRIDGE_EXECUTION_UNKNOWN' : 'BRIDGE_ADMISSION_STOPPED', '작업 상태를 안전하게 저장하지 못해 자동 진행을 멈췄어요.');
       }
     };
-    const showWait = reason => ctx?.ui?.setStatus('ojak-admission', `Ojak: ${reason} · 작업 저장됨 · 취소 가능`);
+    const showWait = reason => ui?.setStatus('ojak-admission', `Ojak: ${reason}${plain ? '' : ' · 작업 저장됨'} · 취소 가능`);
     const deadline = Date.now() + WAIT_LIMIT_MS;
     try {
       await save('queued');
       const fetchImpl = options.fetch ?? fetch;
       const bytes = queuedDataBound(context);
-      const wait = () => waitForAdmission({ signal: options.signal, token: bridgeToken(), fetchImpl, onWait: showWait, deadline, bytes });
+      const wait = () => waitForAdmission({ signal: options.signal, token: bridgeToken(), fetchImpl, onWait: showWait, deadline, bytes, saved: !plain });
       // Delay serialization/native transport allocation until readiness is observed.
       await output.trackLocalWork(wait());
       const inner = ai.streamSimple({ ...model, transport: 'pi-native' }, context, {
@@ -204,6 +211,10 @@ function durableNativeStream(ai, model, context, options = {}) {
         fetch: async (url, init) => {
           const headers = new Headers(init.headers);
           headers.set('X-Ojak-Admission', '1');
+          // omp 19.2부터 요청 본문의 options에는 gateway가 받는 값만 실린다(`model`·`cwd`가 빠진다).
+          // 브릿지가 대화 요청과 보조 요청을 구분하고 프로젝트를 표시하는 데 쓰는 값이라 헤더로 따로 알린다.
+          if (options.model !== undefined) headers.set('X-Ojak-Turn', '1');
+          if (typeof options.cwd === 'string' && options.cwd) headers.set('X-Ojak-Cwd', encodeURIComponent(options.cwd));
           const attemptInit = { ...init, headers };
           for (;;) {
             options.signal?.throwIfAborted();
@@ -234,7 +245,7 @@ function durableNativeStream(ai, model, context, options = {}) {
               submitted = false;
               await save('rejected');
             }
-            ctx?.ui?.setStatus('ojak-admission', undefined);
+            ui?.setStatus('ojak-admission', undefined);
             return response;
           }
         },
@@ -246,7 +257,15 @@ function durableNativeStream(ai, model, context, options = {}) {
         } else if (event.type === 'error') {
           if (options.signal?.aborted) await save('cancelled');
           else if (submitted) {
-            await save(classifySubmittedError(event.error));
+            const phase = classifySubmittedError(event.error);
+            // 원본 omp는 오류 코드가 아니라 분류 번호·HTTP 상태로 재시도와 모델 fallback을 정한다.
+            // 결과를 모르는 요청은 원본이 "취소됨"으로 다루는 분류를 붙여 같은 요청이 다시 나가지 않게 한다.
+            if (phase === 'unknown' && durableHost !== true) {
+              delete event.error.errorStatus;
+              if (terminalErrorId === undefined) delete event.error.errorId;
+              else event.error.errorId = terminalErrorId;
+            }
+            await save(phase);
           }
           else if (job.phase !== 'rejected') {
             const paused = event.error.errorCode === 'BRIDGE_ADMISSION_PAUSED' || event.error.errorMessage?.startsWith('[BRIDGE_ADMISSION_PAUSED]');
@@ -263,12 +282,14 @@ function durableNativeStream(ai, model, context, options = {}) {
       }
       if (submitted) {
         await save('unknown');
-        throw admissionError('BRIDGE_EXECUTION_UNKNOWN', '전달한 요청의 완료 여부를 확인할 수 없어 자동으로 다시 보내지 않았어요.');
+        const unknown = admissionError('BRIDGE_EXECUTION_UNKNOWN', '전달한 요청의 완료 여부를 확인할 수 없어 자동으로 다시 보내지 않았어요.');
+        if (durableHost !== true && terminalErrorId !== undefined) Object.defineProperty(unknown, 'errorId', { value: terminalErrorId });
+        throw unknown;
       }
       if (job.phase !== 'rejected') await save(error?.code === 'BRIDGE_ADMISSION_PAUSED' ? 'paused' : 'stopped');
       throw error;
     } finally {
-      ctx?.ui?.setStatus('ojak-admission', undefined);
+      ui?.setStatus('ojak-admission', undefined);
     }
   })().catch(error => output.fail(error));
   return output;
@@ -276,6 +297,7 @@ function durableNativeStream(ai, model, context, options = {}) {
 
 function registerAdmissionHooks(pi) {
   const bind = ctx => {
+    durableHost ??= typeof ctx.persistSession === 'function';
     liveContexts.set(ctx.sessionManager.getSessionId(), { pi, ctx });
   };
   pi.on('session_start', (_event, ctx) => {
@@ -308,7 +330,7 @@ function registerAdmissionHooks(pi) {
     description: '저장된 미전송 Ojak 작업의 대기를 다시 시작',
     handler: async (_args, ctx) => {
       const pending = lastAdmission(ctx);
-      if (!ctx.isIdle() || !pending || !['queued', 'paused'].includes(pending.phase)) {
+      if (!ctx.isIdle() || !pending || !['queued', 'paused'].includes(pending.phase) || typeof ctx.persistSession !== 'function') {
         ctx.ui?.notify('재개할 미전송 대기 작업이 없어요. 실행 결과가 불확실한 요청은 자동 재전송하지 않아요.', 'warning');
         return;
       }
@@ -506,6 +528,11 @@ export function registerOutageHooks(pi, outage) {
 
 export default async function aamAccounts(pi) {
   const ai = await import('@oh-my-pi/pi-ai');
+  // 원본 omp가 재시도·모델 fallback 대상에서 빼는 "취소됨" 분류. 이 모듈이 없는 omp에서는 분류 없이 둔다.
+  try {
+    const { Flag, create } = await import('@oh-my-pi/pi-ai/error');
+    if (typeof create === 'function' && typeof Flag?.Abort === 'number') terminalErrorId = create(Flag.Abort);
+  } catch {}
   registerAdmissionHooks(pi);
   const outage = createOutageReporter();
   registerOutageHooks(pi, outage);

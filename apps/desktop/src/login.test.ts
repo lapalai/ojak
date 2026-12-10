@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canStartLogin, findLoginJob, isTerminalLogin, loginFailure, loginProviderOf, loginStep, matchesRequest, mergeLoginStatus, parseLoginStatus, reflectedInSnapshot, reloginRequest, startArgs } from "./login.ts";
+import { afterBlockerStopped, blockingLogin, canStartLogin, cancelAndWait, findLoginJob, isTerminalLogin, loginFailure, loginProviderOf, loginStep, matchesRequest, mergeLoginStatus, parseLoginStatus, reflectedInSnapshot, reloginRequest, startArgs } from "./login.ts";
 import type { LoginStatus } from "./login.ts";
 import type { Account } from "./types.ts";
 
@@ -191,4 +191,44 @@ test("login failures use the login-specific mismatch text", () => {
   assert.equal(loginFailure({ code: "LOGIN_TIMEOUT", message: "", retryable: true }).code, "LOGIN_TIMEOUT");
   assert.equal(loginFailure({ code: "SOMETHING_NEW", message: "", retryable: true }).code, "LOGIN_FAILED");
   assert.equal(loginFailure({ code: "SOMETHING_NEW", message: "raw", retryable: true }).code, "SOMETHING_NEW");
+});
+
+test("the busy blocker is the newest unfinished job of the same provider for another target, as the native gate decides", () => {
+  const request = { provider: "anthropic" as const, accountId: "b" };
+  const old = status({ id: "old", targetAccountId: null, startedAt: 1 });
+  const fresh = status({ id: "fresh", targetAccountId: "a", startedAt: 5 });
+  assert.equal(blockingLogin([old, fresh], request)?.id, "fresh");
+  // 같은 대상은 이어 붙이므로 막는 작업이 아니다. 끝난 작업, 다른 공급자도 아니다.
+  assert.equal(blockingLogin([status({ targetAccountId: "b" }), status({ id: "x", state: "canceled", targetAccountId: "a" }), status({ id: "y", provider: "openai-codex", targetAccountId: "a" })], request), null);
+  // Claude·Codex는 syncing에서 이미 등록을 마쳐 다른 대상을 막지 않는다. xAI·Google은 끝날 때까지 막는다.
+  assert.equal(blockingLogin([status({ state: "syncing", targetAccountId: "a" })], request), null);
+  assert.equal(blockingLogin([status({ provider: "xai-oauth", state: "syncing", targetAccountId: null })], { provider: "xai-oauth", accountId: "b" })?.state, "syncing");
+});
+
+test("canceling a blocker resolves only after the job is terminal, and gives up at the deadline", async () => {
+  let clock = 0;
+  const polls: string[] = [];
+  const states: LoginStatus["state"][] = ["waiting", "waiting", "canceled"];
+  const deps = {
+    // 네이티브 취소는 입력만 닫고 진행 중 상태를 돌려준다.
+    cancel: async (id: string) => status({ id, state: "waiting" }),
+    status: async (id: string) => { const state = states.shift() ?? "canceled"; polls.push(state); return status({ id, state }); },
+    sleep: async (ms: number) => { clock += ms; },
+    now: () => clock,
+  };
+  const final = await cancelAndWait("j1", deps, 10_000, 500);
+  assert.equal(final.state, "canceled");
+  assert.deepEqual(polls, ["waiting", "waiting", "canceled"]);
+
+  clock = 0;
+  const stuck = { ...deps, status: async (id: string) => status({ id, state: "waiting" }) };
+  await assert.rejects(cancelAndWait("j1", stuck, 2_000, 500), (error: { code: string; retryable: boolean }) => error.code === "LOGIN_CANCEL_TIMEOUT" && error.retryable);
+});
+
+test("after the blocker stops, a closed window starts nothing; an open one starts unless the blocker succeeded", () => {
+  assert.equal(afterBlockerStopped({ state: "canceled" }, false), "none");
+  assert.equal(afterBlockerStopped({ state: "succeeded" }, false), "none");
+  assert.equal(afterBlockerStopped({ state: "canceled" }, true), "start");
+  assert.equal(afterBlockerStopped({ state: "failed" }, true), "start");
+  assert.equal(afterBlockerStopped({ state: "succeeded" }, true), "succeeded");
 });

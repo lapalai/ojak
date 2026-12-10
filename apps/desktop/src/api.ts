@@ -100,6 +100,37 @@ export interface OmpBridgeStatus {
 export const ompBridgeAction = (action: "status" | "connect" | "disconnect") => native<OmpBridgeStatus>("omp_bridge_action", { action });
 export interface OmpModelCheck { modelFallback: boolean; unknownSources: string[] }
 export const ompModelCheck = () => native<OmpModelCheck>("omp_bridge_action", { action: "check-models" });
+/// 기기 허브. 상태(`hub.status`)와 허브가 내주는 계정 목록(`hub.accounts`)은 서비스 RPC이고, 가입·탈퇴·페어링은 네이티브가 `aam`/`aam-hub`를 돌린다.
+/// 초대 문자열은 서비스 토큰을 담고 있어 `hubJoin`에서만 네이티브로 보내며(명령 인자가 아니라 표준 입력으로 전달된다), 어디에도 저장하거나 기록하지 않는다.
+export interface HubAccount { accountKey: string; provider: string; email: string; auth: "ok" | "unknown" | "failing"; enabled: boolean; local: boolean; running: boolean }
+export interface HubStatus { role: "none" | "device"; host: boolean; url: string | null; deviceId: string | null; joinedAt: number | null; state: "ok" | "unreachable" | "access-denied" | "unauthorized" | "pending" | "inactive"; checkedAt: number | null; failingSince: number | null; accounts: HubAccount[] }
+export const hubStatus = () => rpc<HubStatus>("hub.status");
+export const setHubAccountEnabled = (accountKey: string, enabled: boolean) => rpc<HubStatus>("hub.setAccountEnabled", { accountKey, enabled });
+/// 이 기기가 허브일 때 다른 기기에 내주는 계정.
+export interface HubSharedAccount { id: string; provider: string; identityKey: string; accountKey: string; email: string; auth: "ok" | "unknown" | "failing" }
+export interface HubShared { nativePort: number; accounts: HubSharedAccount[] }
+export const hubShared = () => rpc<HubShared>("hub.accounts");
+export interface HubDevice { id: string; name: string; createdAt: number; lastSeenAt: number | null; revoked: boolean }
+export interface HubHostInfo { url: string; devices: HubDevice[] }
+export interface HubInvite { invite: string; expiresAt: number }
+export const hubJoin = (invite: string, name?: string | null) => native<null>("hub_join", { invite, name: name ?? null });
+export const hubLeave = () => native<null>("hub_leave");
+export const hubHostInfo = () => native<HubHostInfo>("hub_host_info");
+export const hubPair = () => native<HubInvite>("hub_pair");
+export const hubRevoke = (deviceId: string) => native<null>("hub_revoke", { deviceId });
+/// 승인 코드로 새 기기 붙이기. 요청하는 새 PC는 `hubRequestStart`(`aam hub request --json` 자식 프로세스)로 코드를 받고 `hubRequestStatus`를 조회한다.
+/// 승인하는 쪽은 붙어 있는 기기면 서비스 RPC(`hubApprovals`·`hubApprove`), 허브 기기면 `aam-hub` CLI(`hubHostApprovals`·`hubHostApprove`)다. 목록에는 코드가 없다.
+export interface HubRequestStart { requestId: string; code: string; expiresAt: number }
+export interface HubRequestStatus { state: "pending" | "joined" | "failed"; deviceId?: string; error?: ApiError }
+export interface HubClaim { name: string; createdAt: number; expiresAt: number }
+export interface HubApproved { name: string }
+export const hubRequestStart = (url: string, name?: string | null) => native<HubRequestStart>("hub_request_start", { url, name: name ?? null });
+export const hubRequestStatus = (requestId: string) => native<HubRequestStatus>("hub_request_status", { requestId });
+export const hubRequestCancel = (requestId: string) => native<null>("hub_request_cancel", { requestId });
+export const hubApprovals = () => rpc<{ claims: HubClaim[] }>("hub.approvals");
+export const hubApprove = (code: string) => rpc<HubApproved>("hub.approve", { code });
+export const hubHostApprovals = () => native<{ claims: HubClaim[] }>("hub_host_approvals");
+export const hubHostApprove = (code: string) => native<HubApproved>("hub_host_approve", { code });
 /// bridge.log에서 모은 (공급자, 모델, 계정)별 요청 시계열. `series`·`total`은 대화 요청, `auxiliary`는 judge 같은 보조 요청 수다. `series`는 오래된 구간부터 5분 단위다.
 export interface UsageBucket { provider: string; model: string; account: string; series: number[]; total: number; auxiliary: number; sessions: string[] }
 export interface BridgeUsage { binMinutes: number; from: number; to: number; buckets: UsageBucket[] }

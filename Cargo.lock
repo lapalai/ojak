@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aam-adapters"
-version = "0.30.4"
+version = "0.34.1"
 dependencies = [
  "aam-protocol",
  "base64 0.22.1",
@@ -21,8 +21,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aam-hub"
+version = "0.34.1"
+dependencies = [
+ "aam-protocol",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "aam-launcher"
-version = "0.30.4"
+version = "0.34.1"
 dependencies = [
  "aam-adapters",
  "aam-protocol",
@@ -40,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aam-protocol"
-version = "0.30.4"
+version = "0.34.1"
 dependencies = [
  "libc",
  "serde",
@@ -51,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "aam-service"
-version = "0.30.4"
+version = "0.34.1"
 dependencies = [
  "aam-adapters",
  "aam-protocol",
@@ -97,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "ai-account-manager"
-version = "0.30.4"
+version = "0.34.1"
 dependencies = [
  "aam-launcher",
  "aam-protocol",

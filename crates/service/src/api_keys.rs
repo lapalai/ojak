@@ -96,6 +96,15 @@ impl Service {
         default_api_base(provider).to_owned()
     }
 
+    /// OS 보안 저장소의 키를 지운다. 서비스 잠금을 쥔 채 부르지 않는다(승인 창이 뜰 수 있다).
+    pub(crate) fn delete_api_key(&self, account_id: &str) -> Result<(), ApiError> {
+        #[cfg(test)]
+        if self.api_key_delete_fails.load(Ordering::Acquire) {
+            return Err(ApiError::new("NATIVE_KEYCHAIN_LOCKED", "macOS 키체인에 API 키를 읽거나 쓰지 못했어요. 키체인 잠금과 접근 권한을 확인해 주세요."));
+        }
+        api_credit::delete_key(account_id)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_api_base_for_test(&self, provider: ApiProvider, base: &str) {
         self.api_base_override.lock().insert(provider.id().to_owned(), base.to_owned());

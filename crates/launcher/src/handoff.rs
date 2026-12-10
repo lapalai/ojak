@@ -206,7 +206,7 @@ pub(crate) fn no_account_error() -> ApiError {
 pub(crate) fn failed_midway(mut error: ApiError) -> ApiError {
     if !error.message.contains("aam continue") {
         error.message = format!(
-            "{} 쓰던 프로세스는 이미 멈췄어요. 대화 기록은 그대로 있으니 `aam continue`로 이어 주세요.",
+            "{} 한도 때문에 쓰던 프로세스를 이미 멈췄고, 이 대화는 지금 멈춰 있어요. 대화 기록은 그대로 있으니 `aam continue`로 이어 갈 수 있어요.",
             error.message
         );
     }
@@ -373,6 +373,7 @@ mod tests {
     fn midway_failures_tell_the_user_how_to_resume_once() {
         let first = failed_midway(ApiError::new("CONTINUE_TRANSCRIPT_MISSING", "대화 기록을 찾지 못했어요."));
         assert!(first.message.contains("`aam continue`"));
+        assert!(first.message.contains("멈춰 있어요"));
         assert_eq!(first.code, "CONTINUE_TRANSCRIPT_MISSING");
         let again = failed_midway(first.clone());
         assert_eq!(again.message, first.message);

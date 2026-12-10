@@ -10,8 +10,11 @@ mod native;
 mod admission;
 #[path = "bridge_api_key.rs"]
 mod api_key;
+#[path = "bridge_hub.rs"]
+mod hub;
 
-use crate::{scheduler, store::{accounts, policy}, Service};
+use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
+use hub::{hub_accounts, read_hub_client, HubAccount, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,11 @@ const BROKER_PORT: u16 = 8765;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// native broker 요청 하나의 전체 마감(헤더 수신부터). long-poll 최대 25초에 인증 확인 여유를 더한다.
 const NATIVE_REQUEST_DEADLINE: Duration = Duration::from_secs(45);
+/// 허브 계정 gateway의 long-poll을 이 서비스가 대신 재우는 최대 시간과, 깨어나 허브에 한 번 묻는 데 남겨 두는 시간.
+/// omp는 `wait + 1초`(최소 10초) 뒤 요청을 끊으므로, 재우는 시간과 묻는 시간의 합이 `wait`를 넘지 않게 한다.
+const HUB_POLL_MAX: Duration = Duration::from_secs(25);
+const HUB_POLL_FETCH: Duration = Duration::from_secs(5);
+const HUB_POLL_SLICE: Duration = Duration::from_millis(500);
 /// 같은 종류의 포화 로그 최소 간격.
 const OVERLOAD_LOG_INTERVAL_MS: i64 = 5_000;
 /// gateway 응답 대기. 긴 추론에서도 토큰 사이 간격은 이보다 짧다.
@@ -93,6 +101,9 @@ pub(crate) fn missing_ojak_logins(logged_in: &[String], running: &[String]) -> V
 
 /// Anthropic 프롬프트 캐시 수명과 맞춘 세션 고정 유지 시간.
 const STICKY_MS: i64 = 60 * 60_000;
+/// 고정된 대화를 다른 계정으로 옮길 수 있는 최소 휴지 시간. 공급자 프롬프트 캐시의 기본 유지 시간(5분)과 같아서,
+/// 이만큼 쉰 대화는 옮겨도 따뜻한 캐시를 잃지 않는다.
+const STICKY_MOVE_IDLE_MS: i64 = 5 * 60_000;
 /// 동시 세션 분산에 쓰는 "사용 중" 판정 시간.
 const ACTIVE_MS: i64 = 15 * 60_000;
 /// omp와 같은 기준: 5시간 한도를 이만큼 쓴 계정은 뒤로 미룬다.
@@ -537,12 +548,15 @@ fn claude_api_reasons(accounts: &[Account], paid: &PaidPolicy, candidates: &[(Ca
 /// 요청에 쓸 계정을 고른다. 고를 수 없으면 `None`.
 /// 순서: 세션 고정 → 안전 여유량이 남은 계정 우선 → (5시간 과열 여부, 동시 사용 세션 수, 주간 소진 급한 정도, 5시간 사용률).
 /// 여유량 안쪽 계정은 여유 있는 계정이 하나도 없을 때만 새 세션을 받는다. 이미 고정된 세션은 소진 전까지 유지한다.
+/// 예외: 고정 계정이 구독 계정이고 안전 여유량 안쪽이며(리셋 전 사용 후보 제외) 다른 구독 계정이 여유 있고,
+/// 대화가 `STICKY_MOVE_IDLE_MS` 이상 쉬었을 때만 새 선택으로 옮긴다. 보조 요청(`turn == false`)은 옮기지 않고 고정 계정을 따른다.
 /// 예외(소비 균형 한정): 가장 빡빡한 긴 주기 한도가 곧 리셋돼 남은 양이 어차피 사라질 여유량 안쪽 계정은 여유 있는 계정과 같은 풀에서, 리셋이 이른 순으로 먼저 받는다(`scheduler::use_before_reset`).
 pub(crate) fn choose(
     candidates: &[Candidate],
     provider: &str,
     model: &str,
     session: Option<&str>,
+    turn: bool,
     stickies: &HashMap<String, Sticky>,
     blocks: &[Block],
     tried: &[String],
@@ -632,8 +646,18 @@ pub(crate) fn choose(
         if now - sticky.last_used < STICKY_MS {
             // 진행 중인 대화는 프롬프트 캐시를 지키려고 안전 여유량 안쪽이어도 같은 계정에 둔다. 소진·차단·장애로
             // eligible에서 빠졌을 때만 옮긴다(그때는 어차피 캐시를 잃는다). 여유량은 새 대화의 순위에만 쓴다.
+            // 예외: 캐시 수명만큼 쉰 대화는 옮겨도 잃을 캐시가 없으므로, 여유량 안쪽 구독 계정에서 여유 있는 다른 구독 계정으로 옮긴다.
+            // 보조 요청은 고정을 갱신하지 않으므로 이 경로를 타지 않는다.
             if let Some(index) = eligible.iter().chain(proactive.iter()).copied().find(|index| candidates[*index].key == sticky.key) {
-                return Some(index);
+                let movable = turn
+                    && now - sticky.last_used >= STICKY_MOVE_IDLE_MS
+                    && !candidates[index].api_credit
+                    && in_reserve(&candidates[index].buckets, model, reserve)
+                    && rush(index).is_none()
+                    && roomy.iter().any(|other| *other != index && !candidates[*other].api_credit);
+                if !movable {
+                    return Some(index);
+                }
             }
         }
     }
@@ -705,6 +729,12 @@ pub(crate) fn choose(
     })
 }
 
+/// 로그인이 없을 때의 401 안내. Claude API 전환 설정은 anthropic에만 있으므로 다른 공급자에는 말하지 않는다.
+fn auth_required_message(provider: &str) -> String {
+    let hint = if provider == "anthropic" { "구독 로그인 또는 Claude API 전환 설정을 확인해 주세요." } else { "로그인을 확인해 주세요." };
+    format!("Ojak: {provider}에 사용할 수 있는 로그인이 없어요. {hint}")
+}
+
 /// 한도 응답을 받았을 때 막을 시각과, 그 시각이 Ojak의 추정인지. 관측 사용량에 소진된 한도가 있으면 그 리셋까지,
 /// 없으면 기본 대기(`QUOTA_BLOCK_MS`/`RATE_BLOCK_MS`)를 쓴다. 응답이 알려 준 대기(`hinted`)가 더 늦으면 그 시각까지 막는다.
 /// 기본 대기가 이겼을 때만 추정이다(공급자가 리셋 시각을 알려 주지 않았다는 뜻).
@@ -747,6 +777,8 @@ struct Gateway {
     api_credit: bool,
     /// 공식 CLI 계정 gateway가 spawn될 때 쓴 내부 listener 포트. broker 계정은 0.
     native_port: u16,
+    /// 이 기기에 로그인이 없고 기기 허브가 access token을 내주는 계정. spawn할 때의 허브 연결을 담는다.
+    hub: Option<HubBinding>,
     port: u16,
     child: Option<(Child, GatewayJob)>,
     spawned_at: i64,
@@ -779,6 +811,55 @@ impl Gateway {
     }
 }
 
+/// 허브가 내주는 계정 하나에 묶인 gateway의 연결 정보. 허브 주소·기기·계정이 바뀌면 gateway를 다시 띄운다.
+#[derive(Clone, PartialEq, Eq)]
+struct HubBinding {
+    url: String,
+    device_id: String,
+    account: String,
+}
+
+/// 마지막 허브 조회 결과(`hub.status`). 조회한 연결(주소·기기)과 함께 두어 다시 등록하면 이어 붙이지 않는다.
+#[derive(Clone)]
+struct HubProbe {
+    url: String,
+    device_id: String,
+    /// `ok` · `unreachable` · `access-denied` · `unauthorized`.
+    state: &'static str,
+    checked_at: i64,
+    /// 실패가 이어진 첫 시각. 성공하면 `None`.
+    failing_since: Option<i64>,
+}
+
+/// 이 기기에서 쓰지 않기로 한 허브 계정(`account_key` 목록)을 담는 서비스 metadata 키.
+const HUB_DISABLED_KEY: &str = "hubDisabledAccounts";
+
+/// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
+#[derive(Clone, PartialEq, Eq)]
+enum Origin {
+    /// 이 기기의 omp broker.
+    Broker,
+    /// 이 기기의 공식 CLI 프로필 또는 등록된 API 키(계정 ID).
+    Native(String),
+    /// 기기 허브.
+    Hub(HubBinding),
+}
+impl Origin {
+    fn native(&self) -> Option<&String> {
+        match self {
+            Self::Native(id) => Some(id),
+            _ => None,
+        }
+    }
+    fn of(gateway: &Gateway) -> Self {
+        match (&gateway.hub, &gateway.native_account) {
+            (Some(hub), _) => Self::Hub(hub.clone()),
+            (None, Some(id)) => Self::Native(id.clone()),
+            (None, None) => Self::Broker,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     gateways: Vec<Gateway>,
@@ -788,6 +869,10 @@ struct State {
     /// 성공한 broker 조회의 인증 공급자. None은 아직 인증 상태를 확인하지 못했다는 뜻이다.
     authenticated_providers: Option<BTreeSet<String>>,
     broker_known: Option<BrokerIdentities>,
+    /// 허브에서 마지막으로 받은 계정 목록과 그때의 연결. 허브에 잠깐 닿지 못해도 떠 있는 gateway를 유지하는 데 쓴다.
+    hub_known: Option<(HubClient, Vec<HubAccount>)>,
+    /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
+    hub_probe: Option<HubProbe>,
     native_errors: BTreeMap<String, String>,
     /// 서비스가 마지막으로 broker를 띄운 시각과 그 프로세스(Windows 작업 스케줄러 대체 경로).
     #[cfg(windows)]
@@ -810,6 +895,8 @@ pub struct GatewayStatus {
     pub email: String,
     /// `logs/bridge.log`의 계정 칸과 같은 값. identity sha256의 앞 12 hex.
     pub account_key: String,
+    /// 이 계정의 로그인이 있는 곳: `broker`(이 기기의 omp) · `native`(이 기기의 공식 CLI) · `api`(등록한 API 키) · `hub`(기기 허브).
+    pub source: &'static str,
     pub port: u16,
     pub running: bool,
 }
@@ -1043,6 +1130,63 @@ impl Bridge {
         self.native_port.load(Ordering::SeqCst)
     }
 
+    /// 이 기기에서 끈 허브 계정의 `account_key`. 저장소를 읽지 못하면 아무것도 끄지 않은 것으로 본다.
+    fn hub_disabled(&self) -> BTreeSet<String> {
+        self.service.lock().and_then(|store| metadata::<Vec<String>>(&store.connection, HUB_DISABLED_KEY)).ok().flatten().unwrap_or_default().into_iter().collect()
+    }
+
+    fn record_hub_probe(&self, client: &HubClient, outcome: &'static str) {
+        let at = now_ms();
+        let mut state = self.state();
+        let failing_since = (outcome != "ok").then(|| {
+            state.hub_probe.as_ref()
+                .filter(|probe| probe.url == client.url && probe.device_id == client.device_id)
+                .and_then(|probe| probe.failing_since)
+                .unwrap_or(at)
+        });
+        state.hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: outcome, checked_at: at, failing_since });
+    }
+
+    /// `hub-client.json`이 있으면 허브에 계정 목록을 묻고, 이 기기에서 끄지 않은 계정을 `desired`에 더한다.
+    /// 조회 결과는 `hub_probe`에 남긴다. 허브에 닿았는지(목록을 받았는지)를 돌려준다.
+    fn sync_hub(&self, desired: &mut BTreeMap<(String, String), Origin>, failures: &mut Vec<String>) -> bool {
+        let Some(client) = read_hub_client(&self.paths) else {
+            let mut state = self.state();
+            state.hub_known = None;
+            state.hub_probe = None;
+            return false;
+        };
+        let known = self.state().hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts);
+        let (accounts, outcome) = match hub_accounts(&client) {
+            Ok(accounts) => {
+                self.state().hub_known = Some((client.clone(), accounts.clone()));
+                (accounts, "ok")
+            }
+            Err(HubFailure::Unauthorized) => {
+                self.state().hub_known = None;
+                failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
+                (Vec::new(), "unauthorized")
+            }
+            Err(HubFailure::AccessDenied) => {
+                failures.push("HUB_ACCESS_DENIED: Cloudflare Access가 이 기기의 서비스 토큰을 받아 주지 않았어요. 토큰이 만료됐거나 지워졌는지 확인하고, 새 토큰을 만들었다면 `aam hub leave` 뒤 다시 등록해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                (known.unwrap_or_default(), "access-denied")
+            }
+            Err(HubFailure::Unreachable) => {
+                failures.push("기기 허브에 닿지 못했어요. 인터넷 연결과 허브 기기의 터널 상태를 확인해 주세요. 받아 둔 허브 계정 연결은 유지해요.".into());
+                (known.unwrap_or_default(), "unreachable")
+            }
+        };
+        self.record_hub_probe(&client, outcome);
+        // 네트워크 조회가 끝난 뒤에 읽어, 조회 중에 끈 계정이 다시 살아나지 않게 한다.
+        let disabled = self.hub_disabled();
+        for account in accounts.into_iter().filter(|account| supported_hub_provider(&account.provider) && !disabled.contains(&account_key(&account.identity))) {
+            desired.entry((account.provider, account.identity)).or_insert_with(|| Origin::Hub(HubBinding {
+                url: client.url.clone(), device_id: client.device_id.clone(), account: account.id,
+            }));
+        }
+        outcome == "ok"
+    }
+
     /// listener 하나를 받아 연결마다 예산(`admission`)을 확인하고 처리 스레드를 띄운다.
     fn serve(self: &Arc<Self>, listener: TcpListener, scope: admission::Scope) {
         match scope {
@@ -1195,7 +1339,11 @@ impl Bridge {
         // broker 감독은 브릿지가 꺼져 있어도 돈다. 첫 연결은 broker가 떠야 브릿지 설정까지 진행되기 때문이다.
         #[cfg(windows)]
         self.supervise_broker();
-        let enabled = read_settings(&self.paths).enabled;
+        // 허브 기기(`aam-hub setup`을 마친 기기)는 omp 연결을 켜지 않았어도 내부 인증 listener가 필요하다.
+        // 그 경우 공개 포트와 gateway는 띄우지 않고, 공식 CLI 계정의 토큰 창구만 연다.
+        let connected = read_settings(&self.paths).enabled;
+        let hub_only = !connected && hub::is_hub_host(&self.paths);
+        let enabled = connected || hub_only;
         self.enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             let mut state = self.state();
@@ -1211,6 +1359,13 @@ impl Bridge {
             self.state().error = Some(format!("Ojak 연결 토큰을 만들지 못했어요: {error}"));
             return;
         }
+        // 허브 전용 기기는 gateway를 띄우지 않아 내부 listener 토큰을 만들 곳이 없다. `aam-hub`가 읽을 수 있게 여기서 만든다.
+        if hub_only {
+            if let Err(error) = ensure_secret(&self.paths.home.join("bridge-native.token")) {
+                self.state().error = Some(format!("Ojak 내부 인증 토큰을 만들지 못했어요: {error}"));
+                return;
+            }
+        }
         if !self.native_listening.load(Ordering::SeqCst) {
             // 내부 인증 broker는 loopback의 OS 할당 포트를 쓴다. gateway는 이 포트를 URL에 받는다.
             match TcpListener::bind(("127.0.0.1", 0)) {
@@ -1221,7 +1376,7 @@ impl Bridge {
                 }
             }
         }
-        if !self.listening.load(Ordering::SeqCst) {
+        if !hub_only && !self.listening.load(Ordering::SeqCst) {
             match TcpListener::bind(("127.0.0.1", PORT)) {
                 Ok(listener) => self.serve(listener, admission::Scope::Public),
                 Err(error) => {
@@ -1254,7 +1409,10 @@ impl Bridge {
                 value
             }
             Err(message) => {
-                failures.push(message);
+                // 허브 전용 기기에는 omp broker가 없는 것이 정상이다.
+                if read_settings(&self.paths).enabled {
+                    failures.push(message);
+                }
                 self.state().broker_known.clone().unwrap_or_default()
             }
         };
@@ -1267,9 +1425,9 @@ impl Bridge {
                 return;
             }
         };
-        let mut desired: BTreeMap<(String, String), Option<String>> = snapshot.oauth.iter()
+        let mut desired: BTreeMap<(String, String), Origin> = snapshot.oauth.iter()
             .filter(|(provider, _)| ALIASES.iter().any(|(_, original)| original == provider))
-            .cloned().map(|key| (key, None)).collect();
+            .cloned().map(|key| (key, Origin::Broker)).collect();
         let mut native_ids = BTreeSet::new();
         let mut native_errors = BTreeMap::new();
         let mut api_ids = BTreeSet::new();
@@ -1292,7 +1450,7 @@ impl Bridge {
                 match source.ready() {
                     Ok(()) => {
                         api_ids.insert(id.clone());
-                        desired.insert((api_provider.id().to_owned(), identity), Some(id));
+                        desired.insert((api_provider.id().to_owned(), identity), Origin::Native(id));
                     }
                     Err(error) => {
                         // Keychain에 키가 없거나 등록된 키와 다르면 쓸 수 없는 계정이다. 잠금 같은 일시 실패는 표시만 하고 계정은 건드리지 않는다.
@@ -1343,7 +1501,7 @@ impl Bridge {
             native_ids.insert(id.clone());
             match source.ready() {
                 Ok(()) => {
-                    desired.insert(key, Some(id));
+                    desired.insert(key, Origin::Native(id));
                 }
                 Err(error) => {
                     let (_, message) = native::failure(&error.code);
@@ -1354,7 +1512,7 @@ impl Bridge {
                     if keep_gateway_on_failure(&error.code, binding_changed, has_gateway) {
                         // 일시 오류만으로 살아 있는 gateway와 그 stream을 끊지 않는다. 요청은 계속 source가 최신 상태로 검증한다.
                         failures.push(format!("{provider}: {message} 기존 연결은 유지해요."));
-                        desired.insert(key, Some(id));
+                        desired.insert(key, Origin::Native(id));
                     } else {
                         failures.push(format!("{provider}: {message}"));
                         native_errors.insert(provider.to_owned(), error.code);
@@ -1362,20 +1520,35 @@ impl Bridge {
                 }
             }
         }
+        // 기기 허브: 이 기기에 로그인이 없는 계정만 채운다. 같은 (공급자, identity)가 이 기기에 있으면 그쪽이 이긴다.
+        let hub_ok = self.sync_hub(&mut desired, &mut failures);
         self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| native_ids.contains(id));
         self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| api_ids.contains(id));
-        // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다.
-        self.admission.set_native_profiles(native_ids.len() + api_ids.len());
+        // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다. 허브 계정 gateway도 내부 listener에 long-poll을 건다.
+        let hub_gateways = desired.values().filter(|origin| matches!(origin, Origin::Hub(_))).count();
+        self.admission.set_native_profiles(native_ids.len() + api_ids.len() + hub_gateways);
+        // 허브 전용 기기(omp 연결 꺼짐): 토큰 창구(native source)만 유지하고 gateway는 띄우지 않는다.
+        if !read_settings(&self.paths).enabled {
+            let mut state = self.state();
+            state.synced_at = now_ms();
+            state.error = (!failures.is_empty()).then(|| failures.join(" "));
+            state.native_errors = native_errors;
+            for gateway in &mut state.gateways {
+                gateway.stop();
+            }
+            state.gateways.clear();
+            return;
+        }
         let mut state = self.state();
         state.synced_at = now_ms();
         state.error = None;
         state.native_errors = native_errors;
         let mut providers = snapshot.providers.clone();
         // API 키 gateway는 구독 로그인이 아니므로 "이 공급자에 로그인이 있다"는 근거로 세지 않는다.
-        providers.extend(desired.iter().filter(|(_, id)| !id.as_ref().is_some_and(|id| api_ids.contains(id))).map(|((provider, _), _)| provider.clone()));
-        state.authenticated_providers = (state.broker_known.is_some() || !native_ids.is_empty()).then(|| providers.clone());
+        providers.extend(desired.iter().filter(|(_, origin)| !origin.native().is_some_and(|id| api_ids.contains(id))).map(|((provider, _), _)| provider.clone()));
+        state.authenticated_providers = (state.broker_known.is_some() || !native_ids.is_empty() || hub_ok).then(|| providers.clone());
         retain_gateways(&mut state.gateways, &desired, native_port);
-        for ((provider, identity), native_account) in &desired {
+        for ((provider, identity), origin) in &desired {
             if state.gateways.iter().any(|gateway| &gateway.provider == provider && &gateway.identity == identity) {
                 continue;
             }
@@ -1390,9 +1563,10 @@ impl Bridge {
                 identity: identity.clone(),
                 email,
                 org,
-                native_account: native_account.clone(),
-                api_credit: native_account.as_ref().is_some_and(|id| api_ids.contains(id)),
-                native_port: native_account.as_ref().map_or(0, |_| native_port),
+                native_account: origin.native().cloned(),
+                api_credit: origin.native().is_some_and(|id| api_ids.contains(id)),
+                native_port: if matches!(origin, Origin::Broker) { 0 } else { native_port },
+                hub: match origin { Origin::Hub(binding) => Some(binding.clone()), _ => None },
                 port,
                 child: None,
                 spawned_at: 0,
@@ -1490,6 +1664,12 @@ impl Bridge {
                 provider: gateway.provider.clone(),
                 email: gateway.email.clone(),
                 account_key: account_key(&gateway.identity),
+                source: match Origin::of(gateway) {
+                    Origin::Hub(_) => "hub",
+                    Origin::Native(_) if gateway.api_credit => "api",
+                    Origin::Native(_) => "native",
+                    Origin::Broker => "broker",
+                },
                 port: gateway.port,
                 running: gateway.running(),
             })
@@ -1672,7 +1852,7 @@ impl Bridge {
         };
         if request.header("x-ojak-admission") != Some("1") {
             return respond(client, 409, &json!({
-                "error": "작업 보존·재전송 방지 기능이 있는 omp 수정본과 Ojak 확장이 필요해요. 요청은 보내지 않았어요.",
+                "error": "설치된 Ojak omp 확장이 오래됐어요. Ojak 앱을 열거나 `aam omp-bridge connect`로 확장을 갱신한 뒤 omp를 다시 시작해 주세요. 요청은 보내지 않았어요.",
                 "code": "BRIDGE_CLIENT_UPGRADE_REQUIRED"
             }));
         }
@@ -1699,6 +1879,9 @@ impl Bridge {
     }
 
     fn handle_native(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>, read_deadline: Instant, request_deadline: Instant) {
+        if request.path.starts_with("/hub/") {
+            return self.handle_hub(client, permit, request, rest, read_deadline, request_deadline);
+        }
         let Some((id, suffix)) = request.path.strip_prefix("/native/").and_then(|path| path.split_once('/')) else {
             return respond(client, 404, &json!({"error":"Unknown native profile."}));
         };
@@ -1755,6 +1938,59 @@ impl Bridge {
         };
         // 헤더 수신부터 같은 마감을 쓴다. 본문을 늦게 보낸 요청에 처리 시간을 새로 부여하지 않는다.
         source.handle(client, &request, &route, request_deadline)
+    }
+
+    /// 허브 계정 gateway의 broker 요청(`/hub/<허브 계정 ID>/v1/…`). 내부 listener 토큰을 확인하고 허브로 넘긴다(`bridge_hub.rs`).
+    /// `wait=`가 있는 snapshot은 허브까지 붙잡지 않는다. 여기서 재운 뒤 짧은 요청 한 번으로 바꿔, 허브와 Cloudflare에
+    /// 기기 수 × 계정 수만큼의 긴 연결이 쌓이지 않게 한다. 그래서 허브 쪽 변경은 기기에 최대 `HUB_POLL_MAX` 늦게 보인다.
+    fn handle_hub(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>, read_deadline: Instant, request_deadline: Instant) {
+        let Some((id, suffix)) = request.path.strip_prefix("/hub/").and_then(|path| path.split_once('/')).map(|(id, suffix)| (id.to_owned(), suffix.to_owned())) else {
+            return respond(client, 404, &json!({"error":"Unknown hub profile."}));
+        };
+        if request.method == "GET" && suffix == "v1/healthz" {
+            return respond(client, 200, &json!({"ok":true}));
+        }
+        if !self.enabled.load(Ordering::SeqCst) {
+            return respond(client, 503, &json!({ "error": "Ojak 계정 연결이 꺼져 있어요." }));
+        }
+        let token = read_secret(self.paths.home.join("bridge-native.token"));
+        let presented = request.header("authorization").and_then(|s| s.strip_prefix("Bearer ")).unwrap_or("");
+        if token.as_deref().is_none_or(|secret| !constant_eq(presented, secret)) {
+            return respond(client, 401, &json!({"error":"Native broker authentication failed."}));
+        }
+        // 이 계정으로 떠 있는 허브 gateway가 있고, 그때의 허브 연결이 그대로일 때만 넘긴다.
+        let binding = self.state().gateways.iter().filter_map(|gateway| gateway.hub.as_ref()).find(|binding| binding.account == id).cloned();
+        let hub = binding.and_then(|binding| read_hub_client(&self.paths).filter(|hub| hub.url == binding.url && hub.device_id == binding.device_id));
+        let Some(hub) = hub else { return respond(client, 404, &json!({"error":"Hub profile is unavailable."})); };
+        let wait = if request.method == "GET" && suffix == "v1/snapshot" { wait_ms(&request.query) } else { 0 };
+        if wait > 0 {
+            if let Err(overload) = permit.promote() {
+                return self.refuse(client, overload);
+            }
+        }
+        // long-poll은 `wait=`만 쓰므로 쿼리를 빼고 넘긴다. 허브는 바로 지금 상태를 돌려준다.
+        let route = if wait > 0 || request.query.is_empty() { suffix } else { format!("{suffix}?{}", request.query) };
+        let request = match read_body(client, request, rest, read_deadline.min(request_deadline)) {
+            Ok(request) => request,
+            Err(_) => return respond(client, 400, &json!({"error":"Invalid hub broker request."})),
+        };
+        let mut deadline = request_deadline;
+        if wait > 0 {
+            let budget = Duration::from_millis(wait).min(HUB_POLL_MAX);
+            let started = Instant::now();
+            // 처음 묻는 요청(`If-None-Match` 없음)은 내부 broker처럼 바로 답한다.
+            if request.header("if-none-match").is_some() {
+                let until = started + budget.saturating_sub(HUB_POLL_FETCH);
+                while Instant::now() < until {
+                    if native::client_gone(client) || !self.enabled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(HUB_POLL_SLICE));
+                }
+            }
+            deadline = deadline.min(started + budget.max(HUB_POLL_FETCH));
+        }
+        hub::relay(client, &hub, &id, request, &route, deadline)
     }
 
     fn models(&self, client: &mut TcpStream) {
@@ -1881,8 +2117,11 @@ impl Bridge {
             let named = body.get("modelId").and_then(Value::as_str).unwrap_or_default();
             return respond(client, 400, &json!({ "error": format!("Ojak이 처리하지 않는 모델이에요: {named}") }));
         };
+        // omp 19.2부터 본문 options에 `model`·`cwd`가 실리지 않는다. 확장이 헤더로 알려 주면 그 값을 쓴다.
+        let turn = turn || request.header("x-ojak-turn") == Some("1");
         let tools = body.pointer("/context/tools").and_then(Value::as_array).map_or(0, Vec::len);
-        let cwd = body.pointer("/options/cwd").and_then(Value::as_str).map(str::to_owned);
+        let cwd = body.pointer("/options/cwd").and_then(Value::as_str).map(str::to_owned)
+            .or_else(|| request.header("x-ojak-cwd").and_then(percent_decoded));
         let upstream_body = for_gateway(body, &provider, &model);
         // 원본 바이트(`raw`)와 파싱한 `Value`(`for_gateway`가 소비)가 모두 해제된 뒤에야 예약을 줄인다.
         // 스트림이 이어지는 동안은 재시도용 게이트웨이 본문 하나만 쥔다.
@@ -1935,7 +2174,7 @@ impl Bridge {
                     }
                     if unauthenticated {
                         return respond(client, 401, &json!({
-                            "error": format!("Ojak: {provider}에 사용할 수 있는 로그인이 없어요. 구독 로그인 또는 Claude API 전환 설정을 확인해 주세요."),
+                            "error": auth_required_message(&provider),
                             "code": "UPSTREAM_AUTH_REQUIRED"
                         }));
                     }
@@ -1958,7 +2197,7 @@ impl Bridge {
             // 이 배정을 보고 다른 계정으로 분산되게 하기 위함이다. 한도 응답이면 다음 반복에서 덮어쓴다.
             let chosen = {
                 let mut state = self.state();
-                let chosen = choose(&pool, &provider, &model, session.as_deref(), &state.sessions, &state.blocks, &tried, reserve, now);
+                let chosen = choose(&pool, &provider, &model, session.as_deref(), turn, &state.sessions, &state.blocks, &tried, reserve, now);
                 if let (Some(index), Some(id), true) = (chosen, &session, turn) {
                     if id.len() <= 128 {
                         let sticky = state.sessions.entry(id.clone()).or_insert_with(|| Sticky {
@@ -2500,6 +2739,19 @@ fn parse_broker_identities(body: &Value) -> Result<BrokerIdentities, String> {
 /// gateway가 쓸 broker URL과 토큰. 공식 CLI 계정은 서비스의 내부 loopback listener를 가리킨다.
 /// 내부 포트를 아직 열지 못했으면 공개 포트로 대신하지 않고 실패한다.
 fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), String> {
+    if let Some(binding) = &gateway.hub {
+        // 허브 연결은 spawn할 때 다시 읽는다. 연결을 끊었거나 다른 허브로 바꿨으면 이 gateway는 뜨지 않는다.
+        read_hub_client(paths).filter(|client| client.url == binding.url && client.device_id == binding.device_id)
+            .ok_or("기기 허브 연결 정보가 바뀌었어요.")?;
+        if gateway.native_port == 0 {
+            return Err("허브 인증 연결 포트가 아직 준비되지 않았어요.".into());
+        }
+        // gateway는 허브에 직접 가지 않는다. 기기 키와 서비스 토큰은 gateway 프로세스에 주지 않고,
+        // 서비스의 내부 listener가 그것들을 붙여 대신 넘긴다(`handle_hub`).
+        let token = ensure_secret(&paths.home.join("bridge-native.token"))
+            .map_err(|_| "공식 CLI 연결 토큰을 만들지 못했어요.".to_owned())?;
+        return Ok((format!("http://127.0.0.1:{}/hub/{}", gateway.native_port, binding.account), token));
+    }
     if let Some(id) = &gateway.native_account {
         if gateway.native_port == 0 {
             return Err("공식 CLI 인증 연결 포트가 아직 준비되지 않았어요.".into());
@@ -2513,12 +2765,12 @@ fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), 
 }
 
 /// 이번 동기화의 desired와 맞지 않거나 내부 포트가 바뀐 gateway는 멈추고 뺀다.
-fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, String), Option<String>>, native_port: u16) {
+fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, String), Origin>, native_port: u16) {
     gateways.retain_mut(|gateway| {
         let keep = desired
             .get(&(gateway.provider.clone(), gateway.identity.clone()))
-            .is_some_and(|source| source == &gateway.native_account)
-            && (gateway.native_account.is_none() || gateway.native_port == native_port);
+            .is_some_and(|origin| origin == &Origin::of(gateway))
+            && (matches!(Origin::of(gateway), Origin::Broker) || gateway.native_port == native_port);
         if !keep {
             gateway.stop();
         }
@@ -2733,6 +2985,24 @@ impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
+}
+
+/// `encodeURIComponent`로 보낸 헤더 값을 되돌린다. 깨진 escape나 UTF-8이 아니면 `None`이다(추정하지 않는다).
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn head_end(bytes: &[u8]) -> Option<usize> {
@@ -3512,6 +3782,137 @@ pub(crate) fn status_or_inactive(bridge: Option<&Arc<Bridge>>) -> Result<Status,
     Ok(bridge.map(|bridge| bridge.status()).unwrap_or_else(Status::inactive))
 }
 
+/// 기기 허브(`aam-hub`)가 등록된 기기에 내줄 수 있는 계정: 이 기기의 공식 CLI 로그인으로 access token을 내주는 계정뿐이다.
+/// API 키 계정은 넣지 않는다(키는 허브 밖으로 나가지 않는다). 브릿지가 꺼져 있거나 내부 listener가 없으면 빈 목록이다.
+pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
+    let Some(bridge) = bridge.filter(|bridge| bridge.enabled.load(Ordering::SeqCst) && bridge.native_listening.load(Ordering::SeqCst)) else {
+        return json!({"nativePort": 0, "accounts": []});
+    };
+    let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .map(|(id, source)| json!({
+            "id": id, "provider": source.provider, "identityKey": source.identity, "accountKey": account_key(&source.identity),
+            "email": parse_identity(&source.identity).0, "auth": source.auth_status().state,
+        }))
+        .collect();
+    accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    json!({"nativePort": bridge.native_port(), "accounts": accounts})
+}
+
+fn supported_hub_provider(provider: &str) -> bool {
+    ALIASES.iter().any(|(_, original)| *original == provider)
+}
+
+/// `hub.status`: 이 기기의 허브 연결과 마지막 조회 결과, 허브가 알려 준 계정. 이메일 외의 비밀(기기 키·서비스 토큰)은 담지 않는다.
+/// 브릿지가 없거나 꺼져 있으면 허브를 조회하지 않으므로 `role`은 파일로만 판정하고 `state`는 `inactive`다.
+pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
+    let host = hub::is_hub_host(paths);
+    let Some(client) = read_hub_client(paths) else {
+        return json!({"role": "none", "host": host, "url": null, "deviceId": null, "joinedAt": null, "state": "inactive", "checkedAt": null, "failingSince": null, "accounts": []});
+    };
+    let mut outcome = "inactive";
+    let (mut checked_at, mut failing_since) = (None, None);
+    let mut accounts = Vec::new();
+    if let Some(bridge) = bridge {
+        let disabled = bridge.hub_disabled();
+        let active = bridge.enabled.load(Ordering::SeqCst);
+        let mut state = bridge.state();
+        let probe = state.hub_probe.clone().filter(|probe| probe.url == client.url && probe.device_id == client.device_id);
+        let known = state.hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts).unwrap_or_default();
+        if active {
+            outcome = probe.as_ref().map_or("pending", |probe| probe.state);
+            if let Some(probe) = &probe {
+                checked_at = Some(probe.checked_at);
+                failing_since = probe.failing_since;
+            }
+        }
+        for account in known.into_iter().filter(|account| supported_hub_provider(&account.provider)) {
+            let same = |gateway: &Gateway| gateway.provider == account.provider && gateway.identity == account.identity;
+            let local = state.gateways.iter().any(|gateway| gateway.hub.is_none() && same(gateway));
+            let running = state.gateways.iter_mut().any(|gateway| gateway.hub.is_some() && same(&*gateway) && gateway.running());
+            let key = account_key(&account.identity);
+            accounts.push(json!({
+                "accountKey": key, "provider": account.provider, "email": parse_identity(&account.identity).0, "auth": account.auth,
+                "enabled": !disabled.contains(&key), "local": local, "running": running,
+            }));
+        }
+    }
+    json!({
+        "role": "device", "host": host, "url": client.url, "deviceId": client.device_id, "joinedAt": client.joined_at,
+        "state": outcome, "checkedAt": checked_at, "failingSince": failing_since, "accounts": accounts,
+    })
+}
+
+/// `hub.approvals`: 이 기기가 붙은 허브에서 승인을 기다리는 새 기기(이름·시각만. 코드는 보여 주지 않는다).
+pub(crate) fn hub_approvals_rpc(paths: &Paths) -> Result<Value, ApiError> {
+    hub::hub_approvals(paths)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubApprove {
+    code: String,
+}
+
+impl HubApprove {
+    pub(crate) fn code(&self) -> &str {
+        &self.code
+    }
+}
+
+/// `hub.approve {code}`: 새 기기 화면의 6자리 코드로 승인 요청을 승인한다. 응답은 `{name}`이다.
+pub(crate) fn hub_approve_rpc(paths: &Paths, code: &str) -> Result<Value, ApiError> {
+    hub::hub_approve(paths, code)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubSetAccountEnabled {
+    account_key: String,
+    enabled: bool,
+}
+
+/// `hub.setAccountEnabled`: 이 기기에서 허브 계정 하나를 쓰거나 쓰지 않는다. 끄면 그 gateway를 바로 내리고,
+/// 켜면 다음 동기화(최대 몇 초 뒤)에 띄운다. 허브가 알려 준 적 없는 계정은 `HUB_ACCOUNT_UNKNOWN`이다.
+pub(crate) fn hub_set_account_enabled(bridge: Option<&Arc<Bridge>>, paths: &Paths, request: HubSetAccountEnabled) -> Result<Value, ApiError> {
+    let unknown = || ApiError::new("HUB_ACCOUNT_UNKNOWN", "이 허브 계정을 찾지 못했어요. 목록을 새로 불러온 뒤 다시 시도해 주세요.");
+    let (Some(bridge), Some(client)) = (bridge, read_hub_client(paths)) else { return Err(unknown()) };
+    let HubSetAccountEnabled { account_key: key, enabled } = request;
+    let listed = bridge.state().hub_known.as_ref()
+        .filter(|(seen, _)| seen == &client)
+        .is_some_and(|(_, accounts)| accounts.iter().any(|account| supported_hub_provider(&account.provider) && account_key(&account.identity) == key));
+    {
+        let store = bridge.service.lock()?;
+        let mut disabled = metadata::<Vec<String>>(&store.connection, HUB_DISABLED_KEY)?.unwrap_or_default();
+        let was_disabled = disabled.contains(&key);
+        // 허브 목록에서 사라진 계정도 이미 꺼 둔 것이면 다시 켜서 정리할 수 있다.
+        if !listed && !was_disabled {
+            return Err(unknown());
+        }
+        if enabled {
+            disabled.retain(|stored| stored != &key);
+        } else if !was_disabled {
+            disabled.push(key.clone());
+            disabled.sort();
+        }
+        set_metadata(&store.connection, HUB_DISABLED_KEY, &disabled)?;
+    }
+    let mut state = bridge.state();
+    if enabled {
+        // 다음 tick이 바로 동기화해 gateway를 띄운다.
+        state.synced_at = 0;
+    } else {
+        state.gateways.retain_mut(|gateway| {
+            let remove = gateway.hub.is_some() && account_key(&gateway.identity) == key;
+            if remove {
+                gateway.stop();
+            }
+            !remove
+        });
+    }
+    drop(state);
+    Ok(hub_status(Some(bridge), paths))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3589,9 +3990,9 @@ mod tests {
         let other = candidate("b", vec![bucket("5h", None, 10.0, DAY / 5, now), bucket("7d", None, 40.0, 5 * DAY, now)]);
         let pool = [fable_spent, other];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), Some(1));
         // Opus는 Fable 전용 한도의 영향을 받지 않으며, 리셋이 더 가까운 계정을 먼저 쓴다.
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     #[test]
@@ -3602,31 +4003,31 @@ mod tests {
         let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
         let none = HashMap::new();
         // 옵트인이 없으면(paid_fallback 없음) 소진 계정은 그대로 제외된다.
-        assert_eq!(choose(&[spent("paid", None)], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("paid", None)], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 구독 한도가 남은 계정이 있으면 크레딧·추가 사용량 계정은 고르지 않는다.
         let pool = [spent("paid", Some(fresh)), roomy.clone()];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(1));
         // 구독 계정이 하나도 없으면 마지막 수단으로 고른다.
-        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 그 계정에 세션이 붙은 뒤 구독 한도가 회복되면 다음 요청부터 구독 계정으로 옮긴다.
         let mut stickies = HashMap::new();
         stickies.insert("s".to_owned(), Sticky { key: "paid".into(), model: "gpt-6-astra".into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("paid", Some(fresh))], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
         // 같은 계정의 한도가 리셋되면(새 관측) 크레딧 계정이어도 구독 계정으로 돌아온다.
         let recovered = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now)]) };
-        assert_eq!(choose(&[recovered], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[recovered], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
         // 소진 관측이 낡았거나(관측 시각이 오래됨) 리셋 시각이 지났으면 크레딧 fallback을 고르지 않는다.
         let mut old = bucket("7d", None, 100.0, DAY, now - 2 * fresh);
         old.observed_at = now - 2 * fresh;
         let stale = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![old]) };
-        assert_eq!(choose(&[stale], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[stale], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 한도가 남았지만 일시 차단된 구독 계정이 있으면 기다리지 크레딧으로 넘어가지 않는다.
         let blocks = [Block { key: "roomy".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &blocks, &[], 0.0, now), None);
         // 모델 전용 한도 소진은 공용 크레딧이 대신 받지 않는다.
         let model_only = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("spark", Some("fable"), 100.0, DAY, now)]) };
-        assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -3640,20 +4041,20 @@ mod tests {
             ..candidate(key, vec![bucket("7d", None, 100.0, DAY, now)])
         };
         // 사용자가 제외한 계정 하나뿐이면 크레딧이 있어도 고르지 않는다.
-        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), None);
         // 제외한 계정과 쓸 수 있는 소진 계정이 섞여 있으면 활성 계정만 고른다(순서와 무관하게).
         let pool = [spent("off", false), spent("on", true)];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(1));
         let reversed = [spent("on", true), spent("off", false)];
-        assert_eq!(choose(&reversed, "openai-codex", "gpt-6-astra", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&reversed, "openai-codex", "gpt-6-astra", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 제외한 계정에 세션이 붙어 있어도 그 계정으로 계속 보내지 않는다.
         let mut stickies = HashMap::new();
         stickies.insert("s".to_owned(), Sticky { key: "off".into(), model: "gpt-6-astra".into(), cwd: None, last_used: now, requests: 2 });
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
-        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", Some("s"), &stickies, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("off", false)], "openai-codex", "gpt-6-astra", Some("s"), true, &stickies, &[], &[], 0.0, now), None);
         // 추가 사용량(Claude)도 같다.
         let claude_off = Candidate { enabled: false, paid_fallback: Some(fresh), ..candidate("off", vec![bucket("7d", None, 100.0, DAY, now)]) };
-        assert_eq!(choose(&[claude_off], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[claude_off], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -3665,12 +4066,12 @@ mod tests {
         ];
         let mut stickies = HashMap::new();
         stickies.insert("s1".into(), Sticky { key: "a".into(), model: "claude-opus-5-5".into(), cwd: None, last_used: now - 60_000, requests: 3 });
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &[], &[], 0.0, now), Some(0));
         let blocks = [Block { key: "a".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &blocks, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &blocks, &[], 0.0, now), Some(1));
         // 고정이 오래되면 다시 순위를 매긴다.
         stickies.get_mut("s1").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &stickies, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -3679,28 +4080,28 @@ mod tests {
         let pool = [candidate("a", vec![]), candidate("b", vec![])];
         let fable_block = [Block { key: "a".into(), scope: Some("fable".into()), until: now + 60_000, observed_at: now, reason: "q".into(), quota: true, estimate: false }];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &fable_block, &[], 0.0, now), Some(1));
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &fable_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &fable_block, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &fable_block, &[], 0.0, now), Some(0));
         // Codex는 chat 한도와 spark 한도가 따로다.
         let chat_block = [Block { key: "a".into(), scope: block_scope("openai-codex", "gpt-6-astra"), until: now + 60_000, observed_at: now, reason: "q".into(), quota: true, estimate: false }];
-        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, &none, &chat_block, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-6-astra", None, true, &none, &chat_block, &[], 0.0, now), Some(1));
         // Codex 모델 수용량 초과는 그 모델만 막는다. 같은 계정의 다른 모델(sol)은 계속 받는다.
         assert!(model_capacity_limit("openai-codex", b"{\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity\"}"));
         assert!(!model_capacity_limit("openai-codex", b"{\"error\":\"slow down\"}"));
         let astra_block = [Block { key: "a".into(), scope: Some("model:gpt-6.2-astra".into()), until: now + 60_000, observed_at: now, reason: "r".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-astra", None, &none, &astra_block, &[], 0.0, now), None);
-        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-sol", None, &none, &astra_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-astra", None, true, &none, &astra_block, &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", vec![])], "openai-codex", "gpt-6.2-sol", None, true, &none, &astra_block, &[], 0.0, now), Some(0));
         // 공급자 수동 배정: 새 대화는 고정 계정이 받을 수 있으면 그 계정. 소진·차단이면 다른 계정으로 넘어간다.
         let mut pinned_pool = vec![candidate("a", vec![]), candidate("b", vec![])];
         pinned_pool[1].pinned = true;
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(1));
         let pinned_block = [Block { key: "b".into(), scope: None, until: now + 60_000, observed_at: now, reason: "q".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, &none, &pinned_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", None, true, &none, &pinned_block, &[], 0.0, now), Some(0));
         // 진행 중인 대화(sticky)는 고정을 바꿔도 원래 계정을 유지한다.
         let mut kept = HashMap::new();
         kept.insert("s1".to_owned(), Sticky { key: "a".into(), model: String::new(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", Some("s1"), &kept, &[], &[], 0.0, now), Some(0));
-        assert_eq!(choose(&pool, "openai-codex", "gpt-5.3-codex-spark", None, &none, &chat_block, &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pinned_pool, "anthropic", "claude-opus-5-5", Some("s1"), true, &kept, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&pool, "openai-codex", "gpt-5.3-codex-spark", None, true, &none, &chat_block, &[], 0.0, now), Some(0));
     }
 
     #[test]
@@ -3713,12 +4114,12 @@ mod tests {
         let mut stickies = HashMap::new();
         stickies.insert("other".into(), Sticky { key: "a".into(), model: "m".into(), cwd: None, last_used: now, requests: 1 });
         // a가 소진 급한 계정이지만 이미 다른 세션이 쓰고 있어 새 세션은 b로 간다.
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("new"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", Some("new"), true, &stickies, &[], &[], 0.0, now), Some(1));
         let hot = [
             candidate("a", vec![bucket("5h", None, 90.0, DAY / 5, now), bucket("7d", None, 30.0, DAY, now)]),
             candidate("b", vec![bucket("5h", None, 20.0, DAY / 5, now), bucket("7d", None, 30.0, 3 * DAY, now)]),
         ];
-        assert_eq!(choose(&hot, "anthropic", "claude-opus-5-5", None, &HashMap::new(), &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&hot, "anthropic", "claude-opus-5-5", None, true, &HashMap::new(), &[], &[], 0.0, now), Some(1));
     }
 
     fn block(key: &str, scope: Option<String>, until: i64, quota: bool, estimate: bool) -> Block {
@@ -3985,26 +4386,72 @@ mod tests {
         let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now), bucket("fable", Some("fable"), 60.0, 5 * DAY, now)]);
         let pool = [tight.clone(), roomy.clone()];
         let none = HashMap::new();
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 여유 있는 계정이 없으면 여유량 안쪽 계정이라도 쓴다.
-        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 진행 중인 대화는 캐시를 지키려고 여유량 안쪽이어도 같은 계정에 둔다.
         let mut stickies = HashMap::new();
         stickies.insert("s".into(), Sticky { key: "tight".into(), model: "claude-fable-5-1".into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 고정 계정의 해당 모델 한도가 소진되면 그때 옮긴다.
         let spent = candidate("tight", vec![bucket("7d", None, 78.0, DAY, now), bucket("fable", Some("fable"), 100.0, DAY, now)]);
-        assert_eq!(choose(&[spent, roomy.clone()], "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[spent, roomy.clone()], "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         // 고정이 끝난 대화는 새 대화처럼 여유 있는 계정을 고른다.
         stickies.get_mut("s").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         stickies.get_mut("s").unwrap().last_used = now;
         // 여유 있는 계정이 없으면 고정을 유지한다.
-        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[tight.clone()], "anthropic", "claude-fable-5-1", Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 배정에서 뺀 계정은 omp에서도 쓰지 않는다.
         let off = Candidate { enabled: false, ..roomy };
-        assert_eq!(choose(&[off], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), None);
+        assert_eq!(choose(&[off], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), None);
+    }
+
+    /// 쉰 지 5분(캐시 수명) 이상 된 대화만, 여유량 안쪽 구독 계정에서 여유 있는 다른 구독 계정으로 옮긴다.
+    #[test]
+    fn idle_conversation_moves_off_reserve_account_only_when_cache_is_cold_and_roomy_alternative_exists() {
+        let now = 1_000_000_000_000;
+        let model = "claude-opus-5-5";
+        let tight = candidate("tight", vec![bucket("7d", None, 95.0, 3 * DAY, now)]);
+        let roomy = candidate("roomy", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
+        let pool = [tight.clone(), roomy.clone()];
+        let sticky = |key: &str, idle: i64| {
+            let mut stickies = HashMap::new();
+            stickies.insert("s".to_owned(), Sticky { key: key.into(), model: model.into(), cwd: None, last_used: now - idle, requests: 5 });
+            stickies
+        };
+        // 5분 이상 쉬었고 여유 있는 대안이 있으면 새 선택(roomy)으로 옮긴다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", STICKY_MOVE_IDLE_MS), &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+        // 5분 미만이면 캐시가 따뜻하므로 머문다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", STICKY_MOVE_IDLE_MS - 1), &[], &[], 10.0, now), Some(0));
+        // 여유 있는 대안이 없으면(여유량 안쪽 계정뿐, 또는 대안이 소진·차단) 머문다.
+        assert_eq!(choose(&[tight.clone()], "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        let tight_two = candidate("tight2", vec![bucket("7d", None, 92.0, 3 * DAY, now)]);
+        assert_eq!(choose(&[tight.clone(), tight_two], "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        let blocks = [Block { key: "roomy".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &blocks, &[], 10.0, now), Some(0));
+        // 안전 여유량이 0이면 여유량 안쪽이라는 개념이 없으므로 옮기지 않는다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 0.0, now), Some(0));
+        // 여유 있는 계정에 붙은 대화는 오래 쉬어도 그대로다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("roomy", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+        // 리셋 전 사용 후보(소비 균형)는 여유량 안쪽이어도 옮기지 않는다.
+        let window = 48 * 3_600_000;
+        let rush = Candidate { balanced: true, use_before_reset_ms: window, ..candidate("near", vec![bucket("7d", None, 96.0, DAY * 2 / 3, now)]) };
+        let roomy_balanced = Candidate { balanced: true, use_before_reset_ms: window, ..roomy.clone() };
+        assert_eq!(choose(&[rush, roomy_balanced], "anthropic", model, Some("s"), true, &sticky("near", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        // 보조 요청(turn=false)은 옮기지 않고 고정 계정을 따른다. 같은 조건의 turn 요청은 옮긴다.
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), false, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+    }
+
+    #[test]
+    fn auth_required_message_mentions_claude_api_only_for_anthropic() {
+        let claude = auth_required_message("anthropic");
+        assert!(claude.contains("Claude API 전환 설정"));
+        let codex = auth_required_message("openai-codex");
+        assert!(codex.contains("openai-codex") && codex.contains("로그인을 확인해 주세요") && !codex.contains("Claude"));
     }
 
     /// 소비 균형의 "리셋 전 사용": 주간 96% 사용·리셋 임박 계정은 안전 여유량 안쪽이어도 새 대화를 먼저 받는다.
@@ -4022,69 +4469,69 @@ mod tests {
             let near_index = pool.iter().position(|candidate| candidate.key == "near").unwrap();
             let roomy_index = 1 - near_index;
             // 소비 균형: 남은 4%를 먼저 쓴다. 안전 여유량이 0이면 규칙이 필요 없고 기존 소비 균형 점수(여유 있는 계정)가 이긴다.
-            assert_eq!(choose(&pool, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(near_index));
-            assert_eq!(choose(&pool, "anthropic", model, None, &none, &[], &[], 0.0, now), Some(roomy_index));
+            assert_eq!(choose(&pool, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(near_index));
+            assert_eq!(choose(&pool, "anthropic", model, None, true, &none, &[], &[], 0.0, now), Some(roomy_index));
             // 스마트·소비 순서: `balanced:false`·창 0이면 기존 안전 여유량 규칙 그대로 roomy.
             let plain = pool.clone().map(|candidate| Candidate { balanced: false, use_before_reset_ms: 0, ..candidate });
-            assert_eq!(choose(&plain, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(roomy_index));
+            assert_eq!(choose(&plain, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(roomy_index));
             // 창이 0이면(= 이 규칙 꺼짐) `balanced`여도 안전 여유량을 지킨다.
             let off = pool.clone().map(|candidate| Candidate { use_before_reset_ms: 0, ..candidate });
-            assert_eq!(choose(&off, "anthropic", model, None, &none, &[], &[], 10.0, now), Some(roomy_index));
+            assert_eq!(choose(&off, "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(roomy_index));
         }
         // 리셋이 창(48시간) 밖이면 여유량을 지킨다. 창 안쪽 경계는 포함이다.
         let far = rush("near", vec![bucket("7d", None, 96.0, 6 * DAY, now)]);
-        assert_eq!(choose(&[far, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[far, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let edge = rush("near", vec![bucket("7d", None, 96.0, window, now)]);
-        assert_eq!(choose(&[edge, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[edge, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         let beyond = rush("near", vec![bucket("7d", None, 96.0, window + 1, now)]);
-        assert_eq!(choose(&[beyond, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[beyond, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         // 소진된 계정은 절대 고르지 않는다.
         let spent = rush("near", vec![bucket("7d", None, 100.0, DAY / 2, now)]);
-        assert_eq!(choose(&[spent.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[spent], "anthropic", model, None, &none, &[], &[], 10.0, now), None);
+        assert_eq!(choose(&[spent.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[spent], "anthropic", model, None, true, &none, &[], &[], 10.0, now), None);
         // 요청 모델의 전용 한도가 소진이면 공용 한도가 곧 리셋돼도 그 모델은 받지 않는다.
         let model_spent = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("fable", Some("fable"), 100.0, 2 * DAY, now)]);
-        assert_eq!(choose(&[model_spent.clone(), roomy.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[model_spent.clone(), roomy.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 10.0, now), Some(1));
         // 5시간 한도가 뜨겁거나(85%+) 안전 여유량 안쪽이면 이 규칙으로 앞서지 못한다. 덜 쓴 5시간 한도는 상관없다.
         let hot = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("5h", None, 90.0, DAY / 10, now)]);
-        assert_eq!(choose(&[hot, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[hot, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let warm = rush("near", vec![bucket("7d", None, 96.0, DAY / 2, now), bucket("5h", None, 60.0, DAY / 10, now)]);
-        assert_eq!(choose(&[warm, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[warm, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 차단·장애·배정에서 뺀 계정, 이미 시도한 계정은 후보가 아니다.
         let blocks = [block("near", None, now + 60_000, false, false)];
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, &none, &blocks, &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &blocks, &[], 10.0, now), Some(1));
         let down = Candidate { healthy: false, ..near.clone() };
-        assert_eq!(choose(&[down, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[down, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         let excluded = Candidate { enabled: false, ..near.clone() };
-        assert_eq!(choose(&[excluded, roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &["near".into()], 10.0, now), Some(1));
+        assert_eq!(choose(&[excluded, roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &["near".into()], 10.0, now), Some(1));
         // 리셋이 더 이른 계정이 먼저다. 등록 순서와 무관하다.
         let sooner = rush("sooner", vec![bucket("7d", None, 97.0, DAY / 4, now)]);
-        assert_eq!(choose(&[near.clone(), sooner.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[sooner.clone(), near.clone(), roomy.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), sooner.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[sooner.clone(), near.clone(), roomy.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 진행 중인 대화는 그대로다: roomy에 붙은 대화는 near가 리셋 임박이어도 옮기지 않고, near에 붙은 대화도 그대로 near다.
         let mut stickies = HashMap::new();
         stickies.insert("s".into(), Sticky { key: "roomy".into(), model: model.into(), cwd: None, last_used: now, requests: 4 });
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(1));
         stickies.get_mut("s").unwrap().key = "near".into();
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 고정이 끝난 대화는 새 대화처럼 규칙을 적용받는다.
         stickies.get_mut("s").unwrap().key = "roomy".into();
         stickies.get_mut("s").unwrap().last_used = now - STICKY_MS - 1;
-        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), &stickies, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), roomy.clone()], "anthropic", model, Some("s"), true, &stickies, &[], &[], 10.0, now), Some(0));
         // 공급자 수동 배정 계정은 새 대화에서 여전히 먼저다.
         let pinned = Candidate { pinned: true, ..roomy.clone() };
-        assert_eq!(choose(&[near.clone(), pinned], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[near.clone(), pinned], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
         // 구독 한도가 남은 계정이 있으면 유료 경로(추가 사용량·API 키)는 이 규칙으로 열리지 않는다.
         let paid = Candidate { paid_fallback: Some(900_000), ..near.clone() };
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
-        assert_eq!(choose(&[paid, roomy.clone(), api.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
-        assert_eq!(choose(&[near.clone(), api.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[paid, roomy.clone(), api.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), api.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         // 선제 API 후보가 일정보다 앞서 있어도 리셋 직전 구독 잔량이 먼저다. 규칙이 해당 없으면(창 밖) 기존대로 API가 받는다.
         let proactive = proactive_key(KEY_A, 1.2, 100.0);
-        assert_eq!(choose(&[near.clone(), proactive.clone()], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[near.clone(), proactive.clone()], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(0));
         let far = rush("near", vec![bucket("7d", None, 96.0, 6 * DAY, now)]);
-        assert_eq!(choose(&[far, proactive], "anthropic", model, None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[far, proactive], "anthropic", model, None, true, &none, &[], &[], 10.0, now), Some(1));
     }
 
     #[test]
@@ -4306,7 +4753,7 @@ mod tests {
     fn subject_scoped_grok_account_respects_exclusion_and_manual_pin() {
         let gateway = Gateway {
             provider: "xai-oauth".into(), identity: "account:subject-a".into(),
-            email: "account:subject-a".into(), org: String::new(), native_account: None, api_credit: false, native_port: 0,
+            email: "account:subject-a".into(), org: String::new(), native_account: None, api_credit: false, native_port: 0, hub: None,
             port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let account = Account {
@@ -4338,7 +4785,7 @@ mod tests {
     fn anthropic_gateway() -> Gateway {
         Gateway {
             provider: "anthropic".into(), identity: "person@example.test".into(), email: "person@example.test".into(), org: String::new(),
-            native_account: None, api_credit: false, native_port: 0, port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: None, api_credit: false, native_port: 0, hub: None, port: 0, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }
     }
 
@@ -4351,12 +4798,12 @@ mod tests {
         let rows = five_hour_rows(now, 30_000);
         let (buckets, _, _, _) = account_view(&gateway, &rows, None, &PaidPolicy::default(), now);
         assert!(buckets.iter().all(|bucket| !scheduler::short_window(bucket)), "{buckets:?}");
-        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 새 관측이 없는(공식 관측이 낡은) 계정의 5시간 한도는 그대로 남아 막는다.
         let rows = five_hour_rows(now, 2 * 3_600_000);
         let (buckets, _, _, _) = account_view(&gateway, &rows, None, &PaidPolicy::default(), now);
         assert!(buckets.iter().any(|bucket| scheduler::short_window(bucket)));
-        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", buckets)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 0.0, now), None);
         // 새 관측도 5시간 한도를 보고하면(다른 ID) 5시간 창은 여전히 있는 것이다.
         let mut rows = five_hour_rows(now, 30_000);
         rows[0].buckets.push(bucket("5h-official", None, 10.0, DAY / 10, now));
@@ -4373,14 +4820,14 @@ mod tests {
         let hot = candidate("max-hot", vec![bucket("5h", None, 88.0, DAY / 5, now), bucket("7d", None, 30.0, 3 * DAY, now)]);
         assert_eq!(primary_used(&weekly_only.buckets, "claude-opus-5-5"), 0.0);
         // 5시간 한도가 없다고 후보에서 빠지거나 미확인이 되지 않는다.
-        assert_eq!(choose(&[weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
         // 단기 압박이 없는 것으로 본다: 85% 넘게 쓴 5시간 한도 계정보다 먼저, 덜 쓴 계정보다도 앞선다.
-        assert_eq!(choose(&[hot.clone(), weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[calm, weekly_only.clone()], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[hot.clone(), weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[calm, weekly_only.clone()], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
         // 소비 균형 모드도 같다.
         let balanced = |candidate: Candidate| Candidate { balanced: true, use_before_reset_ms: 48 * 3_600_000, ..candidate };
-        assert_eq!(choose(&[balanced(hot), balanced(weekly_only.clone())], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(1));
-        assert_eq!(choose(&[balanced(weekly_only)], "anthropic", "claude-opus-5-5", None, &none, &[], &[], 10.0, now), Some(0));
+        assert_eq!(choose(&[balanced(hot), balanced(weekly_only.clone())], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(1));
+        assert_eq!(choose(&[balanced(weekly_only)], "anthropic", "claude-opus-5-5", None, true, &none, &[], &[], 10.0, now), Some(0));
     }
 
     // ───────────── 연결 예산·내부 broker listener (loopback, 임시 AAM_HOME, 실제 CLI 없음) ─────────────
@@ -4516,7 +4963,7 @@ mod tests {
         let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
         let mut gateway = Gateway {
             provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), email: String::new(), org: String::new(),
-            native_account: Some("acc-1".into()), api_credit: false, native_port: 49_321, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("acc-1".into()), api_credit: false, native_port: 49_321, hub: None, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let (url, token) = gateway_broker(&paths, &gateway).unwrap();
         assert_eq!(url, "http://127.0.0.1:49321/native/acc-1");
@@ -4526,6 +4973,409 @@ mod tests {
         gateway.native_port = 0;
         assert!(gateway_broker(&paths, &gateway).is_err());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    /// 응답 목록을 차례로 내는 가짜 허브. 받은 요청(머리+본문)을 돌려준다. 실제 허브처럼 127.0.0.1의 평문 HTTP다.
+    fn fake_hub(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            responses.into_iter().map(|response| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    if let Some(end) = head_end(&seen) {
+                        let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if seen.len() >= end + length {
+                            break;
+                        }
+                    }
+                    let read = stream.read(&mut chunk).unwrap();
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+                String::from_utf8(seen).unwrap()
+            }).collect()
+        });
+        (url, served)
+    }
+    /// 허브가 직접 만든 응답(`x-ojak-hub` 표시)과 Cloudflare가 대신 만든 응답(표시 없음).
+    fn hub_reply(status: &str, marked: bool, extra: &str, body: &str) -> String {
+        let marker = if marked { "x-ojak-hub: 1\r\n" } else { "" };
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{marker}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+    fn hub_client(url: &str) -> HubClient {
+        HubClient { url: url.into(), device_id: "ab12cd34".into(), token: "device-key".into(), access_id: "0a1b.access".into(), access_secret: "cfast_Secret9".into(), joined_at: Some(1) }
+    }
+    fn write_hub_client(home: &Path, url: &str) {
+        fs::write(home.join("hub-client.json"), json!({"version":1,"url":url,"deviceId":"ab12cd34","token":"device-key","accessClientId":"0a1b.access","accessClientSecret":"cfast_Secret9","joinedAt":1}).to_string()).unwrap();
+    }
+    fn hub_gateway(url: &str, account: &str, native_port: u16) -> Gateway {
+        Gateway {
+            provider: "anthropic".into(), identity: format!("email:{account}@example.test|org:o"), email: String::new(), org: String::new(),
+            native_account: None, api_credit: false, native_port,
+            hub: Some(HubBinding { url: url.into(), device_id: "ab12cd34".into(), account: account.into() }),
+            port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        }
+    }
+
+    /// 허브 계정 gateway는 허브가 아니라 이 서비스의 내부 listener를 broker로 받는다. 기기 키와 서비스 토큰은 gateway에 가지 않는다.
+    #[test]
+    fn hub_gateway_broker_is_the_local_relay_and_never_carries_hub_secrets() {
+        let home = std::env::temp_dir().join(format!("ojak-hub-broker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
+        write_hub_client(&home, "https://hub.example.com");
+        let mut gateway = hub_gateway("https://hub.example.com", "acc-9", 49_321);
+        let (url, token) = gateway_broker(&paths, &gateway).unwrap();
+        assert_eq!(url, "http://127.0.0.1:49321/hub/acc-9");
+        assert_eq!(token, read_secret(home.join("bridge-native.token")).unwrap());
+        assert!(token != "device-key" && token != "cfast_Secret9");
+        // 내부 포트가 아직 없으면 뜨지 않는다.
+        gateway.native_port = 0;
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        gateway.native_port = 49_321;
+        // 다른 허브나 다른 기기로 바뀐 뒤에는 예전 연결로 띄우지 않는다. 연결을 끊은 뒤에도 마찬가지다.
+        gateway.hub.as_mut().unwrap().device_id = "ffffffff".into();
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        gateway.hub.as_mut().unwrap().device_id = "ab12cd34".into();
+        fs::remove_file(home.join("hub-client.json")).unwrap();
+        assert!(gateway_broker(&paths, &gateway).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn hub_account_list_tells_revoked_from_cloudflare_denial_from_outage_and_never_reads_a_malformed_list_as_empty() {
+        let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", body)]);
+        let accounts = hub_accounts(&hub_client(&url)).ok().unwrap();
+        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), auth: "unknown".into() }]);
+        let request = served.join().unwrap().remove(0).to_ascii_lowercase();
+        assert!(request.starts_with("get /hub/v1/accounts http/1.1\r\n"), "{request}");
+        for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+            assert!(request.contains(header), "{header} 없음: {request}");
+        }
+
+        let outcome = |response: String| {
+            let (url, served) = fake_hub(vec![response]);
+            let result = hub_accounts(&hub_client(&url));
+            served.join().unwrap();
+            result
+        };
+        // 허브가 직접 낸 401만 폐기다.
+        assert!(matches!(outcome(hub_reply("401 Unauthorized", true, "", "{}")), Err(HubFailure::Unauthorized)));
+        // Cloudflare Access가 만든 거절과 로그인 리다이렉트, 그리고 허브가 Access 헤더가 없다고 거절한 것은 폐기가 아니다.
+        for response in [
+            hub_reply("401 Unauthorized", false, "", "{}"),
+            hub_reply("403 Forbidden", false, "", "<html>"),
+            hub_reply("302 Found", false, "Location: https://team.cloudflareaccess.com/login\r\n", ""),
+            hub_reply("403 Forbidden", true, "", r#"{"error":{"code":"HUB_ACCESS_REQUIRED"}}"#),
+        ] {
+            assert!(matches!(outcome(response.clone()), Err(HubFailure::AccessDenied)), "{response}");
+        }
+        for response in [
+            hub_reply("503 Service Unavailable", true, "", "{}"),
+            hub_reply("530 Origin Error", false, "", "error code: 1033"),
+            // 표시 없는 200은 허브가 아닌 다른 서버다.
+            hub_reply("200 OK", false, "", body),
+            hub_reply("200 OK", true, "", "{}"),
+            hub_reply("200 OK", true, "", r#"{"accounts":[{"id":"../x","provider":"anthropic","identityKey":"i"}]}"#),
+        ] {
+            assert!(matches!(outcome(response.clone()), Err(HubFailure::Unreachable)), "{response}");
+        }
+        // 아무도 듣지 않는 주소도 일시 장애다.
+        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        assert!(matches!(hub_accounts(&hub_client(&format!("http://{free}"))), Err(HubFailure::Unreachable)));
+    }
+
+    #[test]
+    fn hub_approvals_and_approve_forward_to_the_hub_and_map_its_answers() {
+        let home = std::env::temp_dir().join(format!("ojak-hub-approve-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths { socket: home.join("service.sock"), database: home.join("state.db"), profiles: home.join("profiles"), home: home.clone() };
+        // 허브에 붙어 있지 않으면 어디에도 묻지 않는다.
+        assert_eq!(hub_approvals_rpc(&paths).unwrap_err().code, "HUB_NOT_JOINED");
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap_err().code, "HUB_NOT_JOINED");
+
+        let list = r#"{"claims":[{"name":"새 맥북","createdAt":10,"expiresAt":20}]}"#;
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", list), hub_reply("200 OK", true, "", r#"{"name":"새 맥북"}"#)]);
+        write_hub_client(&home, &url);
+        assert_eq!(hub_approvals_rpc(&paths).unwrap(), json!({"claims":[{"name":"새 맥북","createdAt":10,"expiresAt":20}]}));
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap(), json!({"name":"새 맥북"}));
+        let requests: Vec<String> = served.join().unwrap().into_iter().map(|request| request.to_ascii_lowercase()).collect();
+        assert!(requests[0].starts_with("get /hub/v1/approvals http/1.1\r\n"), "{}", requests[0]);
+        assert!(requests[1].starts_with("post /hub/v1/approvals http/1.1\r\n") && requests[1].ends_with(r#"{"code":"123456"}"#), "{}", requests[1]);
+        for request in &requests {
+            for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+                assert!(request.contains(header), "{header} 없음: {request}");
+            }
+        }
+
+        let code_of = |response: String| {
+            let (url, served) = fake_hub(vec![response]);
+            write_hub_client(&home, &url);
+            let result = hub_approve_rpc(&paths, "123456");
+            served.join().unwrap();
+            result.unwrap_err().code
+        };
+        assert_eq!(code_of(hub_reply("404 Not Found", true, "", r#"{"error":{"code":"HUB_CLAIM_NOT_FOUND","message":"x"}}"#)), "HUB_CLAIM_NOT_FOUND");
+        assert_eq!(code_of(hub_reply("429 Too Many Requests", true, "", r#"{"error":{"code":"HUB_CLAIM_LOCKED","message":"x"}}"#)), "HUB_CLAIM_LOCKED");
+        assert_eq!(code_of(hub_reply("401 Unauthorized", true, "", r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED"}}"#)), "HUB_DEVICE_UNAUTHORIZED");
+        // Cloudflare Access가 만든 거절은 폐기가 아니라 Access 거절이다.
+        assert_eq!(code_of(hub_reply("403 Forbidden", false, "", "<html>")), "HUB_ACCESS_DENIED");
+        assert_eq!(code_of(hub_reply("302 Found", false, "Location: https://team.cloudflareaccess.com/login\r\n", "")), "HUB_ACCESS_DENIED");
+        assert_eq!(code_of(hub_reply("403 Forbidden", true, "", r#"{"error":{"code":"HUB_ACCESS_REQUIRED"}}"#)), "HUB_ACCESS_DENIED");
+        // 표시 없는 200과 Cloudflare 5xx는 닿지 못한 것으로 본다. 형식이 틀린 200은 응답 오류다.
+        assert_eq!(code_of(hub_reply("200 OK", false, "", r#"{"name":"x"}"#)), "HUB_UNREACHABLE");
+        assert_eq!(code_of(hub_reply("530 Origin Error", false, "", "error code: 1033")), "HUB_UNREACHABLE");
+        assert_eq!(code_of(hub_reply("200 OK", true, "", r#"{"name":1}"#)), "HUB_RESPONSE_INVALID");
+        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        write_hub_client(&home, &format!("http://{free}"));
+        assert_eq!(hub_approve_rpc(&paths, "123456").unwrap_err().code, "HUB_UNREACHABLE");
+        // 6자리 숫자가 아닌 코드는 허브에 보내지 않는다.
+        assert_eq!(hub_approve_rpc(&paths, "12345").unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+        assert_eq!(hub_approve_rpc(&paths, "12345a").unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// gateway → 내부 listener(`/hub/<계정>`) → 허브. 내부 토큰으로만 들어오고, 허브로는 기기 키와 서비스 토큰이 붙어 한 번만 나간다.
+    #[test]
+    fn hub_relay_adds_the_device_and_access_credentials_and_hides_cloudflare_failures_from_the_gateway() {
+        let h = harness(Duration::from_secs(5));
+        let snapshot = r#"{"generation":3,"credentials":[]}"#;
+        let (url, served) = fake_hub(vec![
+            hub_reply("200 OK", true, "ETag: \"3\"\r\n", snapshot),
+            hub_reply("401 Unauthorized", true, "", r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED"}}"#),
+            hub_reply("403 Forbidden", false, "", "<html>access denied</html>"),
+        ]);
+        write_hub_client(&h.home, &url);
+        h.bridge.state().gateways.push(hub_gateway(&url, "acc-9", h.native.port()));
+        // 실제 sync는 허브 gateway 수를 내부 long-poll 예약에 더한다.
+        h.bridge.admission.set_native_profiles(1);
+
+        // 내부 토큰이 없거나 공개 토큰이면 허브에 닿기 전에 거절한다. 모르는 계정도 마찬가지다.
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", None).starts_with("HTTP/1.1 401 "));
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.public_token)).starts_with("HTTP/1.1 401 "));
+        assert!(get(h.native, "/hub/acc-other/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 404 "));
+        // 공개 listener에는 이 경로가 없다. 내부 토큰을 들고 와도 허브로 넘기지 않는다.
+        assert!(get(h.public, "/hub/acc-9/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 401 "));
+
+        // long-poll: 쿼리를 뺀 짧은 요청 한 번으로 바뀌어 나가고 응답은 그대로 돌아온다.
+        let response = exchange(h.native, &format!(
+            "GET /hub/acc-9/v1/snapshot?wait=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nIf-None-Match: \"2\"\r\nOMP-Auth-Broker-Capabilities: codex-meter-block-scopes\r\nConnection: close\r\n\r\n", h.native_token));
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("ETag: \"3\"\r\n") && response.ends_with(snapshot), "{response}");
+        // 허브가 직접 낸 거절은 그대로 전한다(폐기).
+        let body = r#"{"providerKey":"anthropic"}"#;
+        let refused = post(h.native, "/hub/acc-9/v1/credential/1/refresh", &h.native_token, body);
+        assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
+        // Cloudflare가 만든 403은 "로그인이 거절됐다"가 아니라 일시 장애로 전한다.
+        let hidden = get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.native_token));
+        assert!(hidden.starts_with("HTTP/1.1 503 ") && !hidden.contains("access denied"), "{hidden}");
+
+        let requests = served.join().unwrap();
+        assert!(requests[0].starts_with("GET /hub/v1/native/acc-9/v1/snapshot HTTP/1.1\r\n"), "{}", requests[0]);
+        assert!(requests[1].starts_with("POST /hub/v1/native/acc-9/v1/credential/1/refresh HTTP/1.1\r\n") && requests[1].ends_with(body), "{}", requests[1]);
+        for request in &requests {
+            let lower = request.to_ascii_lowercase();
+            for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
+                assert!(lower.contains(header), "{header} 없음: {request}");
+            }
+            assert!(!request.contains(&h.native_token), "내부 listener 토큰이 허브로 나갔어요");
+            assert!(!lower.contains("x-ojak-admission"), "gateway의 다른 헤더가 허브로 나갔어요");
+        }
+        let lower = requests[0].to_ascii_lowercase();
+        assert!(lower.contains("if-none-match: \"2\"\r\n") && lower.contains("omp-auth-broker-capabilities: codex-meter-block-scopes\r\n"), "{}", requests[0]);
+
+        // 허브 연결을 끊으면 떠 있는 gateway가 물어도 넘기지 않는다.
+        fs::remove_file(h.home.join("hub-client.json")).unwrap();
+        assert!(get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 404 "));
+    }
+
+    #[test]
+    fn hub_gateways_survive_only_while_the_hub_binding_is_unchanged_and_never_shadow_a_local_login() {
+        let make = |identity: &str, account: &str| Gateway { identity: identity.into(), ..hub_gateway("https://hub.example.com", account, 5000) };
+        let hub = |account: &str, device: &str| Origin::Hub(HubBinding { url: "https://hub.example.com".into(), device_id: device.into(), account: account.into() });
+        let mut gateways = vec![make("same", "h1"), make("rejoined", "h2"), make("local-now", "h3"), make("gone", "h4")];
+        let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
+        desired.insert(("anthropic".into(), "same".into()), hub("h1", "ab12cd34"));
+        // 다시 등록해 기기 ID가 바뀌면 예전 연결로 뜬 gateway는 내린다.
+        desired.insert(("anthropic".into(), "rejoined".into()), hub("h2", "ffffffff"));
+        // 같은 계정에 이 기기 로그인이 생기면 그쪽이 이긴다.
+        desired.insert(("anthropic".into(), "local-now".into()), Origin::Native("n1".into()));
+        retain_gateways(&mut gateways, &desired, 5000);
+        assert_eq!(gateways.iter().map(|gateway| gateway.identity.as_str()).collect::<Vec<_>>(), ["same"]);
+        // `entry().or_insert_with`가 sync에서 쓰는 우선순위다: 이미 있는 원천을 허브가 덮지 않는다.
+        desired.entry(("anthropic".into(), "local-now".into())).or_insert_with(|| hub("h3", "ab12cd34"));
+        assert!(desired[&("anthropic".to_owned(), "local-now".to_owned())] == Origin::Native("n1".into()));
+        // 허브 gateway도 내부 listener를 broker로 쓰므로, 내부 포트가 바뀌면 다시 띄운다.
+        retain_gateways(&mut gateways, &desired, 5001);
+        assert!(gateways.is_empty());
+    }
+
+    /// 기기에는 허브 계정의 계정 행(사용량 관측)이 없다. 그래도 꺼진 계정이나 소진된 계정으로 보지 않고 고른다.
+    #[test]
+    fn hub_gateway_without_a_local_account_row_is_selectable() {
+        let gateway = Gateway { email: "hub@example.test".into(), org: "o".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
+        let (buckets, enabled, pinned, paid) = account_view(&gateway, &[], None, &PaidPolicy::default(), 1);
+        assert!(buckets.is_empty() && enabled && !pinned && paid.is_none());
+        let pool = [candidate(&gateway.key(), buckets)];
+        assert_eq!(choose(&pool, "anthropic", "claude-sonnet-5-5", Some("s"), true, &HashMap::new(), &[], &[], 10.0, 1), Some(0));
+        assert!(!missing_claude_gateway(&[], std::slice::from_ref(&gateway)));
+    }
+
+    const HUB_ACCOUNT: &str = r#"{"id":"acc-9","provider":"anthropic","identityKey":"email:acc-9@example.test|org:o","accountKey":"000000000000"}"#;
+
+    /// 허브에서 계정을 받는 sync 한 번: (desired, 허브에 닿았는지, 실패 문구).
+    fn sync_hub_once(h: &Harness) -> (BTreeMap<(String, String), Origin>, bool, Vec<String>) {
+        let (mut desired, mut failures) = (BTreeMap::new(), Vec::new());
+        let reached = h.bridge.sync_hub(&mut desired, &mut failures);
+        (desired, reached, failures)
+    }
+
+    /// 허브 조회 결과마다 `hub.status`의 state가 바뀌고, 닿지 못해도 마지막으로 받은 계정 목록은 남는다. 폐기되면 목록을 내린다.
+    #[test]
+    fn hub_status_reports_each_probe_outcome_and_keeps_the_last_accounts_unless_the_device_is_rejected() {
+        let h = harness(Duration::from_secs(5));
+        // 연결이 없으면 role만 none이다. 허브 기기 여부(host)는 hub.json이 정한다.
+        let none = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((none["role"].as_str(), none["state"].as_str(), none["host"].as_bool(), none["url"].is_null()), (Some("none"), Some("inactive"), Some(false), true));
+        fs::write(h.home.join("hub.json"), "{}").unwrap();
+        assert_eq!(hub_status(None, &h.bridge.paths)["host"], true);
+        fs::remove_file(h.home.join("hub.json")).unwrap();
+
+        let body = format!(r#"{{"accounts":[{}]}}"#, HUB_ACCOUNT.replace("}", r#","auth":"failing"}"#));
+        let (url, served) = fake_hub(vec![
+            hub_reply("200 OK", true, "", &body),
+            hub_reply("503 Service Unavailable", true, "", "{}"),
+            hub_reply("403 Forbidden", false, "", "<html>"),
+            hub_reply("200 OK", true, "", &body),
+            hub_reply("401 Unauthorized", true, "", "{}"),
+        ]);
+        write_hub_client(&h.home, &url);
+        // 브릿지가 없으면 조회하지 않으므로 role은 파일로 판정하고 state는 inactive다.
+        let inactive = hub_status(None, &h.bridge.paths);
+        assert_eq!((inactive["role"].as_str(), inactive["state"].as_str(), inactive["deviceId"].as_str(), inactive["joinedAt"].as_i64()), (Some("device"), Some("inactive"), Some("ab12cd34"), Some(1)));
+        // 등록했지만 아직 조회 전.
+        let pending = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((pending["state"].as_str(), pending["checkedAt"].is_null(), pending["accounts"].as_array().map(Vec::len)), (Some("pending"), true, Some(0)));
+
+        let (_, reached, failures) = sync_hub_once(&h);
+        assert!(reached && failures.is_empty());
+        let status = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((status["state"].as_str(), status["failingSince"].is_null(), status["checkedAt"].is_i64()), (Some("ok"), true, true));
+        assert_eq!(status["accounts"][0], json!({"accountKey": account_key("email:acc-9@example.test|org:o"), "provider": "anthropic", "email": "acc-9@example.test", "auth": "failing", "enabled": true, "local": false, "running": false}));
+
+        // 닿지 못함: 받아 둔 목록 유지, 실패가 시작된 시각 기록.
+        let (desired, reached, failures) = sync_hub_once(&h);
+        assert!(!reached && failures.len() == 1 && desired.len() == 1);
+        let outage = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!(outage["state"], "unreachable");
+        let since = outage["failingSince"].as_i64().expect("failingSince");
+        assert_eq!(outage["accounts"].as_array().map(Vec::len), Some(1));
+        // Access 거절도 목록 유지. 실패가 이어진 시각은 그대로다.
+        std::thread::sleep(Duration::from_millis(5));
+        let (desired, ..) = sync_hub_once(&h);
+        assert_eq!(desired.len(), 1);
+        let denied = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((denied["state"].as_str(), denied["failingSince"].as_i64()), (Some("access-denied"), Some(since)));
+        assert_eq!(denied["accounts"].as_array().map(Vec::len), Some(1));
+        // 성공하면 failingSince가 비워진다.
+        sync_hub_once(&h);
+        assert!(hub_status(Some(&h.bridge), &h.bridge.paths)["failingSince"].is_null());
+        // 허브가 이 기기를 거절하면 허브 계정을 내린다.
+        let (desired, reached, failures) = sync_hub_once(&h);
+        assert!(!reached && desired.is_empty() && failures[0].starts_with("HUB_DEVICE_UNAUTHORIZED"));
+        let rejected = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!((rejected["state"].as_str(), rejected["accounts"].as_array().map(Vec::len)), (Some("unauthorized"), Some(0)));
+        served.join().unwrap();
+
+        // 같은 (공급자, identity)의 로그인이 이 기기에 있으면 local이다. 허브 gateway가 떠 있지 않으면 running도 아니다.
+        h.bridge.state().hub_known = Some((hub_client(&url), vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:acc-9@example.test|org:o".into(), auth: "ok".into() }, HubAccount { id: "acc-x".into(), provider: "google-antigravity-unlisted".into(), identity: "x".into(), auth: "ok".into() }]));
+        h.bridge.state().gateways.push(Gateway { hub: None, native_account: Some("n1".into()), ..hub_gateway(&url, "acc-9", 5000) });
+        let local = hub_status(Some(&h.bridge), &h.bridge.paths);
+        assert_eq!(local["accounts"].as_array().map(Vec::len), Some(1), "ALIASES에 없는 공급자는 목록에서 뺀다");
+        assert_eq!((local["accounts"][0]["local"].as_bool(), local["accounts"][0]["running"].as_bool()), (Some(true), Some(false)));
+        // 연결 파일이 없어지면 조회 기록도 지운다.
+        fs::remove_file(h.home.join("hub-client.json")).unwrap();
+        sync_hub_once(&h);
+        assert!(h.bridge.state().hub_probe.is_none() && h.bridge.state().hub_known.is_none());
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["role"], "none");
+    }
+
+    /// 끈 계정은 desired에 들어가지 않아 gateway가 생기지 않고, 다시 켜면 생긴다. 끄는 순간 떠 있는 허브 gateway는 내린다.
+    #[test]
+    fn a_disabled_hub_account_gets_no_gateway_and_comes_back_when_enabled_again() {
+        let h = harness(Duration::from_secs(5));
+        let body = format!(r#"{{"accounts":[{HUB_ACCOUNT}]}}"#);
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &body), hub_reply("200 OK", true, "", &body), hub_reply("200 OK", true, "", &body)]);
+        write_hub_client(&h.home, &url);
+        let key = account_key("email:acc-9@example.test|org:o");
+        let set = |key: &str, enabled: bool| hub_set_account_enabled(Some(&h.bridge), &h.bridge.paths, HubSetAccountEnabled { account_key: key.into(), enabled });
+        // 허브가 알려 준 적 없는 계정은 켜고 끌 수 없다.
+        assert_eq!(set(&key, false).unwrap_err().code, "HUB_ACCOUNT_UNKNOWN");
+        let (desired, ..) = sync_hub_once(&h);
+        assert_eq!(desired.len(), 1);
+        assert_eq!(set("ffffffffffff", false).unwrap_err().code, "HUB_ACCOUNT_UNKNOWN");
+
+        // 떠 있던 허브 gateway는 끄는 즉시 내려가고, 다른 계정의 gateway는 그대로다.
+        let identity = "email:acc-9@example.test|org:o";
+        h.bridge.state().gateways.push(Gateway { identity: identity.into(), ..hub_gateway(&url, "acc-9", h.native.port()) });
+        h.bridge.state().gateways.push(Gateway { identity: "email:other@example.test|org:o".into(), port: 4102, ..hub_gateway(&url, "acc-8", h.native.port()) });
+        let status = set(&key, false).unwrap();
+        assert_eq!(status["accounts"][0]["enabled"], false);
+        assert_eq!(h.bridge.state().gateways.iter().map(|gateway| gateway.identity.as_str()).collect::<Vec<_>>(), ["email:other@example.test|org:o"]);
+        assert_eq!(h.bridge.hub_disabled().into_iter().collect::<Vec<_>>(), [key.clone()]);
+        // 같은 값을 다시 꺼도 목록에 한 번만 있다. 허브 목록에서는 그대로 보이고 desired에는 없다.
+        set(&key, false).unwrap();
+        assert_eq!(h.bridge.hub_disabled().len(), 1);
+        let (desired, reached, _) = sync_hub_once(&h);
+        assert!(reached && desired.is_empty(), "끈 계정은 gateway를 만들지 않아요");
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["accounts"][0]["enabled"], false);
+
+        // 다시 켜면 바로 다음 sync가 돌고, desired에 돌아온다.
+        h.bridge.state().synced_at = now_ms();
+        let status = set(&key, true).unwrap();
+        assert_eq!(status["accounts"][0]["enabled"], true);
+        assert_eq!(h.bridge.state().synced_at, 0);
+        let (desired, ..) = sync_hub_once(&h);
+        let origin = desired.get(&("anthropic".to_owned(), identity.to_owned())).expect("다시 켠 계정");
+        assert!(matches!(origin, Origin::Hub(binding) if binding.account == "acc-9"));
+        assert!(h.bridge.hub_disabled().is_empty());
+        served.join().unwrap();
+    }
+
+    /// `auth`가 없는 예전 허브 응답도 읽고, 모르는 값은 unknown이다. auth가 바뀌어도 gateway의 연결 정보는 같아 다시 띄우지 않는다.
+    #[test]
+    fn hub_account_auth_defaults_to_unknown_and_never_restarts_a_gateway() {
+        let rows = |auth: &str| format!(r#"{{"accounts":[{{"id":"a1","provider":"anthropic","identityKey":"i1"{auth}}},{{"id":"a2","provider":"openai-codex","identityKey":"i2","auth":"ok"}},{{"id":"a3","provider":"anthropic","identityKey":"i3","auth":"expired"}},{{"id":"a4","provider":"anthropic","identityKey":"i4","auth":7}}]}}"#);
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &rows("")), hub_reply("200 OK", true, "", &rows(r#","auth":"failing""#))]);
+        let first = hub_accounts(&hub_client(&url)).ok().unwrap();
+        let second = hub_accounts(&hub_client(&url)).ok().unwrap();
+        served.join().unwrap();
+        assert_eq!(first.iter().map(|account| account.auth.as_str()).collect::<Vec<_>>(), ["unknown", "ok", "unknown", "unknown"]);
+        assert_eq!(second[0].auth, "failing");
+
+        let binding = |account: &HubAccount| Origin::Hub(HubBinding { url: url.clone(), device_id: "ab12cd34".into(), account: account.id.clone() });
+        let mut gateways = vec![Gateway { identity: "i1".into(), ..hub_gateway(&url, "a1", 5000) }];
+        let desired: BTreeMap<(String, String), Origin> = [(("anthropic".to_owned(), "i1".to_owned()), binding(&second[0]))].into();
+        retain_gateways(&mut gateways, &desired, 5000);
+        assert_eq!(gateways.len(), 1, "auth만 바뀌면 gateway를 내리지 않아요");
+        assert!(first[0] != second[0] && binding(&first[0]) == binding(&second[0]));
+    }
+
+    /// 허브에 내주는 목록(`hub.accounts`)에 화면용 이메일과 로그인 상태가 붙는다.
+    #[test]
+    fn hub_accounts_listing_carries_the_display_email_and_the_auth_state() {
+        let h = harness(Duration::from_secs(5));
+        register_native(&h, "n1");
+        let listing = hub_accounts_or_empty(Some(&h.bridge));
+        let row = &listing["accounts"][0];
+        assert_eq!((row["id"].as_str(), row["email"].as_str(), row["auth"].as_str()), (Some("n1"), Some("native@example.test"), Some("unknown")));
+        assert_eq!(row["accountKey"], account_key("email:native@example.test|org:org-a"));
+        assert!(row.get("token").is_none());
     }
 
     /// omp 교체 뒤 gateway 재시작: 모델 요청이 진행 중이면 gateway를 건드리지 않고 거절한다. 없으면 멈추고,
@@ -4726,7 +5576,7 @@ mod tests {
         }
         let make = |provider: &str, identity: &str, native: Option<&str>, port: u16| Gateway {
             provider: provider.into(), identity: identity.into(), email: String::new(), org: String::new(),
-            native_account: native.map(str::to_owned), api_credit: false, native_port: port, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: native.map(str::to_owned), api_credit: false, native_port: port, hub: None, port: 4101, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         };
         let mut gateways = vec![
             make("anthropic", "email:a|org:a", Some("a"), 5000),
@@ -4734,11 +5584,11 @@ mod tests {
             make("openai-codex", "email:c|org:c", Some("c"), 4999),
             make("anthropic", "email:d|org:d", None, 0),
         ];
-        let mut desired: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
         // a: 일시 오류로 유지, b: 명시 차단이라 desired에서 빠짐, c: 내부 포트가 바뀜, d: broker 계정.
-        desired.insert(("anthropic".into(), "email:a|org:a".into()), Some("a".into()));
-        desired.insert(("openai-codex".into(), "email:c|org:c".into()), Some("c".into()));
-        desired.insert(("anthropic".into(), "email:d|org:d".into()), None);
+        desired.insert(("anthropic".into(), "email:a|org:a".into()), Origin::Native("a".into()));
+        desired.insert(("openai-codex".into(), "email:c|org:c".into()), Origin::Native("c".into()));
+        desired.insert(("anthropic".into(), "email:d|org:d".into()), Origin::Broker);
         retain_gateways(&mut gateways, &desired, 5000);
         let kept: Vec<&str> = gateways.iter().map(|gateway| gateway.identity.as_str()).collect();
         assert_eq!(kept, ["email:a|org:a", "email:d|org:d"]);
@@ -4829,7 +5679,7 @@ mod tests {
         };
         h.bridge.state().gateways.push(Gateway {
             provider: "anthropic".into(), identity: format!("email:synthetic-{port}@example.test|org:o"), email: format!("synthetic-{port}@example.test"),
-            org: "o".into(), native_account: None, api_credit: false, native_port: 0, port, child: Some(child), spawned_at: 0, unhealthy_until: 0, models: None,
+            org: "o".into(), native_account: None, api_credit: false, native_port: 0, hub: None, port, child: Some(child), spawned_at: 0, unhealthy_until: 0, models: None,
         });
         Synthetic { release, held, served }
     }
@@ -4871,7 +5721,7 @@ mod tests {
             let gateway = |name: &str| Gateway {
                 provider: "anthropic".into(), identity: format!("email:{name}@example.test|org:o"),
                 email: format!("{name}@example.test"), org: "o".into(), native_account: None,
-                api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let first = gateway("first");
             let second = gateway("second");
@@ -4936,14 +5786,14 @@ mod tests {
             }
             let gateway = Gateway {
                 provider: "anthropic".into(), identity: "email:recovery@example.test|org:o".into(), email: "recovery@example.test".into(), org: "o".into(),
-                native_account: Some(subscription.id.clone()), api_credit: false, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(subscription.id.clone()), api_credit: false, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let sub_key = gateway.key();
             let sub_served = scripted_gateway(&h, gateway, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"subscription-recovered\"}]}}\n\n");
             let api_served = scripted_gateway(&h, Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
                 email: String::new(), org: String::new(), native_account: Some("api-recovery".into()), api_credit: true,
-                native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             }, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"api-recovery-answer\"}],\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}}\n\n");
             let scope = quota_response_scope("anthropic", model, &subscription.buckets, now, FRESH);
             assert_eq!(scope.as_deref(), if basis == "shared" { None } else { Some("sonnet") });
@@ -4999,7 +5849,7 @@ mod tests {
         let served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
             email: String::new(), org: String::new(), native_account: Some("api-only".into()), api_credit: true,
-            native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"api-answer\"}],\"usage\":{\"input\":10,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":11}}}\n\n");
         let body = json!({"modelId":"claude-sonnet-5-5","options":{"model":{"id":"claude-sonnet-5-5","provider":"anthropic"}}}).to_string();
         let request = format!("POST /v1/pi/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Ojak-Admission: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", h.public_token, body.len());
@@ -5075,13 +5925,13 @@ mod tests {
                 crate::store::save_account(&h.bridge.service.lock().unwrap().connection, &account).unwrap();
                 served_subscriptions.push(scripted_gateway(&h, Gateway {
                     provider: "anthropic".into(), identity: format!("email:{name}@example.test|org:o"), email: format!("{name}@example.test"), org: "o".into(),
-                    native_account: Some(name.into()), api_credit: false, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                    native_account: Some(name.into()), api_credit: false, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
                 }, response.clone()));
             }
             let served_api = scripted_gateway(&h, Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key),
                 email: String::new(), org: String::new(), native_account: Some("api".into()), api_credit: true,
-                native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             }, format!("{head}data: {{\"type\":\"done\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"paid-sonnet\"}}],\"usage\":{{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}}}}}\n\n"));
             {
                 let store = h.bridge.service.lock().unwrap();
@@ -5130,11 +5980,11 @@ mod tests {
         const API: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"start\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":1000000,\"output\":100000,\"cacheRead\":2000000,\"cacheWrite\":0,\"totalTokens\":3100000,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: [DONE]\n\n";
         let sub_served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: "email:sub@example.test|org:o".into(), email: "sub@example.test".into(), org: "o".into(),
-            native_account: None, api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: None, api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, SUB);
         let api_served = scripted_gateway(&h, Gateway {
             provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key), email: String::new(), org: String::new(),
-            native_account: Some("api-e".into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("api-e".into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         }, API);
         let request = |session: &str| {
             let body = json!({"modelId": OPUS, "options": {"model": {"id": OPUS, "provider": "anthropic"}, "sessionId": session}}).to_string();
@@ -5168,6 +6018,15 @@ mod tests {
     fn stream_request(token: &str, session: usize) -> String {
         let body = json!({"modelId": "anthropic/claude-test", "options": {"model": {"id": "claude-test", "provider": "anthropic"}, "sessionId": format!("s-{session}")}}).to_string();
         format!("POST /v1/pi/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Ojak-Admission: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn cwd_header_decodes_only_well_formed_utf8_escapes() {
+        assert_eq!(percent_decoded("%2FUsers%2Fme%2F%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8%20a").as_deref(), Some("/Users/me/프로젝트 a"));
+        assert_eq!(percent_decoded("plain").as_deref(), Some("plain"));
+        for broken in ["%", "%2", "%zz", "%ff"] {
+            assert_eq!(percent_decoded(broken), None, "{broken}");
+        }
     }
 
     #[test]
@@ -5600,18 +6459,18 @@ mod tests {
         let roomy = candidate("sub", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
         for pool in [vec![api.clone(), roomy.clone()], vec![roomy.clone(), api.clone()]] {
             let sub = pool.iter().position(|candidate| !candidate.api_credit).unwrap();
-            assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(sub));
-            assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 20.0, now), Some(sub));
+            assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(sub));
+            assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 20.0, now), Some(sub));
         }
         // 안전 여유량 안쪽(90% 사용)뿐인 구독도 키보다 먼저다.
         let reserve_only = candidate("sub", vec![bucket("7d", None, 90.0, 5 * DAY, now)]);
         let pool = [api.clone(), reserve_only];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 20.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 20.0, now), Some(1));
         // 버킷이 비어 있는(관측 없는) 구독도 일반 후보다.
         let unknown = candidate("sub", Vec::new());
-        assert_eq!(choose(&[api.clone(), unknown], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[api.clone(), unknown], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // Claude API 옵트인이 있으면 구독이 없어도 API 전용으로 쓸 수 있다.
-        assert_eq!(choose(&[api], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[api], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
 
@@ -5625,18 +6484,18 @@ mod tests {
         let claude = api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH));
         // 구독이 남아 있으면 OpenAI 키는 고르지 않는다.
         let roomy = candidate("openai-codex|sub", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[openai.clone(), roomy.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[openai.clone(), roomy.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 모든 Codex 구독이 신선한 관측으로 소진되면 OpenAI 키가 받는다.
         let spent_sub = candidate("openai-codex|sub", vec![bucket("7d", None, 100.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
         // Claude 키는 Codex 요청에 쓰지 않는다.
-        assert_eq!(choose(&[spent_sub.clone(), claude.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_sub.clone(), claude.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), None);
         // OpenAI 키는 Claude 요청에 쓰지 않는다.
         let spent_claude = candidate("anthropic|sub", vec![bucket("7d", None, 100.0, 5 * DAY, now)]);
-        assert_eq!(choose(&[spent_claude, openai.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_claude, openai.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 단가를 모르는 모델은 쓰지 않는다. 일부 구독만 소진이면 기다린다.
-        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", "gpt-9-unknown", None, &none, &[], &[], 0.0, now), None);
-        assert_eq!(choose(&[spent_sub, roomy, openai], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub.clone(), openai.clone()], "openai-codex", "gpt-9-unknown", None, true, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent_sub, roomy, openai], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -5658,12 +6517,12 @@ mod tests {
         let heavy = Candidate { api_used: 120.0, ..api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH)) };
         let light = Candidate { api_used: 5.0, ..api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH)) };
         let pool = [spent("sub", now), heavy.clone(), light.clone()];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         let swapped = [spent("sub", now), light, heavy];
-        assert_eq!(choose(&swapped, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&swapped, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         let mut stuck = HashMap::new();
         stuck.insert("s".to_owned(), Sticky { key: "anthropic|apikey:aaaaaaaaaaaa".into(), model: OPUS.into(), cwd: None, last_used: now, requests: 3 });
-        assert_eq!(choose(&swapped, "anthropic", OPUS, Some("s"), &stuck, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&swapped, "anthropic", OPUS, Some("s"), true, &stuck, &[], &[], 0.0, now), Some(2));
     }
 
     fn balanced(candidate: Candidate) -> Candidate {
@@ -5688,23 +6547,23 @@ mod tests {
         let busy = balanced(candidate("sub", vec![bucket("7d", None, 10.0, DAY, now)]));
         let api = proactive_key(KEY_A, 1.2, 100.0);
         // 구독이 일정보다 적게 남았고 API가 일정보다 덜 썼으면 API가 새 대화를 받는다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 구독이 더 많이 남아 있으면(리셋이 임박한 90% 잔여) 구독이 먼저다.
-        assert_eq!(choose(&[busy.clone(), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[busy.clone(), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 같은 입력이라도 소비 균형이 아니거나(모드), 키의 선제 사용이 닫혀 있으면(허용 기간 아님·미확인·월 상한 등) 구독만 쓴다.
         let off_mode = Candidate { balanced: false, ..slow.clone() };
         let api_off_mode = Candidate { balanced: false, ..api.clone() };
-        assert_eq!(choose(&[off_mode, api_off_mode], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[off_mode, api_off_mode], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         let closed = Candidate { proactive: None, ..api.clone() };
-        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // API가 일정보다 느리게 쓰이는 경우(pace < 1)는 쓰지 않는다.
         let behind = proactive_key(KEY_A, 0.9, 100.0);
-        assert_eq!(choose(&[slow.clone(), behind], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), behind], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 단가를 모르는 모델은 미확인 사용이 되므로 선제 사용을 하지 않는다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", "mystery-model-9", None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", "mystery-model-9", None, true, &none, &[], &[], 0.0, now), Some(0));
         // 구독 후보에 한도 관측이 없으면 비교할 수 없어 API로 넘기지 않는다.
         let unknown = balanced(candidate("sub", Vec::new()));
-        assert_eq!(choose(&[unknown, api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[unknown, api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     /// OpenAI 풀의 키도 일정보다 덜 썼으면 새 Codex 대화를 구독보다 먼저 받는다. 선제 사용에서도 공급자는 섞이지 않는다.
@@ -5714,10 +6573,10 @@ mod tests {
         let none = HashMap::new();
         let codex = balanced(candidate("openai-codex|sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
         let openai = pooled_key("openai|openai-apikey:aaaaaaaaaaaa", "pool-o", 1.2, 60.0);
-        assert_eq!(choose(&[codex.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(1));
-        assert_eq!(choose(&[codex, proactive_key(KEY_A, 1.2, 100.0)], "openai-codex", CODEX_MODEL, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[codex.clone(), openai.clone()], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[codex, proactive_key(KEY_A, 1.2, 100.0)], "openai-codex", CODEX_MODEL, None, true, &none, &[], &[], 0.0, now), Some(0));
         let claude = balanced(candidate("sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
-        assert_eq!(choose(&[claude, openai], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[claude, openai], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
     }
 
     /// 선제 사용의 동시 입장은 남은 예산이 (진행 중인 API 대화 수 + 1) × 최소 예산 이상일 때만 새 대화를 받는다.
@@ -5728,30 +6587,30 @@ mod tests {
         let slow = balanced(candidate("sub", vec![bucket("7d", None, 90.0, 6 * DAY, now)]));
         let almost_out = proactive_key(KEY_A, 1.2, 4.0);
         let none = HashMap::new();
-        assert_eq!(choose(&[slow.clone(), almost_out], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), almost_out], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 이미 API 대화 하나가 진행 중이면 남은 $9로는 새 대화를 열지 않는다(최소 $5 × 2).
         let api = proactive_key(KEY_A, 1.2, 9.0);
         let mut running = HashMap::new();
         running.insert("api-1".to_owned(), Sticky { key: KEY_A.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("new"), &running, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("new"), true, &running, &[], &[], 0.0, now), Some(0));
         // 남은 $10이면 열린다.
         let enough = proactive_key(KEY_A, 1.2, 10.0);
-        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("new"), &running, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("new"), true, &running, &[], &[], 0.0, now), Some(1));
         // 진행 중인 API 대화는 예산이 빠듯해도(선제 사용이 열려 있는 한) 같은 키를 유지한다.
-        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("api-1"), &running, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), api.clone()], "anthropic", OPUS, Some("api-1"), true, &running, &[], &[], 0.0, now), Some(1));
         // 선제 사용이 닫히면(만료·소진·미확인) 진행 중이던 대화도 구독으로 옮긴다.
         let closed = Candidate { proactive: None, ..api.clone() };
-        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, Some("api-1"), &running, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), closed], "anthropic", OPUS, Some("api-1"), true, &running, &[], &[], 0.0, now), Some(0));
         // 진행 중인 구독 대화는 API가 더 앞서도 옮기지 않는다.
         let mut on_sub = HashMap::new();
         on_sub.insert("s".to_owned(), Sticky { key: "sub".into(), model: OPUS.into(), cwd: None, last_used: now, requests: 4 });
-        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("s"), &on_sub, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[slow.clone(), enough.clone()], "anthropic", OPUS, Some("s"), true, &on_sub, &[], &[], 0.0, now), Some(0));
         // 공급자 수동 배정 계정은 새 대화에서 API보다 먼저다.
         let pinned = Candidate { pinned: true, ..slow.clone() };
-        assert_eq!(choose(&[pinned, enough.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[pinned, enough.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 구독이 한도를 다 쓴 뒤의 기존 fallback은 소비 균형 모드에서도 같은 후보 규칙(`paid_fallback`)으로 열린다.
         let spent_sub = balanced(spent("sub", now));
-        assert_eq!(choose(&[spent_sub, api_key_candidate(KEY_B, Some(FRESH))], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent_sub, api_key_candidate(KEY_B, Some(FRESH))], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
     }
 
     /// 풀이 여럿이면 만료 대비 가장 덜 쓴(pace가 큰) 풀의 키가 새 대화를 먼저 받고, 진행 중 대화 예약은 풀마다 따로 센다:
@@ -5764,19 +6623,19 @@ mod tests {
         // 이번 달 사용액은 A가 더 적지만, B 풀이 만료 대비 더 많이 남았으므로(pace 3.0 > 1.5) B가 먼저다.
         let a = Candidate { api_used: 1.0, ..pooled_key(KEY_A, "pool-a", 1.5, 100.0) };
         let b = Candidate { api_used: 50.0, ..pooled_key(KEY_B, "pool-b", 3.0, 100.0) };
-        assert_eq!(choose(&[slow.clone(), a.clone(), b.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
-        assert_eq!(choose(&[slow.clone(), b.clone(), a.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), a.clone(), b.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&[slow.clone(), b.clone(), a.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // A 풀에 진행 중 대화가 두 개 있어도 B 풀($9 남음)은 자기 풀의 진행 대화(0개)만 예약하므로 새 대화를 받는다.
         let tight_b = pooled_key(KEY_B, "pool-b", 3.0, 9.0);
         let mut running_a = HashMap::new();
         for id in ["a-1", "a-2"] {
             running_a.insert(id.to_owned(), Sticky { key: KEY_A.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
         }
-        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b.clone()], "anthropic", OPUS, Some("new"), &running_a, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b.clone()], "anthropic", OPUS, Some("new"), true, &running_a, &[], &[], 0.0, now), Some(2));
         // 같은 풀의 진행 중 대화는 예약에 들어간다: B 풀 대화 하나가 진행 중이면 $9로는 새 대화를 열지 않고 A로 간다.
         let mut running_b = HashMap::new();
         running_b.insert("b-1".to_owned(), Sticky { key: KEY_B.into(), model: OPUS.into(), cwd: None, last_used: now, requests: 1 });
-        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b], "anthropic", OPUS, Some("new"), &running_b, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[slow.clone(), a.clone(), tight_b], "anthropic", OPUS, Some("new"), true, &running_b, &[], &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -5787,15 +6646,15 @@ mod tests {
         let sub = candidate("sub", vec![bucket("7d", None, 10.0, DAY, now)]);
         let pool = [sub.clone(), api.clone()];
         let limit = Block { key: "sub".into(), scope: Some("sonnet".into()), until: now + DAY, observed_at: now - 2 * FRESH, reason: "limit".into(), quota: true, estimate: false };
-        let choose_for = |model: &str, blocks: &[Block]| choose(&pool, "anthropic", model, None, &HashMap::new(), blocks, &[], 0.0, now);
+        let choose_for = |model: &str, blocks: &[Block]| choose(&pool, "anthropic", model, None, true, &HashMap::new(), blocks, &[], 0.0, now);
         assert_eq!(choose_for(model, &[limit.clone()]), Some(1));
         assert_eq!(choose_for(OPUS, &[limit.clone()]), Some(0));
         assert_eq!(choose_for(model, &[Block { quota: false, ..limit.clone() }]), None);
         assert_eq!(choose_for(model, &[Block { until: now, ..limit.clone() }]), Some(0));
         assert_eq!(choose_for(model, &[Block { observed_at: now + 60_000, ..limit.clone() }]), None);
-        assert_eq!(choose(&[Candidate { healthy: false, ..sub }, api.clone()], "anthropic", model, None, &HashMap::new(), &[limit.clone()], &[], 0.0, now), None);
-        assert_eq!(choose(&[Candidate { paid_fallback: None, ..api.clone() }], "anthropic", model, None, &HashMap::new(), &[], &[], 0.0, now), None);
-        assert_eq!(choose(&[api], "anthropic", "unknown-model", None, &HashMap::new(), &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[Candidate { healthy: false, ..sub }, api.clone()], "anthropic", model, None, true, &HashMap::new(), &[limit.clone()], &[], 0.0, now), None);
+        assert_eq!(choose(&[Candidate { paid_fallback: None, ..api.clone() }], "anthropic", model, None, true, &HashMap::new(), &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[api], "anthropic", "unknown-model", None, true, &HashMap::new(), &[], &[], 0.0, now), None);
     }
     #[test]
     fn api_key_requires_confirmed_exhaustion_for_active_subscriptions() {
@@ -5803,47 +6662,47 @@ mod tests {
         let none = HashMap::new();
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
         let pool = [spent("a", now), spent("b", now), api.clone()];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         // 이미 시도한 키는 다시 고르지 않는다.
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &["anthropic|apikey:aaaaaaaaaaaa".into()], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &["anthropic|apikey:aaaaaaaaaaaa".into()], 0.0, now), None);
         // 정책이 꺼져 있거나(paid_fallback 없음) 상한에 닿았으면(`candidates`가 enabled=false로 내림) 키가 없는 것과 같다.
         let off = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", None);
-        assert_eq!(choose(&[spent("a", now), off], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("a", now), off], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         let limited = Candidate { enabled: false, ..api.clone() };
-        assert_eq!(choose(&[spent("a", now), limited], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[spent("a", now), limited], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 단가를 모르는 모델은 키로 보내지 않는다.
-        assert_eq!(choose(&pool, "anthropic", "claude-future-9", None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", "claude-future-9", None, true, &none, &[], &[], 0.0, now), None);
         // 관측이 낡았거나(소진 관측이 신선도 밖) 리셋이 지났으면 아니다.
         let mut old = bucket("7d", None, 100.0, DAY, now - 2 * FRESH);
         old.observed_at = now - 2 * FRESH;
-        assert_eq!(choose(&[candidate("a", vec![old]), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&[candidate("a", vec![old]), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 요청 모델 전용 소진도 독립된 API 키로 전환할 수 있다. 구독 extra usage의 기준과는 다르다.
         let model_only = candidate("a", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("fable", Some("fable"), 100.0, DAY, now)]);
-        assert_eq!(choose(&[model_only.clone(), api.clone()], "anthropic", "claude-fable-5-1", None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[model_only.clone(), api.clone()], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), Some(1));
         // 같은 계정이어도 모델 전용 한도가 걸리지 않는 모델이면 구독이 받는다.
-        assert_eq!(choose(&[model_only, api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&[model_only, api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(0));
         // 일부만 소진: 남은 구독이 받는다.
-        assert_eq!(choose(&[spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 소진됐지만 일시 차단된 구독이 섞인 경우 / gateway가 죽은 구독이 있는 경우는 키가 아니라 기다린다.
         let blocks = [Block { key: "b".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
         let waiting = [spent("a", now), candidate("b", vec![bucket("7d", None, 50.0, 3 * DAY, now)]), api.clone()];
-        assert_eq!(choose(&waiting, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&waiting, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), None);
         let blocked_spent = [spent("a", now), spent("b", now), api.clone()];
         // 소진된 구독에 429 차단이 걸려 있어도 신선한 소진 관측이 있으면 소진으로 본다(차단은 소진을 뒤집지 않는다).
-        assert_eq!(choose(&blocked_spent, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), Some(2));
+        assert_eq!(choose(&blocked_spent, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), Some(2));
         let down = [spent("a", now), Candidate { healthy: false, ..spent("b", now) }, api.clone()];
-        assert_eq!(choose(&down, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&down, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
         // 배정에서 뺀 구독은 소진 판정에 넣지 않는다. 활성 구독이 모두 소진이면 키로 넘어간다.
         let excluded = [Candidate { enabled: false, ..candidate("off", vec![bucket("7d", None, 10.0, DAY, now)]) }, spent("a", now), api.clone()];
-        assert_eq!(choose(&excluded, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&excluded, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         // 모든 구독을 직접 끈 경우에도 별도 API 옵트인은 유지된다.
         let all_off = [Candidate { enabled: false, ..spent("off", now) }, api.clone()];
-        assert_eq!(choose(&all_off, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&all_off, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 키가 막혔거나 gateway가 죽었으면 쓰지 않는다.
         let key_blocks = [Block { key: api.key.clone(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: true, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &key_blocks, &[], 0.0, now), None);
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &key_blocks, &[], 0.0, now), None);
         let key_down = [spent("a", now), Candidate { healthy: false, ..api.clone() }];
-        assert_eq!(choose(&key_down, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), None);
+        assert_eq!(choose(&key_down, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), None);
     }
 
     #[test]
@@ -5852,10 +6711,10 @@ mod tests {
         let none = HashMap::new();
         let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
         let extra = Candidate { paid_fallback: Some(FRESH), ..spent("extra", now) };
-        assert_eq!(choose(&[api.clone(), extra, spent("b", now)], "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&[api.clone(), extra, spent("b", now)], "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(1));
         // 추가 사용량 계정이 막혔거나 한 번 시도했다면 그다음에야 키다.
         let extra = Candidate { paid_fallback: Some(FRESH), ..spent("extra", now) };
-        assert_eq!(choose(&[api, extra, spent("b", now)], "anthropic", OPUS, None, &none, &[], &["extra".into()], 0.0, now), Some(0));
+        assert_eq!(choose(&[api, extra, spent("b", now)], "anthropic", OPUS, None, true, &none, &[], &["extra".into()], 0.0, now), Some(0));
     }
 
     #[test]
@@ -5866,13 +6725,13 @@ mod tests {
         stickies.insert("s".to_owned(), Sticky { key: api.key.clone(), model: OPUS.into(), cwd: None, last_used: now, requests: 4 });
         // 구독이 전부 소진인 동안은 키에 고정을 유지한다.
         let exhausted_pool = [spent("a", now), api.clone()];
-        assert_eq!(choose(&exhausted_pool, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 0.0, now), Some(1));
+        assert_eq!(choose(&exhausted_pool, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 0.0, now), Some(1));
         // 구독 한도가 회복(새 관측)되면 고정과 무관하게 구독이 이긴다.
         let recovered = [candidate("a", vec![bucket("7d", None, 20.0, 5 * DAY, now)]), api.clone()];
-        assert_eq!(choose(&recovered, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 0.0, now), Some(0));
+        assert_eq!(choose(&recovered, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 0.0, now), Some(0));
         // 안전 여유량 안쪽으로만 회복돼도 키보다 구독이다.
         let in_reserve_pool = [candidate("a", vec![bucket("7d", None, 90.0, 5 * DAY, now)]), api];
-        assert_eq!(choose(&in_reserve_pool, "anthropic", OPUS, Some("s"), &stickies, &[], &[], 20.0, now), Some(0));
+        assert_eq!(choose(&in_reserve_pool, "anthropic", OPUS, Some("s"), true, &stickies, &[], &[], 20.0, now), Some(0));
     }
 
     #[test]
@@ -5884,9 +6743,9 @@ mod tests {
             api_key_candidate("anthropic|apikey:bbbbbbbbbbbb", Some(FRESH)),
             api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH)),
         ];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &[], &[], 0.0, now), Some(2));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &[], &[], 0.0, now), Some(2));
         let blocks = [Block { key: "anthropic|apikey:aaaaaaaaaaaa".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&pool, "anthropic", OPUS, None, &none, &blocks, &[], 0.0, now), Some(1));
+        assert_eq!(choose(&pool, "anthropic", OPUS, None, true, &none, &blocks, &[], 0.0, now), Some(1));
     }
 
     #[test]
@@ -5942,7 +6801,7 @@ mod tests {
         for id in ["key-a", "key-b"] {
             h.bridge.state().gateways.push(Gateway {
                 provider: "anthropic".into(), identity: format!("apikey:{id}"), email: String::new(), org: String::new(),
-                native_account: Some(id.into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             });
         }
         let policy = aam_protocol::Policy {
@@ -5974,7 +6833,7 @@ mod tests {
         let now = now_ms();
         h.bridge.state().gateways.push(Gateway {
             provider: "openai".into(), identity: "openai-apikey:key-o".into(), email: String::new(), org: String::new(),
-            native_account: Some("key-o".into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("key-o".into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         });
         let key = Account { provider: "openai".into(), ..api_account("key-o", Some(0.0), now) };
         let view = |openai: bool, expires_at: i64| -> Vec<(bool, bool)> {
@@ -6008,7 +6867,7 @@ mod tests {
         for (identity, models) in [("email:pro@example.test|org:p", None), ("email:free@example.test|org:f", Some(free))] {
             h.bridge.state().gateways.push(Gateway {
                 provider: "openai-codex".into(), identity: identity.into(), email: String::new(), org: String::new(),
-                native_account: None, api_credit: false, native_port: 0, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models,
+                native_account: None, api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models,
             });
         }
         let enabled = |model: &str| -> Vec<bool> {
@@ -6030,7 +6889,7 @@ mod tests {
             crate::store::save_account(&h.bridge.service.lock().unwrap().connection, &account).unwrap();
             h.bridge.state().gateways.push(Gateway {
                 provider: "openai".into(), identity: format!("openai-apikey:{id}"), email: String::new(), org: String::new(),
-                native_account: Some(id.into()), api_credit: true, native_port: 1, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             });
         }
         let until = api_key::next_period_start(now);
@@ -6165,7 +7024,7 @@ mod tests {
             let refresh = post(h.native, "/native/api-c/v1/credential/1/refresh", &h.native_token, "");
             let gateway = Gateway {
                 provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key), email: String::new(), org: String::new(),
-                native_account: Some("api-c".into()), api_credit: true, native_port: 1, port: 4998, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+                native_account: Some("api-c".into()), api_credit: true, native_port: 1, hub: None, port: 4998, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
             };
             let spawned = spawn_gateway(&h.bridge.paths, &gateway, &BTreeSet::new());
             std::env::remove_var(name);
@@ -6237,7 +7096,7 @@ mod tests {
         let identity = aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key);
         h.bridge.state().gateways.push(Gateway {
             provider: "anthropic".into(), identity: identity.clone(), email: String::new(), org: String::new(),
-            native_account: Some("api-2".into()), api_credit: true, native_port: 1, port: 4999, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+            native_account: Some("api-2".into()), api_credit: true, native_port: 1, hub: None, port: 4999, child: None, spawned_at: 0, unhealthy_until: 0, models: None,
         });
         let gateway_key = format!("anthropic|{identity}");
         assert_eq!(h.bridge.api_account_id(&gateway_key).as_deref(), Some("api-2"));
