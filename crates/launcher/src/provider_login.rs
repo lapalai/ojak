@@ -684,9 +684,14 @@ enum Bridge {
     Waiting,
 }
 
+/// omp 연결이 켜져 있어 gateway가 뜰 기기인지. 허브 전용 기기(`hubOnly`)는 토큰 창구만 열고 gateway를 띄우지 않으므로 기다리지 않는다.
+fn omp_connected(status: &Value) -> bool {
+    status["enabled"] == true && status["hubOnly"] != true
+}
+
 fn bridge_state(paths: &Paths, gateway: &Option<(&str, String)>) -> Bridge {
     let Ok(status) = call(paths, "bridge.status", json!({})) else { return Bridge::Waiting };
-    if status["enabled"] != true {
+    if !omp_connected(&status) {
         return Bridge::Disabled;
     }
     let Some((provider, key)) = gateway else { return Bridge::Waiting };
@@ -700,7 +705,7 @@ fn bridge_state(paths: &Paths, gateway: &Option<(&str, String)>) -> Bridge {
 /// 성공은 반영을 확인했을 때(`synced`)나 브릿지를 꺼 둔 경우(`disabled`)뿐이다. 오래 걸리면 실패로 끝낸다.
 fn wait_synced(ctx: &mut Ctx, expected: &dyn Fn(&Account) -> bool, gateway: Option<(&str, String)>) -> R<&'static str> {
     let paths = ctx.paths;
-    if gateway.is_none() && call(paths, "bridge.status", json!({})).is_ok_and(|status| status["enabled"] == true) {
+    if gateway.is_none() && call(paths, "bridge.status", json!({})).is_ok_and(|status| omp_connected(&status)) {
         return Err(fail("OMP_SYNC_UNAVAILABLE", "로그인은 저장됐지만 이 계정을 omp 모델에 연결할 식별 정보가 부족해요.", false));
     }
     let since = now_ms();
@@ -733,6 +738,15 @@ fn wait_synced(ctx: &mut Ctx, expected: &dyn Fn(&Account) -> bool, gateway: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_hub_only_host_does_not_wait_for_an_omp_gateway() {
+        assert!(omp_connected(&json!({"enabled": true, "hubOnly": false})));
+        // 이전 서비스는 hubOnly를 보내지 않는다. 그때는 예전처럼 enabled만 본다.
+        assert!(omp_connected(&json!({"enabled": true})));
+        assert!(!omp_connected(&json!({"enabled": true, "hubOnly": true})));
+        assert!(!omp_connected(&json!({"enabled": false})));
+    }
+
     #[test]
     fn unavailable_antigravity_does_not_offer_retry_or_expose_other_rpc_errors() {
         let absent = json!({"error": "Unknown OAuth provider: google-antigravity"});

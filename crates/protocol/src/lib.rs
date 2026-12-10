@@ -64,6 +64,31 @@ pub fn pin_provider(name: &str) -> &str {
     }
 }
 
+/// 원래 omp 실행 파일. `OMP_NATIVE_BIN`이 있으면 그 경로다. 없으면 기본 설치 위치(macOS `~/.local/bin/omp`,
+/// Windows `%LOCALAPPDATA%\\omp\\omp.exe`)를 쓰고, 거기 파일이 없을 때만 `PATH`와 흔한 설치 폴더에서 찾는다.
+/// 어디에도 없으면 기본 위치를 돌려줘 호출자가 그 경로로 "없음"을 보고하게 한다. 상대 경로는 돌려주지 않는다.
+pub fn native_omp() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("OMP_NATIVE_BIN") {
+        return Some(PathBuf::from(path)).filter(|path| path.is_absolute());
+    }
+    #[cfg(windows)]
+    let (default, name, extra): (Option<PathBuf>, &str, [&str; 0]) =
+        (std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|home| home.join("omp/omp.exe")), "omp.exe", []);
+    #[cfg(not(windows))]
+    let (default, name, extra) = (user_home().map(|home| home.join(".local/bin/omp")), "omp", ["/usr/local/bin", "/opt/homebrew/bin"]);
+    let default = default.filter(|path| path.is_absolute());
+    if default.as_ref().is_some_and(|path| path.is_file()) {
+        return default;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    find_omp(std::env::split_paths(&path).chain(extra.iter().map(PathBuf::from)), name).or(default)
+}
+
+/// 절대 경로 폴더만 본다(현재 폴더에 놓인 `omp`를 고르지 않는다).
+fn find_omp(dirs: impl Iterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)).find(|candidate| candidate.is_file())
+}
+
 pub fn user_home() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -994,5 +1019,23 @@ mod attribution_compatibility_tests {
         })).unwrap();
         assert!(observed.attributions.is_empty());
         assert!(observed.account_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_omp_tests {
+    use super::*;
+
+    #[test]
+    fn omp_is_found_in_a_later_absolute_folder_and_relative_folders_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("aam-omp-find-{}", new_id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("b/omp"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("c/omp")).unwrap();
+        let found = find_omp([PathBuf::from("."), dir.join("a"), dir.join("c"), dir.join("b")].into_iter(), "omp");
+        assert_eq!(found, Some(dir.join("b/omp")));
+        assert_eq!(find_omp([PathBuf::from("b")].into_iter(), "omp"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
