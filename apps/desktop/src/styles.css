@@ -543,6 +543,7 @@ tr[aria-selected="true"] { background: var(--selected); }
 .login-facts { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 4px 10px; margin: 0; font-size: var(--fs-meta); }
 .login-facts dt { color: var(--tertiary); }
 .login-facts dd { margin: 0; overflow-wrap: anywhere; }
+.login-blocker { display: flex; flex-direction: column; gap: 6px; }
 .login-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .login-steps li { display: flex; align-items: center; gap: 8px; color: var(--tertiary); font-size: 12px; }
 .login-steps li[data-state="active"] { color: var(--text); font-weight: 560; }
