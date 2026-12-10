@@ -8,7 +8,7 @@ use crate::{
     omp_broker,
     omp_extension::{self, Extension},
 };
-use aam_protocol::{call, ApiError, Paths, BRIDGE_PORT};
+use aam_protocol::{call, ApiError, Paths};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -40,12 +40,6 @@ pub struct Status {
 fn error(code: &str, message: &str) -> ApiError {
     ApiError::new(code, message)
 }
-#[cfg(unix)]
-fn home() -> Result<PathBuf, ApiError> {
-    aam_protocol::user_home()
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| error("HOME_UNAVAILABLE", "사용자 홈 경로를 확인하지 못했어요."))
-}
 
 fn write_settings(paths: &Paths, enabled: bool) -> Result<(), ApiError> {
     fs::create_dir_all(&paths.home).map_err(|_| error("BRIDGE_STATE_FAILED", "Ojak 연결 상태 폴더를 만들지 못했어요."))?;
@@ -61,8 +55,8 @@ fn bridge_status(paths: &Paths) -> Value {
     call(paths, "bridge.status", json!({})).unwrap_or(Value::Null)
 }
 
-fn healthy() -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], BRIDGE_PORT).into(), Duration::from_millis(500)) else {
+fn healthy(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)) else {
         return false;
     };
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -345,7 +339,7 @@ pub fn status(paths: &Paths) -> Result<Status, ApiError> {
         connected: installed && bridge.get("enabled") == Some(&Value::Bool(true)),
         extension_installed: installed,
         extension_path: directory.display().to_string(),
-        url: format!("http://127.0.0.1:{BRIDGE_PORT}"),
+        url: paths.omp_ports().bridge_url(),
         bridge,
     })
 }
@@ -371,7 +365,7 @@ pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
             .get("gateways")
             .and_then(Value::as_array)
             .is_some_and(|gateways| gateways.iter().any(|gateway| gateway.get("running") == Some(&Value::Bool(true))));
-        if healthy() && running && paths.bridge_token().exists() {
+        if healthy(paths.omp_ports().bridge) && running && paths.bridge_token().exists() {
             break true;
         }
         if !announced {

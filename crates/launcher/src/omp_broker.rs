@@ -8,8 +8,11 @@ use std::{os::unix::fs::PermissionsExt, process::{Command, Stdio}, time::Instant
 #[path = "omp_broker_windows.rs"]
 mod windows;
 
-const BROKER_URL: &str = "http://127.0.0.1:8765";
-const BROKER_PORT: u16 = 8765;
+/// 이 사용자의 broker 포트. 연결할 때 정해 `AAM_HOME/ports.json`에 적어 둔 묶음이고, 없으면 기본(8765)이다.
+fn broker_port() -> u16 {
+    Paths::discover().map(|paths| paths.omp_ports().broker).unwrap_or_else(|_| aam_protocol::ports::OmpPorts::default().broker)
+}
+fn broker_url() -> String { format!("http://127.0.0.1:{}", broker_port()) }
 const CONFIG_BEGIN: &str = "# >>> ai-account-manager omp broker >>>";
 const CONFIG_END: &str = "# <<< ai-account-manager omp broker <<<";
 #[cfg(unix)]
@@ -86,7 +89,7 @@ fn has_top_level_auth(text: &str) -> bool {
 /// `auth:`에 다른 자식(`unpausedProviders` 등)이 있으면 `broker` 두 줄만, 없으면 `auth:` 줄까지가 범위다.
 /// 다른 자식은 `broker` 앞에 있어도 뒤에 있어도 된다. `broker`에 `url` 말고 다른 값이 있으면 우리 것이 아니다.
 fn applied_block(text: &str) -> Option<(usize, usize)> {
-    let url = format!("    url: {BROKER_URL}");
+    let url = format!("    url: {}", broker_url());
     let mut offset = 0;
     let lines: Vec<(usize, &str)> = text.split_inclusive('\n').map(|line| {
         let start = offset;
@@ -173,7 +176,7 @@ fn save_receipt(paths: &Paths, receipt: &Receipt) -> Result<(), ApiError> {
 /// 인증된 broker 요청. 성공 응답 본문만 돌려주며 비밀을 저장하거나 오류에 담지 않는다.
 fn broker_request(method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, ApiError> {
     let token = fs::read_to_string(token_path()?).map_err(|_| ApiError::new("BROKER_NOT_READY", "omp 로그인 연결 토큰을 읽지 못했어요."))?;
-    let mut stream = TcpStream::connect(("127.0.0.1", BROKER_PORT)).map_err(|_| ApiError::new("BROKER_UNAVAILABLE", "omp 로그인 연결에 닿지 못했어요."))?;
+    let mut stream = TcpStream::connect(("127.0.0.1", broker_port())).map_err(|_| ApiError::new("BROKER_UNAVAILABLE", "omp 로그인 연결에 닿지 못했어요."))?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let payload = body.map(|body| format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())).unwrap_or_else(|| "\r\n".to_owned());
@@ -292,7 +295,7 @@ pub fn status(paths: &Paths) -> Result<Status, ApiError> {
         connected: snapshot.is_some(),
         config_path: config.display().to_string(),
         token_path: token.display().to_string(),
-        url: BROKER_URL.into(),
+        url: broker_url(),
         managed_block: block.is_some(),
         source_digest: digest(text.as_bytes()),
         supervised,
@@ -344,9 +347,13 @@ fn require_executable(path: &Path) -> Result<PathBuf, ApiError> {
 #[cfg(unix)]
 fn agent_plist(paths: &Paths) -> Result<String, ApiError> {
     let omp = require_executable(&native_omp())?;
+    // 기본 묶음이면 인자를 붙이지 않는다. 이전 판이 만든 plist와 내용이 같아야 앱 소유로 인정해 그대로 둔다.
+    let ports = paths.omp_ports();
+    let bind = if ports.is_default() { String::new() } else { format!("<string>--bind=127.0.0.1:{}</string>", ports.broker) };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>auth-broker</string><string>serve</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string></dict>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>auth-broker</string><string>serve</string>{}</array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string></dict>\n</dict></plist>\n",
         xml_escape(&omp.to_string_lossy()),
+        bind,
         xml_escape(&home()?.to_string_lossy()),
         xml_escape(&paths.home.to_string_lossy()),
     ))
@@ -453,7 +460,17 @@ fn ensure_broker(paths: &Paths) -> Result<(), ApiError> {
     windows::ensure(paths)
 }
 
+/// omp 연결을 처음 켤 때 이 사용자의 포트 묶음을 정한다. 이미 정했으면 그대로다.
+/// 이 사용자가 이미 기본 포트로 연결돼 있으면(이전 판에서 올라온 설치) 기본 묶음을 그대로 적는다.
+/// 그렇지 않고 기본 포트를 다른 OS 사용자가 쓰고 있으면 빈 묶음을 고른다.
+pub(crate) fn assign_ports(paths: &Paths) -> Result<aam_protocol::ports::OmpPorts, ApiError> {
+    let failed = |_| ApiError::new("PORTS_UNAVAILABLE", "omp 연결에 쓸 포트를 정하지 못했어요. 다른 사용자가 포트를 모두 쓰고 있는지 확인해 주세요.");
+    let mine = load_receipt(paths).is_some() || paths.bridge_settings().is_file();
+    aam_protocol::ports::assign(&paths.home, mine).map_err(failed)
+}
+
 pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
+    assign_ports(paths)?;
     let (path, current) = read_config()?;
     let existing = connected_block(&current)?;
     if has_top_level_auth(&current) && existing.is_none() { return Err(ApiError::new("CONFIG_CONFLICT", "기존 OMP auth 설정이 있어 자동으로 중첩하지 않습니다.")); }
@@ -473,7 +490,7 @@ pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
         }
     }
     ensure_broker(paths)?;
-    let managed = format!("{CONFIG_BEGIN}\nauth:\n  broker:\n    url: {BROKER_URL}\n{CONFIG_END}");
+    let managed = format!("{CONFIG_BEGIN}\nauth:\n  broker:\n    url: {}\n{CONFIG_END}", broker_url());
     let next = match existing {
         Some((start, end)) => format!("{}{}{}", &current[..start], managed, &current[end..]),
         None if current.is_empty() => format!("{managed}\n"),
@@ -550,6 +567,8 @@ pub(crate) fn snapshot_json() -> Result<serde_json::Value, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 시험은 `AAM_HOME`을 건드리지 않으므로 기본 묶음의 주소다.
+    const BROKER_URL: &str = "http://127.0.0.1:8765";
     #[test] fn duplicate_markers_are_rejected() { let text = format!("{CONFIG_BEGIN}{CONFIG_END}{CONFIG_BEGIN}{CONFIG_END}"); assert!(managed_block(text.as_str()).is_err()); }
     #[test] fn malformed_markers_are_rejected() { assert!(managed_block(CONFIG_BEGIN).is_err()); }
     #[test] fn same_provider_accounts_are_counted_separately() {

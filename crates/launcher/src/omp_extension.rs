@@ -34,8 +34,15 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// 설치본에 넣을 브릿지 주소 줄. 기본 묶음이면 원본 그대로(`None`)라 이전 판이 깐 확장과 바이트가 같다.
+fn configured_bridge(ports: &aam_protocol::ports::OmpPorts) -> Option<String> {
+    (!ports.is_default()).then(|| format!("const INSTALLED_AAM_BRIDGE = {};", serde_json::Value::String(ports.bridge_url())))
+}
+
 fn installed_source(extension: &Extension) -> Result<Vec<u8>> {
-    let home = aam_protocol::Paths::discover()?.home;
+    let paths = aam_protocol::Paths::discover()?;
+    let bridge = configured_bridge(&paths.omp_ports());
+    let home = paths.home;
     if !home.is_absolute() {
         return Err(failure("AAM_HOME은 절대 경로여야 합니다."));
     }
@@ -52,6 +59,9 @@ fn installed_source(extension: &Extension) -> Result<Vec<u8>> {
     let mut source = source
         .replacen("const INSTALLED_AAM_HOME = undefined;", &configured, 1)
         .replacen("const INSTALLED_AAM_WRITER = undefined;", &writer, 1);
+    if let Some(bridge) = bridge {
+        source = source.replacen("const INSTALLED_AAM_BRIDGE = undefined;", &bridge, 1);
+    }
     const ENTRY_MARKER: &str = "const INSTALLED_AAM_ENTRY = undefined;";
     if let Some(index) = source.find(ENTRY_MARKER) {
         let entry = extension_directory(extension)?.join(ENTRY);
@@ -363,6 +373,18 @@ mod windows_tests {
 #[cfg(test)]
 mod refresh_tests {
     use super::*;
+
+    #[test]
+    fn the_default_port_set_leaves_the_extension_source_untouched_and_another_set_is_written_in() {
+        let default = aam_protocol::ports::OmpPorts::default();
+        assert_eq!(configured_bridge(&default), None);
+        let other = aam_protocol::ports::OmpPorts { bridge: 4220, gateway_first: 4301, gateway_last: 4399, broker: 8965 };
+        assert_eq!(configured_bridge(&other).as_deref(), Some(r#"const INSTALLED_AAM_BRIDGE = "http://127.0.0.1:4220";"#));
+        // 두 확장 원본에 치환할 자리가 정확히 한 번씩 있어야 한다.
+        for source in [include_str!("../../../integrations/omp/aam-accounts.js"), include_str!("../../../integrations/omp/aam-observer.js")] {
+            assert_eq!(source.matches("const INSTALLED_AAM_BRIDGE = undefined;").count(), 1);
+        }
+    }
 
     #[test]
     fn refresh_upgrades_owned_extensions_without_enabling_absent_ones() {

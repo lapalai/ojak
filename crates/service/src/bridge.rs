@@ -34,11 +34,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 기본 브릿지 포트. 브릿지가 아직 없을 때의 상태 표시에만 쓴다. 실제 포트는 `ports()`다.
 pub const PORT: u16 = aam_protocol::BRIDGE_PORT;
-const GATEWAY_FIRST_PORT: u16 = 4101;
-const GATEWAY_LAST_PORT: u16 = 4199;
-const BROKER_URL: &str = "http://127.0.0.1:8765";
-const BROKER_PORT: u16 = 8765;
+
+/// 이 서비스가 쓰는 omp 연결 포트 묶음(`AAM_HOME/ports.json`, 없으면 기본). 한 기계에서 OS 사용자마다 다르다.
+/// `aam omp-broker connect`가 처음 연결할 때 정해 적는다. 묶음은 한 번 정하면 바뀌지 않지만, 서비스가 연결보다 먼저
+/// 떠 있을 수 있으므로 매번 읽는다(작은 파일 하나).
+fn ports() -> aam_protocol::ports::OmpPorts {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| Paths::discover().ok().map(|paths| paths.home))
+        .as_deref()
+        .map(aam_protocol::ports::read)
+        .unwrap_or_default()
+}
 /// 인증 전 자원 소모 상한: 한 요청(헤더+본문)을 받는 전체 마감. 연결 수 상한은 `admission`이 관리한다.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// native broker 요청 하나의 전체 마감(헤더 수신부터). long-poll 최대 25초에 인증 확인 여유를 더한다.
@@ -1247,7 +1255,7 @@ impl Bridge {
     fn supervise_broker(&self) {
         // launcher가 검증해 기록한 omp 경로만 띄운다. 기록은 링크를 따라가지 않고, 내 소유·작은 파일만 읽는다.
         let Some(omp) = broker_marker_runtime(&self.paths.home.join("omp-broker-service.json")) else { return };
-        if !port_free(BROKER_PORT) {
+        if !port_free(ports().broker) {
             return;
         }
         let now = now_ms();
@@ -1270,6 +1278,10 @@ impl Bridge {
             }
         }
         command.args(["auth-broker", "serve"]).stdin(Stdio::null());
+        // 기본 묶음이면 인자를 붙이지 않는다(이전 판과 같은 명령). 다른 묶음이면 그 포트에 묶는다.
+        if !ports().is_default() {
+            command.arg(format!("--bind=127.0.0.1:{}", ports().broker));
+        }
         match log {
             Ok(log) => { command.stdout(log.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null())).stderr(log); }
             Err(_) => { command.stdout(Stdio::null()).stderr(Stdio::null()); }
@@ -1375,10 +1387,11 @@ impl Bridge {
             }
         }
         if !hub_only && !self.listening.load(Ordering::SeqCst) {
-            match TcpListener::bind(("127.0.0.1", PORT)) {
+            let port = ports().bridge;
+            match TcpListener::bind(("127.0.0.1", port)) {
                 Ok(listener) => self.serve(listener, admission::Scope::Public),
                 Err(error) => {
-                    self.state().error = Some(format!("Ojak 연결 포트 {PORT}를 열지 못했어요: {error}"));
+                    self.state().error = Some(format!("Ojak 연결 포트 {port}를 열지 못했어요: {error}"));
                     return;
                 }
             }
@@ -1551,7 +1564,7 @@ impl Bridge {
                 continue;
             }
             let used: Vec<u16> = state.gateways.iter().map(|gateway| gateway.port).collect();
-            let Some(port) = (GATEWAY_FIRST_PORT..=GATEWAY_LAST_PORT).find(|port| !used.contains(port) && port_free(*port)) else {
+            let Some(port) = (ports().gateway_first..=ports().gateway_last).find(|port| !used.contains(port) && port_free(*port)) else {
                 state.error = Some("계정 연결에 쓸 빈 포트가 없어요.".into());
                 break;
             };
@@ -1705,7 +1718,7 @@ impl Bridge {
             enabled,
             hub_only: self.hub_only.load(Ordering::SeqCst),
             listening: self.listening.load(Ordering::SeqCst),
-            port: PORT,
+            port: ports().bridge,
             error: state.error.clone(),
             gateways,
             sessions,
@@ -1719,7 +1732,7 @@ impl Bridge {
                     long_limit: snapshot.limits.models,
                     rejected: snapshot.rejected_public,
                     listening: self.listening.load(Ordering::SeqCst),
-                    port: PORT,
+                    port: ports().bridge,
                 },
                 native: ConnectionLane {
                     active: snapshot.counts.native,
@@ -2645,7 +2658,7 @@ struct BrokerIdentities {
 /// broker snapshot에서 공급자와 identityKey만 꺼낸다. 토큰 등 나머지 값은 보관하지 않는다.
 fn broker_identities() -> Result<BrokerIdentities, String> {
     let token = broker_token().ok_or("omp 로그인 연결 토큰을 읽지 못했어요. `aam omp-broker connect`를 먼저 실행해 주세요.")?;
-    let body = http_get(BROKER_PORT, "/v1/snapshot", &token).map_err(|_| "omp 로그인 연결에 닿지 못했어요.".to_owned())?;
+    let body = http_get(ports().broker, "/v1/snapshot", &token).map_err(|_| "omp 로그인 연결에 닿지 못했어요.".to_owned())?;
     parse_broker_identities(&body)
 }
 
@@ -2654,7 +2667,7 @@ fn broker_identities() -> Result<BrokerIdentities, String> {
 /// 오류에는 HTTP 응답·토큰·본문을 넣지 않는다.
 pub(crate) fn account_inventory(existing: &[Account]) -> Result<Option<Vec<Account>>, ApiError> {
     let Some(token) = broker_token() else { return Ok(None) };
-    let body = http_get(BROKER_PORT, "/v1/snapshot", &token)
+    let body = http_get(ports().broker, "/v1/snapshot", &token)
         .map_err(|_| ApiError::new("OMP_INVENTORY_UNAVAILABLE", "omp 로그인 목록에 닿지 못했어요."))?;
     aam_adapters::omp_inventory(&body, existing).map(Some)
 }
@@ -2692,10 +2705,10 @@ impl Bridge {
                 if found.next().is_some() { return Err(ApiError::new("ACCOUNT_AMBIGUOUS", "같은 계정의 로그인이 여러 개여서 초기화권을 사용하지 않았어요.")); }
                 Ok((row["id"].as_u64().ok_or_else(failure)?, row["credential"].clone()))
             };
-            let (id, mut credential) = select(http_get(BROKER_PORT, "/v1/snapshot", &token).map_err(|_| failure())?)?;
+            let (id, mut credential) = select(http_get(ports().broker, "/v1/snapshot", &token).map_err(|_| failure())?)?;
             if credential["expires"].as_i64().unwrap_or(0) <= now_ms() + 60_000 {
                 broker_post(&format!("/v1/credential/{id}/refresh"), &token, "{}").map_err(|_| failure())?;
-                credential = select(http_get(BROKER_PORT, "/v1/snapshot", &token).map_err(|_| failure())?)?.1;
+                credential = select(http_get(ports().broker, "/v1/snapshot", &token).map_err(|_| failure())?)?.1;
             }
             credential
         };
@@ -2759,7 +2772,7 @@ fn gateway_broker(paths: &Paths, gateway: &Gateway) -> Result<(String, String), 
             .map_err(|_| "공식 CLI 연결 토큰을 만들지 못했어요.".to_owned())?;
         Ok((format!("http://127.0.0.1:{}/native/{id}", gateway.native_port), token))
     } else {
-        Ok((BROKER_URL.to_owned(), broker_token().ok_or("omp 로그인 연결 토큰을 읽지 못했어요.")?))
+        Ok((ports().broker_url(), broker_token().ok_or("omp 로그인 연결 토큰을 읽지 못했어요.")?))
     }
 }
 
@@ -3700,7 +3713,7 @@ fn upload_ojak_logins(paths: &Paths, providers: &[&str]) -> Result<(), String> {
 }
 
 fn broker_post(path: &str, token: &str, body: &str) -> Result<(), ()> {
-    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], BROKER_PORT).into(), Duration::from_secs(2)).map_err(|_| ())?;
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], ports().broker).into(), Duration::from_secs(2)).map_err(|_| ())?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let request = format!(
@@ -3724,7 +3737,7 @@ pub(crate) fn disable_omp_logins(provider: &str, email: &str, workspace: &str) -
         _ => return 0,
     };
     let Some(token) = broker_token() else { return 0 };
-    let Ok(body) = http_get(BROKER_PORT, "/v1/snapshot", &token) else { return 0 };
+    let Ok(body) = http_get(ports().broker, "/v1/snapshot", &token) else { return 0 };
     let identity = format!("email:{email}|org:{workspace}");
     let ids = body.get("credentials").and_then(Value::as_array).into_iter().flatten()
         .filter(|row| row.get("provider").and_then(Value::as_str) == Some(broker_provider)

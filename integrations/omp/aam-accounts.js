@@ -10,7 +10,9 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const INSTALLED_AAM_HOME = undefined;
-const BRIDGE = 'http://127.0.0.1:4020';
+// 설치할 때 이 OS 사용자의 브릿지 주소로 바뀐다(한 기계의 사용자마다 포트가 다를 수 있다). 기본은 4020이다.
+const INSTALLED_AAM_BRIDGE = undefined;
+const BRIDGE = INSTALLED_AAM_BRIDGE ?? 'http://127.0.0.1:4020';
 // [Ojak 공급자, 원래 공급자, /login 표시 이름]. 브릿지(crates/service/src/bridge.rs ALIASES)와 같은 표를 쓴다.
 const PROVIDERS = [
   ['ojak-claude', 'anthropic', 'Ojak · Claude'],

@@ -3,6 +3,7 @@ mod process;
 mod reset;
 pub use reset::{ResetCredit, ResetInventory, ResetOperation, ResetWebConnection, ResetWebJob, ResetWebStatus};
 pub mod secure;
+pub mod ports;
 pub mod hub;
 #[cfg(windows)]
 pub mod winutil;
@@ -32,7 +33,7 @@ pub const NATIVE_DEFAULT_MODEL: &str = "native-default";
 /// integration.json 형식 판. 2부터 원본 CLI의 진입 경로(symlink)를 저장하고 실행할 때마다 해석합니다.
 /// 판이 없는 기록은 해석된 버전별 경로를 고정했으므로 원본 CLI 탐색에 사용하지 않습니다.
 pub const INTEGRATION_VERSION: u32 = 2;
-/// omp 계정 브릿지가 듣는 loopback 포트.
+/// omp 계정 브릿지가 듣는 기본 loopback 포트. 실제 포트는 사용자별 묶음(`ports::read`)이 정한다.
 pub const BRIDGE_PORT: u16 = 4020;
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -152,6 +153,10 @@ impl Paths {
     /// omp가 `models.yml`의 `!cat` 명령으로 읽는 브릿지 인증 토큰.
     pub fn bridge_token(&self) -> PathBuf {
         self.home.join("bridge.token")
+    }
+    /// 이 사용자의 omp 연결 포트 묶음. 정해 둔 것이 없으면 기본 묶음이다.
+    pub fn omp_ports(&self) -> ports::OmpPorts {
+        ports::read(&self.home)
     }
 }
 
