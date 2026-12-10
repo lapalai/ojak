@@ -68,7 +68,7 @@ fn retire_legacy_task(paths: &Paths) -> Result<(), ApiError> {
 }
 
 pub(super) fn ensure(paths: &Paths) -> Result<(), ApiError> {
-    let runtime = require_executable(&std::env::var_os("OMP_NATIVE_BIN").map(PathBuf::from).unwrap_or_else(native_omp))?;
+    let runtime = require_executable(&native_omp())?;
     retire_legacy_task(paths)?;
     if service_runtime(paths).as_ref() != Some(&runtime) {
         let bytes = serde_json::to_vec(&ServiceMarker { owner: OWNER.into(), runtime, reason: "service".into() })

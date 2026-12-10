@@ -136,6 +136,18 @@ flowchart LR
 
 서비스 토큰을 바꿀 때(만료·유출): Cloudflare에서 Rotate → 허브에서 `setup` 다시 → 기기마다 `aam hub leave` 뒤 새 초대 문자열로 `join`. 기기는 Access 거절을 폐기로 읽지 않으므로 그 사이 받아 둔 계정 연결은 유지하지만 새 access token은 받지 못한다.
 
+### 2026-12-10: 허브를 Mac mini로 옮김
+
+위 110 항목은 그날까지의 기록이다. 지금 허브는 사무실 Mac mini(`liomac@192.168.0.136`, 이 Mac의 SSH 별칭 `macmini`, 사무실 LAN에서만 접속)에서 돈다.
+
+- 주소(`ojak-hub.lapal.ai`), Access 애플리케이션 둘, 서비스 토큰은 그대로다. `hub.json`과 `hub-devices.json`을 110에서 그대로 복사해 이미 붙은 기기는 다시 등록하지 않았다.
+- Mac mini: `~/Applications/Ojak.app` 0.34.1(`ai.aam.service`). 허브는 `~/Library/LaunchAgents/ai.aam.hub.plist`가 앱 번들 안의 `aam-hub serve --port 4030`을 띄운다(4031 포함). 앱을 교체하면 `launchctl kickstart -k gui/501/ai.aam.hub`.
+- 전용 터널 `ojak-hub-macmini`(`5bf3006f-311a-46ce-9ade-eaea29357799`): `~/.cloudflared/config.yml`에 위 ingress 두 규칙만 있고, `~/Library/LaunchAgents/com.cloudflare.cloudflared.ojak-hub.plist`(로그 `~/Library/Logs/cloudflared-ojak-hub.log`)가 띄운다. DNS `ojak-hub.lapal.ai`는 이 터널의 CNAME이다(와일드카드보다 우선). 터널은 110의 `cert.pem`으로 만들었고 자격 파일 사본이 110 `~/.cloudflared/`에도 남아 있다.
+- LaunchAgent라 **Mac mini에 `liomac`이 화면 로그인돼 있어야** 허브와 터널이 뜬다. FileVault가 켜져 있어 자동 로그인은 쓸 수 없고, 암호화를 유지하기로 했다(2026-12-10 소유자 결정). 재부팅 뒤에는 화면이나 Jump Desktop으로 한 번 로그인해야 허브가 다시 뜬다.
+- 110: `ai.aam.hub`를 내리고 plist를 `ai.aam.hub.plist.moved-to-macmini-20261210`로 바꿨다. cloudflared 설정에서 허브 규칙 둘을 뺐다(이전 설정 `config.before-ojak-hub-move-20261210.yml`). 110의 Ojak 앱·서비스와 `hub*.json`은 그대로 남아 있다.
+- 구독 로그인은 옮기지 않았다(같은 refresh token을 두 기기에서 쓰면 서로 끊긴다). Mac mini에서 Claude·Codex에 새로 로그인하기 전까지 허브가 내주는 계정은 0개다.
+- 확인(이 Mac → Cloudflare → Mac mini): 토큰 붙인 `healthz` 36회 연속 0.34.1, 토큰 없이 `healthz`·`accounts`·`approvals`·`claimsx`·`claims/../accounts` → 403, `POST /hub/v1/claims` → 201, 이 Mac `aam hub status` "닿아요".
+
 ## 알려진 한계
 - **Cloudflare가 access token을 볼 수 있는 위치에 있다.** TLS가 Cloudflare에서 풀린다. refresh token과 API 키는 이 경로로 가지 않는다.
 - **허브 주소는 인터넷에서 이름으로 보인다.** 서비스 토큰이 없으면 Cloudflare가 막지만, 서비스 토큰은 모든 기기가 같이 쓰고 초대 문자열에 들어 있다. 기기 하나가 털리면 그 기기의 기기 키와 서비스 토큰이 함께 나간다(기기 키는 `revoke`, 서비스 토큰은 Rotate).

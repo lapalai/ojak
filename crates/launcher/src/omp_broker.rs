@@ -55,10 +55,7 @@ fn yaml_path() -> Result<PathBuf, ApiError> { Ok(home()?.join(".omp/agent/config
 fn token_path() -> Result<PathBuf, ApiError> { Ok(home()?.join(".omp/auth-broker.token")) }
 fn receipt_path(paths: &Paths) -> PathBuf { paths.home.join("omp-broker.receipt.json") }
 fn native_omp() -> PathBuf {
-    #[cfg(windows)]
-    { std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("omp/omp.exe")).unwrap_or_else(|| PathBuf::from("omp.exe")) }
-    #[cfg(unix)]
-    { home().map(|path| path.join(".local/bin/omp")).unwrap_or_else(|_| PathBuf::from("omp")) }
+    aam_protocol::native_omp().unwrap_or_else(|| PathBuf::from("omp"))
 }
 fn digest(bytes: &[u8]) -> String { let mut h = Sha256::new(); h.update(bytes); format!("sha256:{:x}", h.finalize()) }
 
@@ -346,7 +343,7 @@ fn require_executable(path: &Path) -> Result<PathBuf, ApiError> {
 
 #[cfg(unix)]
 fn agent_plist(paths: &Paths) -> Result<String, ApiError> {
-    let omp = require_executable(&std::env::var_os("OMP_NATIVE_BIN").map(PathBuf::from).unwrap_or_else(native_omp))?;
+    let omp = require_executable(&native_omp())?;
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>auth-broker</string><string>serve</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string></dict>\n</dict></plist>\n",
         xml_escape(&omp.to_string_lossy()),

@@ -148,15 +148,7 @@ fn user_home() -> Option<PathBuf> {
     aam_protocol::user_home()
 }
 fn native_omp() -> Option<PathBuf> {
-    std::env::var_os("OMP_NATIVE_BIN")
-        .map(PathBuf::from)
-        .or_else(|| {
-            #[cfg(windows)]
-            { std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|home| home.join("omp/omp.exe")) }
-            #[cfg(unix)]
-            { user_home().map(|home| home.join(".local/bin/omp")) }
-        })
-        .filter(|path| path.is_absolute())
+    aam_protocol::native_omp()
 }
 fn read_secret(path: PathBuf) -> Option<String> {
     fs::read_to_string(path).ok().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
@@ -1009,6 +1001,8 @@ pub struct NativeFailure {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub enabled: bool,
+    /// omp 연결은 꺼져 있고 허브 기기라서 토큰 창구만 연 상태. 이때 omp gateway는 뜨지 않는다.
+    pub hub_only: bool,
     pub listening: bool,
     pub port: u16,
     pub error: Option<String>,
@@ -1030,6 +1024,7 @@ impl Status {
         let limits = admission::Limits::derive(0, config.total);
         Self {
             enabled: false,
+            hub_only: false,
             listening: false,
             port: PORT,
             error: None,
@@ -1063,6 +1058,7 @@ pub struct Bridge {
     paths: Paths,
     state: Mutex<State>,
     enabled: AtomicBool,
+    hub_only: AtomicBool,
     /// 공개 모델 listener(`PORT`)가 열려 있는지.
     listening: AtomicBool,
     /// 내부 native broker listener(loopback, OS 할당 포트)가 열려 있는지와 그 포트.
@@ -1103,6 +1099,7 @@ impl Bridge {
             paths: service.paths.clone(),
             state: Mutex::new(State::default()),
             enabled: AtomicBool::new(false),
+            hub_only: AtomicBool::new(false),
             listening: AtomicBool::new(false),
             native_listening: AtomicBool::new(false),
             native_port: AtomicU16::new(0),
@@ -1345,6 +1342,7 @@ impl Bridge {
         let hub_only = !connected && hub::is_hub_host(&self.paths);
         let enabled = connected || hub_only;
         self.enabled.store(enabled, Ordering::SeqCst);
+        self.hub_only.store(hub_only, Ordering::SeqCst);
         if !enabled {
             let mut state = self.state();
             for gateway in &mut state.gateways {
@@ -1705,6 +1703,7 @@ impl Bridge {
         let snapshot = self.admission.snapshot();
         Status {
             enabled,
+            hub_only: self.hub_only.load(Ordering::SeqCst),
             listening: self.listening.load(Ordering::SeqCst),
             port: PORT,
             error: state.error.clone(),

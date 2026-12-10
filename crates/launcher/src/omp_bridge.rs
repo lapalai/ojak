@@ -98,13 +98,7 @@ const UPSTREAM: [(&str, &str); 5] = [
 const ROLE_BACKUP: &str = "omp-model-roles.json";
 
 pub(crate) fn omp() -> Result<PathBuf, ApiError> {
-    #[cfg(windows)]
-    let fallback = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        .map(|path| path.join("omp/omp.exe"))
-        .ok_or_else(|| error("HOME_UNAVAILABLE", "omp 설치 경로를 확인하지 못했어요."))?;
-    #[cfg(unix)]
-    let fallback = home()?.join(".local/bin/omp");
-    Ok(std::env::var_os("OMP_NATIVE_BIN").map(PathBuf::from).unwrap_or(fallback))
+    aam_protocol::native_omp().ok_or_else(|| error("HOME_UNAVAILABLE", "omp 설치 경로를 확인하지 못했어요."))
 }
 
 /// omp 자신의 설정 명령으로 값을 읽는다. 값이 없으면 `Null`.

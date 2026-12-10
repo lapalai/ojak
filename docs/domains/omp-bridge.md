@@ -9,7 +9,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - 서비스 쪽: `crates/service/src/bridge.rs` — `Bridge::start`(`:693`), `handle_connection`(`:1155`)·`handle_public`(`:1196`), `stream`(`:1370`), `choose`(`:327`), `spawn_gateway`(`:1920`)
 - 연결 예산·모델 대기열·본문 예약: `crates/service/src/bridge_admission.rs`(`Admission`·`Permit`·`BodyReservation`).
 - launcher 쪽: `crates/launcher/src/omp_bridge.rs`(`aam omp-bridge`), `omp_broker.rs`(`aam omp-broker`); Windows 로그인 자동 실행과 감독은 `omp_broker_windows.rs`.
-- 원래 omp 실행 파일: 환경 변수 `OMP_NATIVE_BIN`이 있으면 그 경로를 쓴다(launcher `omp_bridge.rs:107`·`omp_broker.rs:327`, 서비스 `bridge.rs:136`). 없으면 macOS는 `~/.local/bin/omp`, Windows는 `%LOCALAPPDATA%\omp\omp.exe`다.
+- 원래 omp 실행 파일: `aam_protocol::native_omp()` 한 곳에서 정한다(launcher `omp_bridge.rs`·`omp_broker.rs`, 서비스 `bridge.rs`가 함께 쓴다). 환경 변수 `OMP_NATIVE_BIN`이 있으면 그 경로다. 없으면 기본 위치(macOS `~/.local/bin/omp`, Windows `%LOCALAPPDATA%\omp\omp.exe`)를 쓰고, 거기 파일이 없을 때만 `PATH`의 절대 경로 폴더와 macOS의 `/usr/local/bin`·`/opt/homebrew/bin`에서 찾는다. `omp update`가 바꾸는 파일은 기본 위치이므로 기본 위치가 항상 우선이다.
 - 공식 CLI 인증: `crates/adapters/src/access*.rs`, `crates/service/src/bridge_native.rs`. Claude는 프로필별 macOS 키체인(항목이 없을 때만 `.credentials.json`) 또는 Windows 인증 파일, Codex는 파일 기반 `auth.json`을 읽는다. Codex의 다른 저장소 모드는 오래된 파일로 대체하지 않고 명시적으로 거절한다. 프로필·워크스페이스는 읽기 전후 공식 CLI로 확인한다.
 - 갱신 소유권: Claude의 공식 `/usage` 무추론 명령, Codex app-server의 `account/read {refreshToken:true}`가 원래 저장소와 잠금 규칙으로 갱신한다. Ojak은 refresh token을 복사·저장·재발급하지 않으며 access token과 실제 만료 시각만 메모리에서 중개한다.
 - omp 확장: `integrations/omp/aam-accounts.js` (설치 위치 `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/aam-accounts`)
