@@ -3,6 +3,13 @@
 ## 개요
 omp의 `ojak-*` 모델 요청은 `127.0.0.1:4020` 브릿지로 오고, 브릿지가 세션마다 계정을 골라 계정별 omp gateway(4101–4199)로 넘긴다. gateway는 원래 omp auth broker(:8765) 또는 공식 CLI의 access-only 인증 소스에서 해당 계정 하나만 본다. 설계 문서: `docs/specs/2026-09-26-aam-account-bridge.md`.
 
+**포트는 OS 사용자마다 한 묶음이다(`crates/protocol/src/ports.rs`).** 이 문서의 4020·4101–4199·8765는 기본 묶음(묶음 0)이다. 포트는 기계 전체에서 하나뿐이라 한 기계에서 OS 사용자 둘 이상이 omp 연결을 켜면 고정 포트가 부딪힌다. 그래서 `aam omp-broker connect`가 처음 연결할 때 묶음을 정해 `AAM_HOME/ports.json`(0600, 내 소유 파일만 읽음)에 적고 다시 바꾸지 않는다.
+- 파일이 없으면 기본 묶음이다. 이전 설치와 사용자가 하나인 기계는 그대로다.
+- 이 사용자가 이미 연결돼 있으면(연결 기록 `omp-broker.receipt.json` 또는 `bridge.json`이 있음) 기본 묶음을 그대로 적는다. 자기 서비스가 포트를 쓰고 있는 것을 다른 사용자로 오해하지 않는다.
+- 그렇지 않으면 브릿지·broker 포트를 실제로 열어 보고 둘 다 빈 첫 묶음을 고른다. 묶음 n은 기본값에 200×n을 더한다(묶음 1: 4220 / 4301–4399 / 8965). 묶음은 10개다.
+- 이 값을 쓰는 곳: 서비스의 브릿지 bind·gateway 포트 범위·broker 호출(`bridge.rs` `ports()`), omp `config.yml`의 `auth.broker.url`, broker LaunchAgent의 `--bind`(Windows는 서비스가 띄울 때), omp 확장 둘의 `INSTALLED_AAM_BRIDGE`(설치할 때 치환). 기본 묶음이면 plist·확장 내용이 이전 판과 바이트까지 같다.
+- 대상이 아닌 것: 허브(`aam-hub` 4030·4031, 한 사용자에서만 돌린다), 내부 인증 listener(원래 OS 할당 포트), Orca 패치의 사용률 조회(`http://127.0.0.1:4020/v1/admission` 고정 — 다른 묶음을 쓰는 사용자에서는 Orca의 Ojak 대기 표시가 동작하지 않는다).
+
 Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 공급자 로그인 중 하나만 있으면 된다. 같은 공급자·계정·워크스페이스가 양쪽에 있으면 broker를 우선해 중복 gateway를 만들지 않는다. Gemini(Antigravity)·Grok·Z.AI는 omp의 원래 공급자 로그인을 쓴다. 사용자는 원래 로그인 한 번만 하고, Ojak은 `ojak-*` 등록과 계정 배정을 자동 처리한다. 인증이 실제로 폐기됐을 때만 그 인증을 소유한 공식 CLI 또는 omp 공급자에서 다시 로그인한다.
 
 ## 구성

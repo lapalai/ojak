@@ -10,6 +10,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 const INSTALLED_AAM_HOME = undefined;
 const INSTALLED_AAM_WRITER = undefined;
 const INSTALLED_AAM_ENTRY = undefined;
+// 이 OS 사용자의 Ojak 브릿지 주소. 기본은 4020이고, 설치할 때 사용자별 포트로 바뀔 수 있다.
+const INSTALLED_AAM_BRIDGE = undefined;
+const BRIDGE_ORIGIN = INSTALLED_AAM_BRIDGE ?? 'http://127.0.0.1:4020';
 const WRITE_INTERVAL = 1_000;
 const HEARTBEAT_INTERVAL = 15_000;
 const BRANCH_LIMIT = 4_096;
@@ -30,7 +33,7 @@ function requestRoute(model) {
   try {
     const url = new URL(model.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return 'unknown';
-    const ojak = url.origin === 'http://127.0.0.1:4020';
+    const ojak = url.origin === BRIDGE_ORIGIN;
     if (ojak && model.transport === 'pi-native' && BRIDGE_PROVIDERS.has(model.provider)) return 'bridge';
     if (!ojak && model.transport !== 'pi-native' && DIRECT_PROVIDERS.has(model.provider)) return 'direct';
   } catch {}
