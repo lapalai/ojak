@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { blockingLogin, canStartLogin, cancelAndWait, findLoginJob, isTerminalLogin, loginFailure, loginProviderOf, loginStep, matchesRequest, mergeLoginStatus, parseLoginStatus, reflectedInSnapshot, reloginRequest, startArgs } from "./login.ts";
+import { afterBlockerStopped, blockingLogin, canStartLogin, cancelAndWait, findLoginJob, isTerminalLogin, loginFailure, loginProviderOf, loginStep, matchesRequest, mergeLoginStatus, parseLoginStatus, reflectedInSnapshot, reloginRequest, startArgs } from "./login.ts";
 import type { LoginStatus } from "./login.ts";
 import type { Account } from "./types.ts";
 
@@ -223,4 +223,12 @@ test("canceling a blocker resolves only after the job is terminal, and gives up 
   clock = 0;
   const stuck = { ...deps, status: async (id: string) => status({ id, state: "waiting" }) };
   await assert.rejects(cancelAndWait("j1", stuck, 2_000, 500), (error: { code: string; retryable: boolean }) => error.code === "LOGIN_CANCEL_TIMEOUT" && error.retryable);
+});
+
+test("after the blocker stops, a closed window starts nothing; an open one starts unless the blocker succeeded", () => {
+  assert.equal(afterBlockerStopped({ state: "canceled" }, false), "none");
+  assert.equal(afterBlockerStopped({ state: "succeeded" }, false), "none");
+  assert.equal(afterBlockerStopped({ state: "canceled" }, true), "start");
+  assert.equal(afterBlockerStopped({ state: "failed" }, true), "start");
+  assert.equal(afterBlockerStopped({ state: "succeeded" }, true), "succeeded");
 });

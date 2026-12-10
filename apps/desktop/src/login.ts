@@ -145,6 +145,12 @@ export async function cancelAndWait(id: string, deps: CancelWaitDeps, timeoutMs 
   return current;
 }
 
+/// 앞선 작업이 끝난 뒤 할 일. 창이 이미 닫혔으면(`open` false) 아무것도 시작하지 않는다: 사용자가 보지 않는 브라우저 로그인을 열면 안 된다.
+export function afterBlockerStopped(final: Pick<LoginStatus, "state">, open: boolean): "start" | "succeeded" | "none" {
+  if (!open) return "none";
+  return final.state === "succeeded" ? "succeeded" : "start";
+}
+
 /// 다시 로그인을 시작할 수 있는 구성원에서 요청을 만든다. 공식 CLI 계정이 우선이고, 없으면 omp가 만료를 보고한 계정이다.
 /// omp 계정이 Claude·Codex 것이면 앱이 공식 CLI로 로그인하므로 그 CLI가 설치돼 있어야 한다. xAI·Google은 omp의 공식 로그인을 쓴다.
 export function reloginRequest(members: readonly Account[], installed: (tool: string) => boolean): LoginRequest | null {

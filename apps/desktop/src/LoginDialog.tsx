@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Check, Circle, LoaderCircle } from "lucide-react";
 import { ActionFeedback, Busy, ErrorMessage, Modal, PrivacyContext } from "./components";
 import { cancelProviderLogin, listProviderLogins, providerLoginStatus, startProviderLogin, toApiError } from "./api";
-import { blockingLogin, canStartLogin, cancelAndWait, cancelableLogin, findLoginJob, isTerminalLogin, loginFailure, loginStep, mergeLoginStatus, reflectedInSnapshot } from "./login";
+import { afterBlockerStopped, blockingLogin, canStartLogin, cancelAndWait, cancelableLogin, findLoginJob, isTerminalLogin, loginFailure, loginStep, mergeLoginStatus, reflectedInSnapshot } from "./login";
 import type { LoginProvider, LoginRequest, LoginStatus } from "./login";
 import { privacyText, useAction } from "./state";
 import { intlLocale, t } from "./i18n";
@@ -52,6 +52,9 @@ export function LoginPanel({ request, autoStart = false, accounts, online = true
   /// 취소를 기다리는 사이 앞선 작업이 성공으로 끝났다. 새 로그인은 자동으로 시작하지 않는다.
   const [blockerSucceeded, setBlockerSucceeded] = useState(false);
   const syncedJob = useRef<string | null>(null);
+  /// 창이 열려 있는지. 취소를 기다리는 사이 창이 사라졌으면 새 로그인을 시작하지 않는다.
+  const open = useRef(true);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   const provider = loginProviderNames[request.provider];
   const relogin = Boolean(request.accountId);
   const target = request.accountName ? privacyText(request.accountName, masked) : null;
@@ -163,13 +166,14 @@ export function LoginPanel({ request, autoStart = false, accounts, online = true
         now: Date.now,
       });
       setBlocker(null);
-      if (final.state === "succeeded") {
+      const next = afterBlockerStopped(final, open.current);
+      if (next === "succeeded") {
         setBlockerSucceeded(true);
         start.clear();
         await onReload();
-        return;
+      } else if (next === "start") {
+        begin();
       }
-      begin();
     });
   };
   const blockerName = blocker
@@ -224,7 +228,7 @@ export function LoginPanel({ request, autoStart = false, accounts, online = true
     {!job && blockerSucceeded && <p className="field-help" role="status">{t("login.busy.otherSucceeded")}</p>}
     {errors.map(error => <ActionFeedback key={`${error.code}:${error.message}`} error={loginFailure(error)} message={null} />)}
     <div className="modal-footer">
-      <button type="button" onClick={onClose}>{t("common.close")}</button>
+      <button type="button" disabled={cancel.pending && blocker !== null} onClick={onClose}>{t("common.close")}</button>
       {!job && !attaching && busy && blocker && cancelableLogin(blocker.state) && <button type="button" disabled={!online || cancel.pending} onClick={cancelBlocker}>{cancel.pending ? <Busy label={t("login.canceling")} /> : t("login.busy.cancel")}</button>}
       {!job && !attaching && <button type="button" className="primary" disabled={!online || start.pending || cancel.pending || !canStartLogin(request)} onClick={begin}>{start.pending ? <Busy label={t("login.starting")} /> : <><ArrowUpRight size={15} />{t("login.start")}</>}</button>}
       {job && (state === "starting" || state === "waiting" || state === "verifying") && <button type="button" disabled={cancel.pending} onClick={stopLogin}>{cancel.pending ? <Busy label={t("login.canceling")} /> : t("login.cancel")}</button>}
