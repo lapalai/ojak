@@ -7,6 +7,7 @@ import { SessionsView } from "./SessionsView";
 import { UsageView } from "./UsageView";
 import { TokenUsageView } from "./TokenUsageView";
 import { SetupGuide, ServiceVersionNotice } from "./SetupGuide";
+import { HubFailoverDialog } from "./HubFailoverDialog";
 import { SettingsDialog, AddAccountDialog, IntegrationDialog, LaunchDialog, QuitDialog, ServiceDialog } from "./dialogs";
 import { ActionFeedback, ErrorMessage, PrivacyContext, Switch } from "./components";
 import { appInfo, getLanguage, refreshIntegrations, rpc, setPrivacy, updatesStatus } from "./api";
@@ -121,5 +122,6 @@ export default function App() {
     {isTauri() && <SetupGuide snapshot={snapshot} onAdd={tool => onAdd(tool)} onReload={onReload} onChanged={() => setSetupRevision(value => value + 1)} request={setupRequest} suspended={dialog !== null} masked={masked} />}
     {dialog?.kind === "settings" && <SettingsDialog snapshot={snapshot} onClose={() => setDialog(null)} />}
     {dialog?.kind === "quit" && <QuitDialog snapshot={snapshot} onClose={() => setDialog(null)} />}
+    {isTauri() && dialog === null && <HubFailoverDialog online={online} onChanged={onReload} />}
   </div></PrivacyContext.Provider>;
 }

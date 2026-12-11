@@ -763,6 +763,7 @@ impl Service {
                 bridge::hub_approve_rpc(&self.paths, request.code())
             }
             "hub.setAccountEnabled" => bridge::hub_set_account_enabled(self.bridge.get(), &self.paths, parse(params)?),
+            "hub.failover" => bridge::hub_failover_answer(self.bridge.get(), &self.paths, parse(params)?),
             "bridge.restartGateways" => match self.bridge.get() {
                 Some(bridge) => Ok(serde_json::json!({ "stopped": bridge.restart_gateways()? })),
                 None => Ok(serde_json::json!({ "stopped": 0 })),
