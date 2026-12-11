@@ -385,13 +385,24 @@ fn quota_recovered(block: &Block, buckets: &[QuotaBucket], now: i64) -> bool {
     found && scoped
 }
 
+/// 허브 계정의 한도 차단을 다시 확인하는 간격. 이 기기는 허브 계정의 사용량을 조회하지 못해(`account_view`가 빈 버킷)
+/// 한도가 실제로 풀려도 알 수 없다. 그래서 공급자가 알려 준 리셋 예상 시각까지 막지 않고, 이 간격이 지나면 차단을 풀어
+/// 다음 요청 한 번으로 다시 확인한다. 아직 소진이면 공급자가 곧바로 거절해 새 차단이 생긴다(계정당 이 간격에 한 번).
+const HUB_QUOTA_RECHECK_MS: i64 = 30 * 60_000;
+
 fn retain_quota_blocks(blocks: &mut Vec<Block>, gateways: &[Gateway], accounts: Option<&[Account]>, now: i64) {
-    blocks.retain(|block| block.until > now && !accounts.is_some_and(|accounts| {
-        gateways.iter().find(|gateway| gateway.key() == block.key).is_some_and(|gateway| {
-            let (buckets, enabled, _, _) = account_view(gateway, accounts, None, &PaidPolicy::default(), now);
-            enabled && quota_recovered(block, &buckets, now)
+    blocks.retain(|block| {
+        let gateway = gateways.iter().find(|gateway| gateway.key() == block.key);
+        if block.quota && gateway.is_some_and(|gateway| gateway.hub.is_some()) && now - block.observed_at >= HUB_QUOTA_RECHECK_MS {
+            return false;
+        }
+        block.until > now && !accounts.is_some_and(|accounts| {
+            gateway.is_some_and(|gateway| {
+                let (buckets, enabled, _, _) = account_view(gateway, accounts, None, &PaidPolicy::default(), now);
+                enabled && quota_recovered(block, &buckets, now)
+            })
         })
-    }));
+    });
 }
 
 /// 리셋 전까지 남은 한도를 시간당 얼마나 써야 다 쓰는지. 클수록 먼저 쓰는 게 이득이다.
@@ -5300,6 +5311,24 @@ mod tests {
         // 허브 연결을 끊으면 떠 있는 gateway가 물어도 넘기지 않는다.
         fs::remove_file(h.home.join("hub-client.json")).unwrap();
         assert!(get(h.native, "/hub/acc-9/v1/snapshot", Some(&h.native_token)).starts_with("HTTP/1.1 404 "));
+    }
+
+    /// 허브 계정은 이 기기가 사용량을 볼 수 없어, 한도 차단을 리셋 예상 시각까지 두면 실제로 풀린 뒤에도 계속 막힌다(실제로 난 문제).
+    /// 30분이 지나면 풀어서 다음 요청으로 다시 확인한다. 이 기기 계정의 차단과 속도 제한은 그대로다.
+    #[test]
+    fn a_hub_account_quota_block_is_rechecked_after_thirty_minutes_instead_of_waiting_for_the_reset() {
+        let hub = Gateway { identity: "email:h@example.test|org:o".into(), ..hub_gateway("https://hub.example.com", "h1", 5000) };
+        let local = Gateway { identity: "email:l@example.test|org:o".into(), hub: None, native_account: Some("n1".into()), port: 4102, ..hub_gateway("https://hub.example.com", "x", 5000) };
+        let t0 = 1_000_000_000_000;
+        let week = t0 + 5 * 24 * 60 * 60_000;
+        let block = |gateway: &Gateway, quota: bool| Block { key: gateway.key(), scope: Some("fable".into()), until: week, observed_at: t0, reason: String::new(), quota, estimate: false };
+        let mut blocks = vec![block(&hub, true), block(&local, true), block(&hub, false)];
+        let hub_key = hub.key();
+        let gateways = [hub, local];
+        retain_quota_blocks(&mut blocks, &gateways, None, t0 + HUB_QUOTA_RECHECK_MS - 1);
+        assert_eq!(blocks.len(), 3, "30분 전에는 그대로예요");
+        retain_quota_blocks(&mut blocks, &gateways, None, t0 + HUB_QUOTA_RECHECK_MS);
+        assert_eq!(blocks.iter().map(|block| (block.key == hub_key, block.quota)).collect::<Vec<_>>(), [(false, true), (true, false)]);
     }
 
     #[test]
