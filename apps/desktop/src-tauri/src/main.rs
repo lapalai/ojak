@@ -580,6 +580,7 @@ async fn rpc(method: String, params: Value) -> Result<Value, ApiError> {
         "hub.status",
         "hub.accounts",
         "hub.setAccountEnabled",
+        "hub.failover",
         "hub.approvals",
         "hub.approve",
     ]
@@ -2414,6 +2415,8 @@ struct TrayStatus {
     now: [MenuItem<tauri::Wry>; 3],
     tray: tauri::tray::TrayIcon<tauri::Wry>,
     app: tauri::AppHandle,
+    /// 이번 허브 장애에서 "로컬로 전환할까요?"를 이미 알렸는지. `ask`가 끝나면(답했거나 허브가 돌아옴) 지운다.
+    failover_alerted: std::cell::Cell<bool>,
 }
 
 impl TrayStatus {
@@ -2707,6 +2710,38 @@ impl TrayStatus {
         }
     }
 
+    /// 허브가 2분 넘게 닿지 않아 서비스가 `failover: ask`를 알리면, 장애마다 한 번 시스템 알림을 보내고 대시보드를 띄운다.
+    /// 질문 자체는 대시보드의 대화상자가 묻는다(`HubFailoverDialog`). 새 타이머 없이 기존 5초 트레이 조회에 얹는다.
+    /// 허브에 붙지 않은 기기(대부분)에는 RPC 하나 없이 끝난다: `hub-client.json`이 없으면 묻지 않는다.
+    fn notify_hub_failover(&self) {
+        use tauri_plugin_notification::NotificationExt;
+        let Ok(paths) = paths() else { return };
+        if !paths.home.join("hub-client.json").is_file() {
+            self.failover_alerted.set(false);
+            return;
+        }
+        let ask = aam_protocol::call(&paths, "hub.status", json!({})).is_ok_and(|status| status["failover"] == "ask");
+        if !ask {
+            self.failover_alerted.set(false);
+            return;
+        }
+        if self.failover_alerted.replace(true) {
+            return;
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(tr("Hub unreachable", "허브에 닿지 않아요", "Hub tidak terjangkau"))
+            .body(tr(
+                "The hub has been unreachable for over 2 minutes. Open Ojak to switch to this device's logins.",
+                "2분 넘게 허브에 닿지 않아요. Ojak에서 이 기기 로그인으로 전환할지 골라 주세요.",
+                "Hub tidak terjangkau lebih dari 2 menit. Buka Ojak untuk beralih ke login perangkat ini.",
+            ))
+            .show();
+        show_main(&self.app);
+    }
+
     /// 사용자가 켠 계정별 한도 회복 감시를 확인해 회복이 확인되면 한 번 알린다. 알림을 보냈을 때만 감시를 지운다.
     fn notify_recovery(&self, snapshot: &Snapshot) {
         use tauri_plugin_notification::NotificationExt;
@@ -2728,6 +2763,7 @@ impl TrayStatus {
                     self.update_now(&snapshot);
                     self.notify_expiring(&snapshot);
                     self.notify_recovery(&snapshot);
+                    self.notify_hub_failover();
                     Some(snapshot.policy)
                 }
                 Err(error) => {
@@ -3169,6 +3205,7 @@ fn main() {
                     now,
                     tray,
                     app: app_handle,
+                    failover_alerted: std::cell::Cell::new(false),
                 }
                 .poll(receiver)
             });

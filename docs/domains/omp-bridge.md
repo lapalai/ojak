@@ -131,7 +131,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 
 ### 기기 허브 연결 (0.32.0, [hub](hub.md), [스펙](../specs/2026-11-30-linux-and-device-hub.md))
 - 허브 기기: RPC `hub.accounts`(`bridge::hub_accounts_or_empty`)가 `{nativePort, accounts:[{id,provider,identityKey,accountKey,email,auth}]}`를 돌려준다. `email`은 identity에서 뽑은 표시용 값(`parse_identity`), `auth`는 계정의 `native::Source::auth_status().state`(`ok`·`unknown`·`failing`) 그대로다. 목록은 내부 listener가 access token을 내주는 공식 CLI 계정(`native_sources`)뿐이다. API 키 계정(`api_sources`)은 넣지 않고, 브릿지가 꺼져 있거나 내부 listener가 없으면 `nativePort: 0`·빈 목록이다. `aam-hub`만 이 RPC를 쓴다(허브는 `auth`를 `/hub/v1/accounts`에 그대로 싣는다).
-- 다른 기기: `AAM_HOME/hub-client.json`(`aam hub join`이 쓴다)이 있으면 sync마다 `GET <허브>/hub/v1/accounts`를 조회해(`bridge_hub.rs::hub_accounts`), 이 기기에 없는 `(공급자, identity)`만 gateway로 더한다. 이 기기의 omp broker 로그인과 공식 CLI 프로필이 항상 먼저다(`Origin::{Broker,Native,Hub}`). 허브 주소·기기 ID·계정이 바뀌면 그 gateway를 다시 띄운다.
+- 다른 기기: `AAM_HOME/hub-client.json`(`aam hub join`이 쓴다)이 있으면 sync마다 `GET <허브>/hub/v1/accounts`를 조회해(`bridge_hub.rs::hub_accounts`) 허브 계정을 gateway로 더한다. **허브가 먼저다(0.36.0).** 같은 `(공급자, identity)`가 이 기기의 omp broker 로그인이나 공식 CLI 프로필에도 있으면 허브 것을 쓰고, 이 기기 로그인은 쉬게 둔다(아래 "허브 우선과 로컬 대체"). 허브 주소·기기 ID·계정이 바뀌면 그 gateway를 다시 띄운다.
 - **허브 조회 상태·계정 끄기(앱 화면용).** sync의 허브 단계는 `Bridge::sync_hub`다. 조회마다 마지막 결과(`ok`·`unreachable`·`access-denied`·`unauthorized`)·`checked_at`·`failing_since`를 `State.hub_probe`에 남기고(연결 주소·기기가 바뀌면 이어 붙이지 않고, `hub-client.json`이 없어지면 지운다), 실패 문구와 gateway 유지 규칙은 그대로다.
   - RPC `hub.status`(`bridge::hub_status`): `{role: none|device, host, url, deviceId, joinedAt, state: ok|unreachable|access-denied|unauthorized|pending|inactive, checkedAt, failingSince, accounts:[{accountKey,provider,email,auth,enabled,local,running}]}`. `role`은 `hub-client.json`, `host`는 `hub.json`으로 판정한다. 브릿지가 없거나 꺼져 있으면 `state: "inactive"`, 연결은 있는데 아직 조회 전이면 `pending`이다. `accounts`는 마지막으로 받은 목록(실패 중에도 유지, `unauthorized`면 비움)에서 `ALIASES`에 없는 공급자를 뺀 것이고 `auth`는 허브가 알려 준 값(예전 허브라 없거나 모르는 값이면 `unknown`)이다. `local`은 같은 (공급자, identity)의 gateway가 허브 아닌 원천으로 떠 있는지, `running`은 허브 gateway 프로세스가 떠 있는지다. 기기 키·서비스 토큰은 담지 않는다.
   - RPC `hub.setAccountEnabled {accountKey, enabled}`(`bridge::hub_set_account_enabled`): 서비스 metadata 키 **`hubDisabledAccounts`**(끈 계정의 `account_key` 문자열 목록)에 저장하고 갱신된 `hub.status`를 돌려준다. 끄면 그 허브 gateway를 바로 내리고, 켜면 `synced_at`을 0으로 해 다음 tick에 띄운다. sync는 꺼진 계정을 `desired`에 넣지 않는다. 저장소를 읽지 못하면 아무것도 끄지 않은 것으로 본다. 허브가 알려 준 적 없는 `accountKey`는 `HUB_ACCOUNT_UNKNOWN`(이미 꺼 둔 키는 목록에서 사라졌어도 다시 켤 수 있다).
@@ -146,6 +146,16 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
   - `hub-client.json`을 지우면 다음 sync에 gateway를 내리고, 그 전에도 중계는 404로 거절한다.
 - access token은 응답 본문으로 서비스를 지나갈 뿐 저장하지 않고, gateway 프로세스의 메모리에만 남는다. 기기에는 허브 계정의 계정 행·사용량 관측이 없으므로 한도 여유를 모른 채 고른다(`account_view`는 빈 버킷·배정 포함으로 본다). 한도 응답을 받으면 기존 차단 규칙이 그대로 적용된다. 기기 간 합산 배정은 아직 없다.
 - `bridge.status.gateways[].source`가 로그인이 있는 곳을 알려 준다: `broker`·`native`·`api`·`hub`.
+
+### 허브 우선과 로컬 대체 (0.36.0, `bridge_failover.rs`)
+- `Bridge::sync`는 허브를 먼저 묻는다(`sync_hub`가 허브 원천 목록을 돌려준다). 허브가 내주는 키와 같은 이 기기 로그인(broker 키·공식 CLI 프로필)은 **쉬게 둔다**: `desired`에 넣지 않고, 공식 CLI 계정은 `native::Source`도 만들지 않는다. 쉬는 로그인은 gateway 프로세스(실측 계정당 약 137MB)도, `source.ready()`의 공식 CLI 인증 조회도 만들지 않는다. 쉬는 수는 `State.shadowed`다.
+- 쉬게 할 계정은 지금 받은 허브 목록과, 허브가 성공으로 답했을 때 저장해 둔 목록(서비스 metadata `hubCoveredAccounts`, 바뀔 때만 씀)의 합이다. 메모리의 `hub_known`은 서비스 재시작·허브 주소 변경으로 사라지므로, 그것만 보면 장애 중에 이 기기 로그인이 묻지 않고 넘어간다. 저장한 목록은 허브가 이 기기를 폐기했거나(`unauthorized`) `hub-client.json`이 없어지면 지운다. 이 기기에서 끈 허브 계정(`hubDisabledAccounts`)은 쉬게 하지 않는다.
+- 허브에 닿지 못해도 받아 둔 목록(`hub_known`)으로 허브 gateway를 유지한다(이전과 같다). 실패가 이어진 시각은 `hub_probe.failing_since`다.
+- `failover::Failover`가 `PROMPT_AFTER_MS`(2분) 넘게 닿지 않고 `shadowed > 0`이면 `hub.status.failover`를 `ask`로 알린다. 자동으로 넘어가지 않는다: 같은 구독을 두 곳에서 갱신하면 서로 로그인을 끊을 수 있어 사람이 정한다.
+  - RPC `hub.failover {useLocal}`(`bridge::hub_failover_answer`): `true`면 `Mode::Local`이 되어 다음 sync부터 쉬던 로그인이 그 키를 차지한다(source를 만들어 인증을 확인하고, 쓸 수 있을 때만 gateway를 허브에서 바꾼다. 쓸 수 없으면 받아 둔 허브 gateway가 계속 맡는다). `false`면 이번 장애 동안 묻지 않는다(`declined`). 로컬 사용 중 `false`면 허브 우선으로 돌아간다. 물을 상태가 아니면 `HUB_FAILOVER_STALE`.
+  - 허브가 다시 닿으면(`observe(true)`) 묻지 않고 허브 우선으로 돌아가며 거절 기록도 지운다. 다음 장애는 2분 뒤 다시 묻는다. 상태는 메모리에만 있어 서비스가 다시 시작하면 허브 우선이다.
+  - 로그: `bridge.log`에 `<ms> hub-failover use-local|wait-for-hub|returned-to-hub` 한 줄.
+- 앱: 트레이의 5초 조회(`TrayStatus::notify_hub_failover`)가 `hub-client.json`이 있을 때만 `hub.status`를 읽고, `ask`가 되면 장애마다 시스템 알림 한 번과 함께 대시보드를 띄운다. 질문은 대시보드의 `HubFailoverDialog`(창이 보일 때 10초마다 읽음)가 한다. 닫기(X·Esc)는 답이 아니라 이 장애 동안 숨김이다. 기기 허브 화면은 `local`·`declined` 상태와 전환 버튼을 보인다.
 
 ## 주의
 - gateway는 상속된 `OMP_*`/`PI_*` 환경을 지우고 계정별 전용 `PI_CODING_AGENT_DIR=<AAM_HOME>/bridge/agent/<account_key(gateway key)>`로(0.30.0: 모델 캐시 `models.db`를 계정끼리 공유하면 낮은 플랜 목록이 다른 계정을 덮어 `Unknown model`이 났다) 띄운다. 안 그러면 사용자 설정이 요청을 다시 브릿지로 돌려 루프가 된다 (`bridge.rs:1943-1956`).

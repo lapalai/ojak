@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launc
 default-members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launcher", "crates/hub"]
 
 [workspace.package]
-version = "0.35.1"
+version = "0.36.0"
 edition = "2021"
 license = "MIT"
 authors = ["lapal"]

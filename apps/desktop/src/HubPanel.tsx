@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { hubApprovals, hubApprove, hubHostApprovals, hubHostApprove, hubHostInfo, hubJoin, hubLeave, hubPair, hubRequestCancel, hubRequestStart, hubRequestStatus, hubRevoke, toApiError } from "./api";
+import { answerHubFailover, hubApprovals, hubApprove, hubHostApprovals, hubHostApprove, hubHostInfo, hubJoin, hubLeave, hubPair, hubRequestCancel, hubRequestStart, hubRequestStatus, hubRevoke, toApiError } from "./api";
 import type { HubClaim, HubDevice, HubHostInfo, HubInvite, HubShared, HubStatus } from "./api";
 import { ActionFeedback, Badge, Busy, Dot, ErrorMessage, Modal } from "./components";
 import { canonicalProvider, relativeTime, useAction, useWindowVisible } from "./state";
@@ -248,6 +248,8 @@ function HubJoinedPanel({ hub, masked, online, onRefresh, onShowTools }: { hub: 
   const [leaving, setLeaving] = useState(false);
   const leave = useAction();
   const recheck = useAction();
+  const failoverAction = useAction();
+  const switchSource = (useLocal: boolean) => { void failoverAction.run(async () => { await answerHubFailover(useLocal); await onRefresh(); }); };
   const badge = hubBadge(hub.state);
   const banner = hubBanner(hub.state);
   const remote = remoteHubAccounts(hub);
@@ -273,6 +275,15 @@ function HubJoinedPanel({ hub, masked, online, onRefresh, onShowTools }: { hub: 
         {banner === "inactive" && <button type="button" className="button" onClick={onShowTools}>{t("hub.goTools")}</button>}
       </div>}
       {bannerView?.note && <div className="conn-note">{bannerView.note}</div>}
+      {hub.failover === "local" && <div className="conn-banner warn" role="status">
+        <span>{t("hub.failover.usingLocal")}</span>
+        <button type="button" className="button" disabled={failoverAction.pending} onClick={() => switchSource(false)}>{t("hub.failover.backToHub")}</button>
+      </div>}
+      {(hub.failover === "declined" || hub.failover === "ask") && <div className="conn-banner warn" role="status">
+        <span>{t("hub.failover.available")}</span>
+        <button type="button" className="button" disabled={failoverAction.pending} onClick={() => switchSource(true)}>{t("hub.failover.useLocal")}</button>
+      </div>}
+      <ActionFeedback error={failoverAction.error} message={null} />
       <dl className="conn-facts">
         <dt>{t("hub.fact.device")}</dt><dd>{hub.deviceId ?? "—"}{hub.joinedAt ? ` · ${t("hub.fact.joined", { date: registeredDate(hub.joinedAt) })}` : ""}</dd>
         <dt>{t("hub.fact.checked")}</dt><dd>{hub.checkedAt ? `${relativeTime(hub.checkedAt)} · ${t("hub.fact.interval")}` : t("hub.fact.notYet")}</dd>

@@ -193,10 +193,9 @@ pub fn setup_status(paths: &Paths) -> SetupStatus {
             allocation: allocation_for(paths, snapshot.as_ref(), tool),
         })
         .collect();
-    let configured = snapshot.is_some()
-        && shell
-        && tools.iter().any(|t| t.account)
-        && tools.iter().all(|t| !t.account || t.connected);
+    // 이 기기에 로그인이 없어도 기기 허브에서 계정을 받아 쓰면 설정된 것이다(허브 계정은 omp 연결로만 쓰므로 명령 연결은 따지지 않는다).
+    let hub = snapshot.is_some() && call(paths, "hub.status", serde_json::json!({})).is_ok_and(|hub| borrows_hub_account(&hub));
+    let configured = is_configured(snapshot.is_some(), shell, &tools, hub);
     let omp_detected = snapshot.as_ref().is_some_and(|snapshot| snapshot.tools.iter().any(|tool| tool.id == "omp" && tool.installed));
     let mut status = SetupStatus {
         service: snapshot.is_some(),
@@ -226,6 +225,18 @@ pub fn setup_status(paths: &Paths) -> SetupStatus {
     }
     include_path_shadow(&mut status, &install::shadowed_tools());
     status
+}
+
+/// 첫 실행 준비가 끝났는지. 서비스와 터미널 PATH가 있고, 이 기기에 실행 가능한 계정이 있으면 그 도구의 명령이 연결돼 있어야 한다.
+/// 이 기기 계정이 하나도 없어도 기기 허브에서 받는 계정이 있으면 끝난 것이다.
+fn is_configured(service: bool, shell: bool, tools: &[ToolSetup], hub: bool) -> bool {
+    service && shell && (tools.iter().any(|t| t.account) || hub) && tools.iter().all(|t| !t.account || t.connected)
+}
+
+/// 기기 허브에서 받아 쓰는 계정이 있는지(`hub.status`). 이 기기에서 켜 둔 계정만 센다.
+/// 준비 화면과 omp 연결(`omp_bridge::connect`)이 같은 규칙을 쓴다: 허브 계정만 있는 기기도 계정이 있는 것이다.
+pub fn borrows_hub_account(hub: &serde_json::Value) -> bool {
+    hub["role"] == "device" && hub["accounts"].as_array().is_some_and(|accounts| accounts.iter().any(|account| account["enabled"] == true))
 }
 
 /// 계정이 곧 확인될 수 있는 사유. 조회·로그인 확인이 끝나면 달라질 수 있어 첫 조회 중에는 '확인 중'으로 본다.
@@ -443,6 +454,34 @@ mod tests {
             notices: Vec::new(),
             service_version_mismatch: false,
         }
+    }
+
+    fn tool(account: bool, connected: bool) -> ToolSetup {
+        ToolSetup { tool: "claude".into(), account, connected, verified: None, verification_error: None,
+            allocation: Allocation { state: "none".into(), candidates: 0, eligible: 0, codes: Vec::new(), error_code: None } }
+    }
+
+    #[test]
+    fn a_device_that_only_borrows_hub_accounts_is_configured() {
+        // 이 기기 로그인 없음 + 허브 계정 있음 → 준비 화면을 다시 띄우지 않는다.
+        assert!(is_configured(true, true, &[tool(false, false)], true));
+        assert!(!is_configured(true, true, &[tool(false, false)], false));
+        // 이 기기 계정이 있으면 그 명령 연결은 여전히 필요하다.
+        assert!(!is_configured(true, true, &[tool(true, false)], true));
+        assert!(is_configured(true, true, &[tool(true, true)], false));
+        // 서비스나 터미널 PATH가 없으면 허브 계정이 있어도 끝나지 않았다.
+        assert!(!is_configured(false, true, &[tool(false, false)], true));
+        assert!(!is_configured(true, false, &[tool(false, false)], true));
+    }
+
+    #[test]
+    fn only_enabled_accounts_of_a_joined_device_count_as_borrowed() {
+        assert!(borrows_hub_account(&serde_json::json!({"role": "device", "accounts": [{"enabled": true, "running": false}]})));
+        // 이 기기에서 모두 끈 경우, 허브에 붙지 않은 경우, 응답이 없는 경우는 아니다.
+        assert!(!borrows_hub_account(&serde_json::json!({"role": "device", "accounts": [{"enabled": false}]})));
+        assert!(!borrows_hub_account(&serde_json::json!({"role": "device", "accounts": []})));
+        assert!(!borrows_hub_account(&serde_json::json!({"role": "none", "accounts": [{"enabled": true}]})));
+        assert!(!borrows_hub_account(&serde_json::Value::Null));
     }
 
     #[test]

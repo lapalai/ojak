@@ -316,13 +316,6 @@ pub(crate) fn has_native_account(snapshot: &Value) -> bool {
         }))
 }
 
-/// 기기 허브에서 받아 쓰는 계정이 있는지(`hub.status`). 이 기기에서 켜 둔 계정만 센다.
-/// 허브 계정만 있는 기기도 gateway가 뜨므로 omp 확장을 설치할 수 있어야 한다.
-pub(crate) fn has_hub_account(hub: &Value) -> bool {
-    hub["role"] == "device"
-        && hub["accounts"].as_array().is_some_and(|accounts| accounts.iter().any(|account| account["enabled"] == true))
-}
-
 
 fn extension_error(error: Box<dyn std::error::Error>) -> ApiError {
     ApiError::new("EXTENSION_FAILED", error.to_string())
@@ -360,7 +353,7 @@ pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
     // 계정이 없으면 gateway가 생기지 않는다. 30초를 기다리지 않고 다음 행동을 알려 준다.
     // 계정은 셋 중 하나면 된다: 이 기기의 공식 CLI 로그인, omp의 원래 공급자 로그인, 기기 허브에서 받는 계정.
     if !has_native_account(&snapshot)
-        && !call(paths, "hub.status", json!({})).is_ok_and(|hub| has_hub_account(&hub))
+        && !call(paths, "hub.status", json!({})).is_ok_and(|hub| aam_launcher::setup::borrows_hub_account(&hub))
         && omp_broker::logged_in_providers().is_ok_and(|providers| !has_upstream_account(&providers))
     {
         return Err(error("BRIDGE_NOT_READY", NO_OMP_ACCOUNT));
@@ -513,16 +506,6 @@ mod tests {
         assert!(!has_upstream_account(&owned(&["ojak-claude", "aam-zai"])));
         assert!(has_upstream_account(&owned(&["anthropic"])));
         assert!(has_upstream_account(&owned(&["openai-codex", "ojak-codex"])));
-    }
-
-    #[test]
-    fn a_device_that_only_borrows_hub_accounts_counts_as_having_an_account() {
-        assert!(has_hub_account(&json!({"role": "device", "accounts": [{"enabled": true, "running": false}]})));
-        // 이 기기에서 모두 끈 경우, 허브에 붙지 않은 경우, 허브 기기 자신은 해당하지 않는다.
-        assert!(!has_hub_account(&json!({"role": "device", "accounts": [{"enabled": false}]})));
-        assert!(!has_hub_account(&json!({"role": "device", "accounts": []})));
-        assert!(!has_hub_account(&json!({"role": "none", "accounts": [{"enabled": true}]})));
-        assert!(!has_hub_account(&Value::Null));
     }
 
 

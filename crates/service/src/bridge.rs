@@ -12,6 +12,8 @@ mod admission;
 mod api_key;
 #[path = "bridge_hub.rs"]
 mod hub;
+#[path = "bridge_failover.rs"]
+mod failover;
 
 use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
 use hub::{hub_accounts, read_hub_client, HubAccount, HubClient, HubFailure};
@@ -834,6 +836,12 @@ struct HubProbe {
 /// 이 기기에서 쓰지 않기로 한 허브 계정(`account_key` 목록)을 담는 서비스 metadata 키.
 const HUB_DISABLED_KEY: &str = "hubDisabledAccounts";
 
+/// 허브가 맡았던 계정의 `(공급자, identity)` 목록을 담는 서비스 metadata 키. 허브가 성공으로 답한 목록만 저장한다.
+/// 이 목록에 있는 이 기기 로그인은 허브에 닿지 못하는 동안에도 쉰다(사용자가 로컬 전환을 허락할 때까지). 메모리의
+/// `hub_known`은 서비스가 다시 시작하거나 허브 주소가 바뀌면 사라지므로, 그것만 보면 장애 중에 묻지 않고 로컬로 넘어간다.
+/// 허브가 이 기기를 폐기했거나(`unauthorized`) 사용자가 허브를 떠나면(`hub-client.json` 없음) 지운다.
+const HUB_COVERED_KEY: &str = "hubCoveredAccounts";
+
 /// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
 #[derive(Clone, PartialEq, Eq)]
 enum Origin {
@@ -873,6 +881,12 @@ struct State {
     hub_known: Option<(HubClient, Vec<HubAccount>)>,
     /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
     hub_probe: Option<HubProbe>,
+    /// 허브 우선·로컬 대체 결정(`bridge_failover.rs`).
+    failover: failover::Failover,
+    /// 허브 것에 가려 쉬고 있는 이 기기 로그인 수. 마지막 동기화가 정한다. 앱이 "로컬로 전환" 팝업을 띄울지 판단한다.
+    shadowed: usize,
+    /// 마지막으로 저장한 `HUB_COVERED_KEY` 값. 같으면 다시 쓰지 않는다. `None`이면 이 프로세스에서 아직 쓰지 않았다.
+    hub_covered: Option<BTreeSet<(String, String)>>,
     native_errors: BTreeMap<String, String>,
     /// 서비스가 마지막으로 broker를 띄운 시각과 그 프로세스(Windows 작업 스케줄러 대체 경로).
     #[cfg(windows)]
@@ -1140,6 +1154,22 @@ impl Bridge {
         self.service.lock().and_then(|store| metadata::<Vec<String>>(&store.connection, HUB_DISABLED_KEY)).ok().flatten().unwrap_or_default().into_iter().collect()
     }
 
+    /// 허브가 맡는(맡았던) 계정의 `(공급자, identity)`. 저장소를 읽지 못하면 비어 있는 것으로 본다.
+    fn hub_covered(&self) -> BTreeSet<(String, String)> {
+        self.service.lock().and_then(|store| metadata::<Vec<(String, String)>>(&store.connection, HUB_COVERED_KEY)).ok().flatten().unwrap_or_default().into_iter().collect()
+    }
+
+    /// 바뀌었을 때만 쓴다. 평소의 60초 동기화는 같은 목록이라 디스크에 쓰지 않는다.
+    fn store_hub_covered(&self, covered: &BTreeSet<(String, String)>) {
+        if self.state().hub_covered.as_ref() == Some(covered) {
+            return;
+        }
+        // 상태 잠금과 서비스 DB 잠금을 함께 잡지 않는다.
+        let saved = self.service.lock().and_then(|store| set_metadata(&store.connection, HUB_COVERED_KEY, &covered.iter().collect::<Vec<_>>())).is_ok();
+        // 저장에 실패하면 캐시를 채우지 않아 다음 동기화가 다시 쓴다.
+        self.state().hub_covered = saved.then(|| covered.clone());
+    }
+
     fn record_hub_probe(&self, client: &HubClient, outcome: &'static str) {
         let at = now_ms();
         let mut state = self.state();
@@ -1152,23 +1182,33 @@ impl Bridge {
         state.hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: outcome, checked_at: at, failing_since });
     }
 
-    /// `hub-client.json`이 있으면 허브에 계정 목록을 묻고, 이 기기에서 끄지 않은 계정을 `desired`에 더한다.
-    /// 조회 결과는 `hub_probe`에 남긴다. 허브에 닿았는지(목록을 받았는지)를 돌려준다.
-    fn sync_hub(&self, desired: &mut BTreeMap<(String, String), Origin>, failures: &mut Vec<String>) -> bool {
+    /// `hub-client.json`이 있으면 허브에 계정 목록을 묻고, 이 기기에서 끄지 않은 허브 계정의 원천을 돌려준다.
+    /// 조회 결과는 `hub_probe`에 남기고 허브 우선·로컬 대체 상태(`failover`)에 반영한다. 허브에 닿았는지도 돌려준다.
+    /// 우선순위는 호출자(`sync`)가 정한다: 허브 계정이 이 기기 로그인보다 먼저다(로컬로 전환한 동안만 반대).
+    fn sync_hub(&self, failures: &mut Vec<String>) -> (BTreeMap<(String, String), Origin>, bool) {
+        let mut origins = BTreeMap::new();
         let Some(client) = read_hub_client(&self.paths) else {
-            let mut state = self.state();
-            state.hub_known = None;
-            state.hub_probe = None;
-            return false;
+            {
+                let mut state = self.state();
+                state.hub_known = None;
+                state.hub_probe = None;
+            }
+            // 허브를 떠났다: 이 기기 로그인을 더 쉬게 둘 이유가 없다.
+            self.store_hub_covered(&BTreeSet::new());
+            return (origins, false);
         };
         let known = self.state().hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts);
         let (accounts, outcome) = match hub_accounts(&client) {
             Ok(accounts) => {
                 self.state().hub_known = Some((client.clone(), accounts.clone()));
+                // 허브가 직접 알려 준 목록만 "허브가 맡는 계정"으로 기억한다. 허브에서 빠진 계정은 여기서 빠져 이 기기 로그인이 돌아온다.
+                self.store_hub_covered(&accounts.iter().filter(|account| supported_hub_provider(&account.provider)).map(|account| (account.provider.clone(), account.identity.clone())).collect());
                 (accounts, "ok")
             }
             Err(HubFailure::Unauthorized) => {
                 self.state().hub_known = None;
+                // 허브가 이 기기를 지웠다. 장애가 아니므로 이 기기 로그인으로 돌아간다.
+                self.store_hub_covered(&BTreeSet::new());
                 failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
                 (Vec::new(), "unauthorized")
             }
@@ -1182,14 +1222,18 @@ impl Bridge {
             }
         };
         self.record_hub_probe(&client, outcome);
+        let reached = outcome == "ok";
+        if self.state().failover.observe(reached) {
+            self.write_log_line(&format!("{} hub-failover returned-to-hub", now_ms()));
+        }
         // 네트워크 조회가 끝난 뒤에 읽어, 조회 중에 끈 계정이 다시 살아나지 않게 한다.
         let disabled = self.hub_disabled();
         for account in accounts.into_iter().filter(|account| supported_hub_provider(&account.provider) && !disabled.contains(&account_key(&account.identity))) {
-            desired.entry((account.provider, account.identity)).or_insert_with(|| Origin::Hub(HubBinding {
+            origins.insert((account.provider, account.identity), Origin::Hub(HubBinding {
                 url: client.url.clone(), device_id: client.device_id.clone(), account: account.id,
             }));
         }
-        outcome == "ok"
+        (origins, reached)
     }
 
     /// listener 하나를 받아 연결마다 예산(`admission`)을 확인하고 처리 스레드를 띄운다.
@@ -1436,9 +1480,24 @@ impl Bridge {
                 return;
             }
         };
-        let mut desired: BTreeMap<(String, String), Origin> = snapshot.oauth.iter()
-            .filter(|(provider, _)| ALIASES.iter().any(|(_, original)| original == provider))
-            .cloned().map(|key| (key, Origin::Broker)).collect();
+        // 허브 우선: 허브가 내주는 계정은 이 기기 로그인(omp broker·공식 CLI)보다 먼저다. 그래서 허브를 먼저 묻는다.
+        // 허브에 가려진 이 기기 로그인은 쉬게 둔다: gateway를 띄우지 않고, 공식 CLI 인증 조회(source)도 만들지 않는다.
+        // 사용자가 장애 중에 로컬 전환을 허락했으면(`failover`) 이 기기 로그인이 이긴다.
+        //
+        // 쉬게 할 계정은 "지금 받은 허브 목록"이 아니라 "허브가 맡는다고 마지막으로 확인한 목록"(저장됨)으로 정한다.
+        // 허브에 닿지 못해 목록이 비었을 때(서비스 재시작 직후의 장애 등) 이 기기 로그인이 묻지 않고 넘어가면 안 된다.
+        let (hub_origins, hub_ok) = self.sync_hub(&mut failures);
+        let local_first = self.state().failover.mode() == failover::Mode::Local;
+        let covered = self.hub_covered();
+        let hub_disabled = self.hub_disabled();
+        let resting = |key: &(String, String)| {
+            !local_first && !hub_disabled.contains(&account_key(&key.1)) && (hub_origins.contains_key(key) || covered.contains(key))
+        };
+        let mut shadowed = BTreeSet::new();
+        let mut desired: BTreeMap<(String, String), Origin> = BTreeMap::new();
+        for key in snapshot.oauth.iter().filter(|(provider, _)| ALIASES.iter().any(|(_, original)| original == provider)) {
+            if resting(key) { shadowed.insert(key.clone()); } else { desired.insert(key.clone(), Origin::Broker); }
+        }
         let mut native_ids = BTreeSet::new();
         let mut native_errors = BTreeMap::new();
         let mut api_ids = BTreeSet::new();
@@ -1496,6 +1555,10 @@ impl Bridge {
             };
             let key = (provider.to_owned(), identity.clone());
             if desired.contains_key(&key) { continue; }
+            if resting(&key) {
+                shadowed.insert(key);
+                continue;
+            }
             let id = account.id.clone();
             let (source, binding_changed) = {
                 let mut sources = self.native_sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -1531,8 +1594,11 @@ impl Bridge {
                 }
             }
         }
-        // 기기 허브: 이 기기에 로그인이 없는 계정만 채운다. 같은 (공급자, identity)가 이 기기에 있으면 그쪽이 이긴다.
-        let hub_ok = self.sync_hub(&mut desired, &mut failures);
+        // 허브 계정을 채운다. 위에서 가린 키는 비어 있으므로 허브가 들어가고, 로컬 전환 중이면 이 기기 로그인이 이미 차지했다.
+        for (key, origin) in hub_origins {
+            desired.entry(key).or_insert(origin);
+        }
+        self.state().shadowed = shadowed.len();
         self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| native_ids.contains(id));
         self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| api_ids.contains(id));
         // 이후 신규 연결 admission의 내부 예약량에만 쓰인다. 이미 받은 연결은 끊지 않는다. 허브 계정 gateway도 내부 listener에 long-poll을 건다.
@@ -3824,6 +3890,7 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
     let mut outcome = "inactive";
     let (mut checked_at, mut failing_since) = (None, None);
     let mut accounts = Vec::new();
+    let mut failover = failover::Prompt::None;
     if let Some(bridge) = bridge {
         let disabled = bridge.hub_disabled();
         let active = bridge.enabled.load(Ordering::SeqCst);
@@ -3837,6 +3904,7 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
                 failing_since = probe.failing_since;
             }
         }
+        failover = state.failover.prompt(failing_since, state.shadowed, now_ms());
         for account in known.into_iter().filter(|account| supported_hub_provider(&account.provider)) {
             let same = |gateway: &Gateway| gateway.provider == account.provider && gateway.identity == account.identity;
             let local = state.gateways.iter().any(|gateway| gateway.hub.is_none() && same(gateway));
@@ -3851,7 +3919,35 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
     json!({
         "role": "device", "host": host, "url": client.url, "deviceId": client.device_id, "joinedAt": client.joined_at,
         "state": outcome, "checkedAt": checked_at, "failingSince": failing_since, "accounts": accounts,
+        "failover": failover.as_str(),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HubFailoverAnswer {
+    use_local: bool,
+}
+
+/// `hub.failover {useLocal}`: 허브 장애 팝업의 답. `true`면 허브에 가려 쉬던 이 기기 로그인으로 전환하고(다음 동기화가 띄운다),
+/// `false`면 이번 장애 동안 허브를 기다린다. 로컬로 쓰는 중에 `false`면 허브 우선으로 돌아간다.
+/// 물을 상태가 아니면(허브가 이미 돌아왔거나 이미 답함) `HUB_FAILOVER_STALE`이다. 응답은 새 `hub.status`다.
+pub(crate) fn hub_failover_answer(bridge: Option<&Arc<Bridge>>, paths: &Paths, request: HubFailoverAnswer) -> Result<Value, ApiError> {
+    let Some(bridge) = bridge else {
+        return Err(ApiError::new("HUB_FAILOVER_STALE", "지금은 바꿀 것이 없어요."));
+    };
+    {
+        let mut state = bridge.state();
+        let failing_since = state.hub_probe.as_ref().and_then(|probe| probe.failing_since);
+        let shadowed = state.shadowed;
+        if !state.failover.answer(request.use_local, failing_since, shadowed, now_ms()) {
+            return Err(ApiError::new("HUB_FAILOVER_STALE", "허브 상태가 그사이 바뀌었어요. 화면을 새로 불러와 주세요."));
+        }
+        // 다음 tick이 바로 동기화해 원천을 바꾼다.
+        state.synced_at = 0;
+    }
+    bridge.write_log_line(&format!("{} hub-failover {}", now_ms(), if request.use_local { "use-local" } else { "wait-for-hub" }));
+    Ok(hub_status(Some(bridge), paths))
 }
 
 /// `hub.approvals`: 이 기기가 붙은 허브에서 승인을 기다리는 새 기기(이름·시각만. 코드는 보여 주지 않는다).
@@ -5207,7 +5303,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_gateways_survive_only_while_the_hub_binding_is_unchanged_and_never_shadow_a_local_login() {
+    fn hub_gateways_survive_only_while_the_hub_binding_is_unchanged() {
         let make = |identity: &str, account: &str| Gateway { identity: identity.into(), ..hub_gateway("https://hub.example.com", account, 5000) };
         let hub = |account: &str, device: &str| Origin::Hub(HubBinding { url: "https://hub.example.com".into(), device_id: device.into(), account: account.into() });
         let mut gateways = vec![make("same", "h1"), make("rejoined", "h2"), make("local-now", "h3"), make("gone", "h4")];
@@ -5215,13 +5311,10 @@ mod tests {
         desired.insert(("anthropic".into(), "same".into()), hub("h1", "ab12cd34"));
         // 다시 등록해 기기 ID가 바뀌면 예전 연결로 뜬 gateway는 내린다.
         desired.insert(("anthropic".into(), "rejoined".into()), hub("h2", "ffffffff"));
-        // 같은 계정에 이 기기 로그인이 생기면 그쪽이 이긴다.
+        // 로컬로 전환해 같은 계정의 원천이 이 기기 로그인이 되면 허브 gateway는 내린다.
         desired.insert(("anthropic".into(), "local-now".into()), Origin::Native("n1".into()));
         retain_gateways(&mut gateways, &desired, 5000);
         assert_eq!(gateways.iter().map(|gateway| gateway.identity.as_str()).collect::<Vec<_>>(), ["same"]);
-        // `entry().or_insert_with`가 sync에서 쓰는 우선순위다: 이미 있는 원천을 허브가 덮지 않는다.
-        desired.entry(("anthropic".into(), "local-now".into())).or_insert_with(|| hub("h3", "ab12cd34"));
-        assert!(desired[&("anthropic".to_owned(), "local-now".to_owned())] == Origin::Native("n1".into()));
         // 허브 gateway도 내부 listener를 broker로 쓰므로, 내부 포트가 바뀌면 다시 띄운다.
         retain_gateways(&mut gateways, &desired, 5001);
         assert!(gateways.is_empty());
@@ -5242,8 +5335,8 @@ mod tests {
 
     /// 허브에서 계정을 받는 sync 한 번: (desired, 허브에 닿았는지, 실패 문구).
     fn sync_hub_once(h: &Harness) -> (BTreeMap<(String, String), Origin>, bool, Vec<String>) {
-        let (mut desired, mut failures) = (BTreeMap::new(), Vec::new());
-        let reached = h.bridge.sync_hub(&mut desired, &mut failures);
+        let mut failures = Vec::new();
+        let (desired, reached) = h.bridge.sync_hub(&mut failures);
         (desired, reached, failures)
     }
 
@@ -5315,6 +5408,112 @@ mod tests {
         sync_hub_once(&h);
         assert!(h.bridge.state().hub_probe.is_none() && h.bridge.state().hub_known.is_none());
         assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["role"], "none");
+    }
+
+    /// 허브 우선: 같은 계정이 이 기기에도 로그인돼 있으면 허브 것을 쓰고, 이 기기 로그인은 쉬게 둔다(인증 조회 source도 만들지 않는다).
+    /// 허브가 2분 넘게 닿지 않으면 묻고, 허락하면 이 기기 로그인이 그 자리에 들어간다. 허브가 돌아오면 묻지 않고 허브로 돌아간다.
+    #[test]
+    fn a_hub_account_wins_over_the_same_local_login_until_the_user_switches_during_an_outage() {
+        let h = harness(Duration::from_secs(5));
+        // 이 기기의 공식 CLI 로그인과 허브가 같은 계정(email+workspace)이다.
+        let identity = "email:native@example.test|org:org-a";
+        let same = format!(r#"{{"accounts":[{{"id":"hub-1","provider":"anthropic","identityKey":"{identity}","accountKey":"x","auth":"ok"}}]}}"#);
+        let down = || hub_reply("503 Service Unavailable", false, "", "{}");
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &same), down(), down(), hub_reply("200 OK", true, "", &same)]);
+        write_hub_client(&h.home, &url);
+        // omp 연결이 켜진 기기(gateway를 띄운다). 테스트는 실제 omp를 띄우지 않고 원천 결정만 본다.
+        fs::write(h.home.join("bridge.json"), r#"{"enabled":true}"#).unwrap();
+        register_native(&h, "n1");
+        h.bridge.native_sources.lock().unwrap().clear();
+        let origin = |h: &Harness| h.bridge.state().gateways.iter().find(|gateway| gateway.identity == identity).map(Origin::of);
+
+        // 1) 허브가 이긴다. 이 기기 로그인은 쉬므로 인증 조회 source를 만들지 않는다(공식 CLI 호출 0회).
+        h.bridge.sync(now_ms());
+        assert!(matches!(origin(&h), Some(Origin::Hub(binding)) if binding.account == "hub-1"));
+        assert!(h.bridge.native_sources.lock().unwrap().is_empty(), "쉬는 로그인은 인증을 조회하지 않아요");
+        assert_eq!(h.bridge.state().shadowed, 1);
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "none");
+
+        // 2) 허브 장애: 받아 둔 허브 gateway는 유지되고, 2분이 지나야 묻는다.
+        h.bridge.sync(now_ms());
+        assert!(matches!(origin(&h), Some(Origin::Hub(_))));
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "none");
+        let answer = |use_local: bool| hub_failover_answer(Some(&h.bridge), &h.bridge.paths, HubFailoverAnswer { use_local });
+        assert_eq!(answer(true).unwrap_err().code, "HUB_FAILOVER_STALE", "2분 전에는 받지 않아요");
+        if let Some(probe) = h.bridge.state().hub_probe.as_mut() {
+            probe.failing_since = probe.failing_since.map(|since| since - failover::PROMPT_AFTER_MS);
+        }
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "ask");
+
+        // 3) 허락하면 다음 동기화에서 이 기기 로그인이 그 자리를 차지한다. 허브 조회 없이 마지막 목록으로 판단한다.
+        let status = answer(true).unwrap();
+        assert_eq!(status["failover"], "local");
+        assert_eq!(h.bridge.state().synced_at, 0);
+        // 허락한 뒤 장애 중 동기화: 쉬던 이 기기 로그인을 다시 조회한다(source가 생긴다). 이 테스트의 프로필은 가짜라 조회가 실패하므로
+        // 그 자리는 받아 둔 허브 연결이 계속 맡는다(로컬이 실제로 쓸 수 있을 때만 바뀐다).
+        h.bridge.sync(now_ms());
+        assert!(h.bridge.native_sources.lock().unwrap().contains_key("n1"), "로컬 전환을 허락하면 쉬던 로그인을 깨워요");
+        assert_eq!(h.bridge.state().shadowed, 0);
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "local");
+        assert!(matches!(origin(&h), Some(Origin::Hub(_))), "쓸 수 없는 로컬 로그인 때문에 계정이 빠지지 않아요");
+
+        // 4) 허브가 다시 닿으면 허브로 돌아가고 묻지 않는다.
+        h.bridge.sync(now_ms());
+        assert!(matches!(origin(&h), Some(Origin::Hub(_))));
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "none");
+        assert!(h.bridge.native_sources.lock().unwrap().is_empty());
+        served.join().unwrap();
+    }
+
+    /// 실제로 난 버그의 회귀 테스트: 허브에 닿지 못하는데 메모리에 받아 둔 목록이 없을 때(서비스 재시작 직후의 장애, 허브 주소 변경)
+    /// 이 기기 로그인이 묻지 않고 그 자리를 차지했다. 허브가 맡는다고 저장해 둔 계정은 계속 쉬고, 2분 뒤 묻는다.
+    #[test]
+    fn a_local_login_the_hub_covered_stays_resting_through_an_outage_with_no_remembered_list() {
+        let h = harness(Duration::from_secs(5));
+        let identity = "email:native@example.test|org:org-a";
+        let same = format!(r#"{{"accounts":[{{"id":"hub-1","provider":"anthropic","identityKey":"{identity}","accountKey":"x","auth":"ok"}}]}}"#);
+        let down = || hub_reply("503 Service Unavailable", false, "", "{}");
+        let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &same), down(), down()]);
+        write_hub_client(&h.home, &url);
+        fs::write(h.home.join("bridge.json"), r#"{"enabled":true}"#).unwrap();
+        register_native(&h, "n1");
+        h.bridge.native_sources.lock().unwrap().clear();
+        let key = ("anthropic".to_owned(), identity.to_owned());
+
+        // 허브가 한 번 답하면 맡는 계정으로 저장된다.
+        h.bridge.sync(now_ms());
+        assert!(h.bridge.hub_covered().contains(&key));
+
+        // 서비스가 다시 시작한 것처럼 메모리의 허브 목록·gateway·캐시를 비운다. 허브는 닿지 않는다.
+        {
+            let mut state = h.bridge.state();
+            state.hub_known = None;
+            state.hub_probe = None;
+            state.hub_covered = None;
+            state.gateways.clear();
+        }
+        h.bridge.sync(now_ms());
+        assert!(h.bridge.native_sources.lock().unwrap().is_empty(), "묻기 전에는 이 기기 로그인을 깨우지 않아요");
+        assert!(h.bridge.state().gateways.iter().all(|gateway| gateway.identity != identity), "묻지 않고 이 기기 로그인으로 넘어가지 않아요");
+        assert_eq!(h.bridge.state().shadowed, 1);
+        assert!(h.bridge.hub_covered().contains(&key), "닿지 못한 조회는 저장한 목록을 지우지 않아요");
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "none");
+        if let Some(probe) = h.bridge.state().hub_probe.as_mut() {
+            probe.failing_since = probe.failing_since.map(|since| since - failover::PROMPT_AFTER_MS);
+        }
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["failover"], "ask");
+
+        // 허락해야만 깨운다.
+        hub_failover_answer(Some(&h.bridge), &h.bridge.paths, HubFailoverAnswer { use_local: true }).unwrap();
+        h.bridge.sync(now_ms());
+        assert!(h.bridge.native_sources.lock().unwrap().contains_key("n1"));
+        served.join().unwrap();
+
+        // 허브를 떠나면(연결 파일 없음) 저장한 목록을 지워 이 기기 로그인이 평소대로 돌아온다.
+        fs::remove_file(h.home.join("hub-client.json")).unwrap();
+        h.bridge.sync(now_ms());
+        assert!(h.bridge.hub_covered().is_empty());
+        assert_eq!(h.bridge.state().shadowed, 0);
     }
 
     /// 끈 계정은 desired에 들어가지 않아 gateway가 생기지 않고, 다시 켜면 생긴다. 끄는 순간 떠 있는 허브 gateway는 내린다.
