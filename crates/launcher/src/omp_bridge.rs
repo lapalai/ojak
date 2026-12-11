@@ -79,7 +79,7 @@ const RENAMED: [(&str, &str); 5] = [
     ("aam-zai", "ojak-zai"),
 ];
 /// Neither the broker nor a registered native CLI has a usable login.
-const NO_OMP_ACCOUNT: &str = "사용할 수 있는 로그인이 없어요. Ojak에 Claude·Codex 계정을 연결하거나 omp /login에서 원래 공급자에 한 번 로그인해 주세요.";
+const NO_OMP_ACCOUNT: &str = "사용할 수 있는 로그인이 없어요. Ojak에 Claude·Codex 계정을 연결하거나, 기기 허브에 이 기기를 붙이거나, omp /login에서 원래 공급자에 한 번 로그인해 주세요.";
 /// Ojak 공급자와 원래 공급자. 연결을 해제하면 역할 모델을 원래 공급자로 되돌린다. `service/src/bridge.rs` ALIASES와 같은 표다.
 const UPSTREAM: [(&str, &str); 5] = [
     ("ojak-claude", "anthropic"),
@@ -316,6 +316,13 @@ pub(crate) fn has_native_account(snapshot: &Value) -> bool {
         }))
 }
 
+/// 기기 허브에서 받아 쓰는 계정이 있는지(`hub.status`). 이 기기에서 켜 둔 계정만 센다.
+/// 허브 계정만 있는 기기도 gateway가 뜨므로 omp 확장을 설치할 수 있어야 한다.
+pub(crate) fn has_hub_account(hub: &Value) -> bool {
+    hub["role"] == "device"
+        && hub["accounts"].as_array().is_some_and(|accounts| accounts.iter().any(|account| account["enabled"] == true))
+}
+
 
 fn extension_error(error: Box<dyn std::error::Error>) -> ApiError {
     ApiError::new("EXTENSION_FAILED", error.to_string())
@@ -351,7 +358,11 @@ pub fn connect(paths: &Paths) -> Result<Status, ApiError> {
     }
     write_settings(paths, true)?;
     // 계정이 없으면 gateway가 생기지 않는다. 30초를 기다리지 않고 다음 행동을 알려 준다.
-    if !has_native_account(&snapshot) && omp_broker::logged_in_providers().is_ok_and(|providers| !has_upstream_account(&providers)) {
+    // 계정은 셋 중 하나면 된다: 이 기기의 공식 CLI 로그인, omp의 원래 공급자 로그인, 기기 허브에서 받는 계정.
+    if !has_native_account(&snapshot)
+        && !call(paths, "hub.status", json!({})).is_ok_and(|hub| has_hub_account(&hub))
+        && omp_broker::logged_in_providers().is_ok_and(|providers| !has_upstream_account(&providers))
+    {
         return Err(error("BRIDGE_NOT_READY", NO_OMP_ACCOUNT));
     }
     // 계정은 있는데 gateway가 아직 뜨는 중이면 기존처럼 기다린다. 오래 걸리면 진행을 보여 준다.
@@ -502,6 +513,16 @@ mod tests {
         assert!(!has_upstream_account(&owned(&["ojak-claude", "aam-zai"])));
         assert!(has_upstream_account(&owned(&["anthropic"])));
         assert!(has_upstream_account(&owned(&["openai-codex", "ojak-codex"])));
+    }
+
+    #[test]
+    fn a_device_that_only_borrows_hub_accounts_counts_as_having_an_account() {
+        assert!(has_hub_account(&json!({"role": "device", "accounts": [{"enabled": true, "running": false}]})));
+        // 이 기기에서 모두 끈 경우, 허브에 붙지 않은 경우, 허브 기기 자신은 해당하지 않는다.
+        assert!(!has_hub_account(&json!({"role": "device", "accounts": [{"enabled": false}]})));
+        assert!(!has_hub_account(&json!({"role": "device", "accounts": []})));
+        assert!(!has_hub_account(&json!({"role": "none", "accounts": [{"enabled": true}]})));
+        assert!(!has_hub_account(&Value::Null));
     }
 
 
