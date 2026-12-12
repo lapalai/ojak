@@ -2222,11 +2222,14 @@ impl Bridge {
         let body = std::mem::take(&mut request.body);
         let head_info = RelayHead::read(&body);
         let model = head_info.model.clone().unwrap_or_default();
-        if !model.is_empty() {
-            let scope = block_scope(req_provider, &model);
-            if blocked(&self.state().blocks, &api.key, scope.as_deref(), &model, now) {
-                return refuse(client, 409, "HUB_API_UNAVAILABLE", "이 API 키는 지금 막혀 있어요.");
-            }
+        // 허브가 정본이다: 기기의 검사를 믿지 않고, 요금을 모르는 모델(빈 값 포함)은 금액을 셀 수 없으니 보내지 않는다(`api_credit_pool`과 같은 규칙).
+        // 허브와 기기의 요금표 버전이 다를 때도 여기서 막힌다.
+        if !aam_adapters::api_credit::priced(api.provider, &model) {
+            return refuse(client, 409, "HUB_API_UNPRICED", "허브가 이 모델의 요금을 몰라 API 키로 보내지 않았어요.");
+        }
+        let scope = block_scope(req_provider, &model);
+        if blocked(&self.state().blocks, &api.key, scope.as_deref(), &model, now) {
+            return refuse(client, 409, "HUB_API_UNAVAILABLE", "이 API 키는 지금 막혀 있어요.");
         }
         let Some(gateway_token) = self.gateway_token() else {
             return refuse(client, 409, "HUB_API_UNAVAILABLE", "허브의 omp 로그인 연결 토큰이 없어요.");
@@ -7744,6 +7747,23 @@ mod tests {
         let blocked = post(h.native, "/relay/api-r/v1/pi/stream", &h.native_token, &body);
         assert!(blocked.starts_with("HTTP/1.1 409 ") && blocked.contains("\"submitted\":false"), "{blocked}");
         assert_eq!(served.load(Ordering::SeqCst), 1);
+        wait_idle(&h.bridge);
+    }
+
+    /// 허브는 기기를 믿지 않는다: 모델이 없거나 요금표에 없는 모델은 gateway에 한 번도 보내지 않고 `submitted:false`로 거절한다.
+    #[test]
+    fn relay_route_refuses_unpriced_or_missing_models_before_the_gateway() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let key = format!("sk-ant-api03-{}", "u".repeat(40));
+        let served = hub_api_gateway(&h, "api-u", &key, API_DONE);
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
+        let unknown = json!({"modelId": "anthropic/claude-unreleased-9", "options": {"model": {"id": "claude-unreleased-9", "provider": "anthropic"}}}).to_string();
+        for body in [unknown, json!({"options": {}}).to_string(), "not json".to_owned()] {
+            let refused = post(h.native, "/relay/api-u/v1/pi/stream", &h.native_token, &body);
+            assert!(refused.starts_with("HTTP/1.1 409 ") && refused.contains("HUB_API_UNPRICED") && refused.contains("\"submitted\":false"), "{refused}");
+        }
+        assert_eq!(served.load(Ordering::SeqCst), 0, "요금을 모르는 모델이 gateway에 닿았어요");
         wait_idle(&h.bridge);
     }
 
