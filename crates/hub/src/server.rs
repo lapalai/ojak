@@ -8,6 +8,12 @@
 //! `aam-service` 내부 listener로 전달하는 프록시예요. 요청 본문(1 MiB 이하)은 전달 전에 다 받아서,
 //! 받다 끊긴 요청이 내부 listener에 반쯤 전달되는 일이 없게 해요. 응답은 상대가 보낸 길이·chunked 그대로
 //! 버퍼 없이 흘려요. 요청을 다른 계정이나 다시 보내는 일은 하지 않아요.
+//!
+//! `api/<계정>/…` 경로는 허브에 등록된 API 키 계정으로 모델 요청을 중계해요(키는 허브 밖으로 나가지 않아요).
+//! 본문은 64 MiB까지 받고, 응답은 길게 이어지는 스트림이라 읽기 대기를 5분까지 줘요. 모델 스트림이 연결을 오래
+//! 붙잡으므로 이 경로의 동시 연결은 따로 세요(`MAX_API_CONNECTIONS`). `native` 경로는 구독 계정만 받아요: 서비스의
+//! `/native/<API 키 계정>`은 키를 내주므로, API 계정 ID가 이 경로로 들어오면 서비스에 닿기 전에 404로 막아요.
+//! 허브가 요청을 서비스에 쓰기 전에 거절한 응답에는 모두 `"submitted": false`가 있어요(기기가 다른 키로 안전하게 넘어가는 근거).
 
 use crate::state::{normalize_code, validate_name, Auth, Collected, Store};
 use aam_protocol::{hub::MARKER_HEADER, now_ms, ApiError};
@@ -35,6 +41,15 @@ const UPSTREAM_HEAD_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// `api/` 경로의 본문 한도. 서비스의 `MAX_BODY`와 같아요.
+const API_BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// `api/` 경로의 본문 수신 마감(머리를 받은 뒤부터).
+const API_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// 서비스의 `UPSTREAM_READ_TIMEOUT`과 같아요. 토큰 사이 간격 기준이에요.
+const API_UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
+const API_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
+/// `api/` 경로의 동시 연결 상한. 모델 스트림은 오래 붙잡으므로 전체 `MAX_CONNECTIONS`와 따로 세어 기존 경로가 굶지 않게 해요.
+pub const MAX_API_CONNECTIONS: usize = 32;
 const PAIR_FAILURE_LIMIT: usize = 5;
 const PAIR_WINDOW_MS: i64 = 10 * 60 * 1000;
 const FAILURE_TABLE_LIMIT: usize = 4096;
@@ -56,12 +71,24 @@ fn unknown_auth() -> String {
     "unknown".into()
 }
 
+/// 이 기기의 허브가 내줄 수 있는 API 키 계정. 키 값은 없고 식별 정보뿐이에요.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiAccount {
+    pub id: String,
+    pub provider: String,
+    pub account_key: String,
+}
+
 /// 이 기기의 `aam-service`가 알려 주는 "지금 쓸 수 있는 계정"과 내부 listener 포트.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub native_port: u16,
     pub accounts: Vec<HubAccount>,
+    /// 중계할 수 있는 API 키 계정. 예전 서비스는 주지 않아 빈 목록이다.
+    #[serde(default)]
+    pub api_accounts: Vec<ApiAccount>,
 }
 
 /// 허브가 의존하는 로컬 서비스. 시험에서는 고정 값으로 바꿔 끼워요.
@@ -81,6 +108,8 @@ pub struct Hub {
     open: AtomicUsize,
     /// 승인 요청 listener의 연결 수. 인터넷에서 오는 연결이 기기용 listener의 한도를 쓰지 못하게 따로 세요.
     claim_open: AtomicUsize,
+    /// `api/` 경로를 처리 중인 연결 수.
+    api_open: AtomicUsize,
 }
 
 struct Request {
@@ -116,11 +145,13 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "Service Unavailable",
     }
 }
@@ -148,8 +179,14 @@ fn claim_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// 허브가 요청을 서비스에 쓰기 전에 낸 오류. `"submitted": false`는 모델 요청이 공급자에 가지 않았다는 보장이에요.
 fn respond_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
-    respond(stream, status, &json!({"error": {"code": code, "message": message}}));
+    respond(stream, status, &json!({"error": {"code": code, "message": message, "submitted": false}}));
+}
+
+/// 요청을 서비스에 쓴 뒤 실패한 경우. 서비스가 받아서 공급자에 보냈는지 알 수 없어요.
+fn respond_error_sent(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
+    respond(stream, status, &json!({"error": {"code": code, "message": message, "submitted": true}}));
 }
 
 /// 쓰기를 닫은 뒤 남은 요청 바이트를 조금 버려서, 읽지 않은 데이터 때문에 RST가 나가 응답이 사라지는 일을 막아요.
@@ -176,7 +213,7 @@ fn head_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|index| index + 4)
 }
 
-fn read_request(stream: &mut TcpStream, deadline: Instant, body_limit: usize) -> Result<Request, Refusal> {
+fn read_request(stream: &mut TcpStream, deadline: Instant, body_limit: impl Fn(&str) -> usize) -> Result<Request, Refusal> {
     let mut buffer = Vec::with_capacity(2048);
     let end = loop {
         if let Some(end) = head_end(&buffer) {
@@ -232,7 +269,7 @@ fn read_request(stream: &mut TcpStream, deadline: Instant, body_limit: usize) ->
         }
         request.content_length = first.parse::<usize>().map_err(|_| Refusal::Reply(413, "HUB_REQUEST_TOO_LARGE", "요청 본문이 너무 커요."))?;
     }
-    if request.content_length > body_limit {
+    if request.content_length > body_limit(&request.path) {
         return Err(Refusal::Reply(413, "HUB_REQUEST_TOO_LARGE", "요청 본문이 너무 커요."));
     }
     request.early = buffer[end..].to_vec();
@@ -276,7 +313,7 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 impl Hub {
     pub fn new(store: Store, backend: Box<dyn Backend>, access_check: bool) -> Self {
-        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0) }
+        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0), api_open: AtomicUsize::new(0) }
     }
 
     /// 기기용 연결을 받는 루프(Access + 기기 키). 돌려주지 않아요.
@@ -318,7 +355,7 @@ impl Hub {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
         let socket_peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let mut request = match read_request(&mut stream, deadline, BODY_LIMIT) {
+        let mut request = match read_request(&mut stream, deadline, device_body_limit) {
             Ok(request) => request,
             Err(Refusal::Reply(status, code, message)) => return respond_error(&mut stream, status, code, message),
             Err(Refusal::Drop) => return,
@@ -355,12 +392,15 @@ impl Hub {
                 return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요.");
             }
             return match self.listing() {
-                Ok(listing) => respond(&mut stream, 200, &json!({"accounts": listing.accounts})),
+                Ok(listing) => respond(&mut stream, 200, &json!({"accounts": listing.accounts, "apiAccounts": listing.api_accounts})),
                 Err((status, code, message)) => respond_error(&mut stream, status, code, &message),
             };
         }
         if let Some(rest) = route.strip_prefix("native/") {
             return self.proxy(&mut stream, &mut request, rest, deadline);
+        }
+        if let Some(rest) = route.strip_prefix("api/") {
+            return self.api_proxy(&mut stream, &mut request, rest);
         }
         respond_error(&mut stream, 404, "HUB_NOT_FOUND", "없는 주소예요.");
     }
@@ -371,7 +411,7 @@ impl Hub {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
         let socket_peer = stream.peer_addr().map(|address| address.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let mut request = match read_request(&mut stream, deadline, CLAIM_BODY_LIMIT) {
+        let mut request = match read_request(&mut stream, deadline, |_| CLAIM_BODY_LIMIT) {
             Ok(request) => request,
             Err(Refusal::Reply(status, code, message)) => return respond_error(&mut stream, status, code, message),
             Err(Refusal::Drop) => return,
@@ -590,6 +630,7 @@ impl Hub {
             Ok(listing) => listing,
             Err((status, code, message)) => return respond_error(client, status, code, &message),
         };
+        // 구독 계정만 받아요. `listing.api_accounts`는 일부러 보지 않아요: 서비스의 `/native/<API 키 계정>`은 키를 내줘요.
         if listing.native_port == 0 || !listing.accounts.iter().any(|account| account.id == id) {
             return respond_error(client, 404, "HUB_ACCOUNT_UNAVAILABLE", "이 계정은 지금 허브에서 쓸 수 없어요.");
         }
@@ -601,34 +642,132 @@ impl Hub {
         let Some(token) = self.backend.native_token() else {
             return respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에 연결하지 못했어요. 서비스가 켜져 있는지 확인해 주세요.");
         };
-        let unavailable = |client: &mut TcpStream| respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에 연결하지 못했어요. 서비스가 켜져 있는지 확인해 주세요.");
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listing.native_port);
-        let Ok(mut upstream) = TcpStream::connect_timeout(&address, UPSTREAM_CONNECT_TIMEOUT) else {
-            return unavailable(client);
-        };
-        let _ = upstream.set_read_timeout(Some(UPSTREAM_READ_TIMEOUT));
-        let _ = upstream.set_write_timeout(Some(REQUEST_TIMEOUT));
         let target = if request.query.is_empty() { format!("/native/{id}/{suffix}") } else { format!("/native/{id}/{suffix}?{}", request.query) };
-        let mut head = format!("{} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n", request.method, listing.native_port);
-        for (name, value) in &request.headers {
-            if FORWARDED.contains(&name.to_ascii_lowercase().as_str()) {
-                head.push_str(&format!("{name}: {value}\r\n"));
-            }
-        }
-        if !body.is_empty() || request.content_length > 0 || request.method == "POST" || request.method == "PUT" {
-            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        }
-        head.push_str("\r\n");
-        if upstream.write_all(head.as_bytes()).and_then(|_| upstream.write_all(&body)).and_then(|_| upstream.flush()).is_err() {
-            return unavailable(client);
-        }
+        let headers: Vec<(String, String)> = request.headers.iter().filter(|(name, _)| FORWARDED.contains(&name.to_ascii_lowercase().as_str())).cloned().collect();
+        let send_length = !body.is_empty() || request.content_length > 0 || request.method == "POST" || request.method == "PUT";
+        let sent = send_to_service(listing.native_port, &token, &request.method, &target, &headers, &body, send_length, UPSTREAM_READ_TIMEOUT);
         drop(token);
-        forward_response(client, &mut upstream);
+        match sent {
+            Ok(mut upstream) => forward_response(client, &mut upstream, Sent::Native),
+            Err(_) => respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에 연결하지 못했어요. 서비스가 켜져 있는지 확인해 주세요."),
+        }
+    }
+
+    /// `POST /hub/v1/api/<API 키 계정>/<gateway 경로>`: 허브의 API 키로 모델 요청을 중계해요. 요청·응답은 서비스의 `/relay/<계정>/…`가 처리해요.
+    /// 서비스에 쓰기 전에 거절한 응답에는 `submitted: false`가 있고, 쓴 뒤의 이상은 `submitted: true`(결과 알 수 없음)예요. 다시 보내지 않아요.
+    fn api_proxy(&self, client: &mut TcpStream, request: &mut Request, rest: &str) {
+        if request.method != "POST" {
+            return respond_error(client, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요.");
+        }
+        let Some((id, suffix)) = rest.split_once('/') else {
+            return respond_error(client, 404, "HUB_NOT_FOUND", "없는 주소예요.");
+        };
+        if !safe_rest(suffix) || !request.query.is_empty() {
+            return respond_error(client, 400, "HUB_BAD_REQUEST", "요청 형식이 맞지 않아요.");
+        }
+        let Some(_slot) = ApiSlot::take(&self.api_open) else {
+            return respond_error(client, 503, "HUB_BUSY", "허브가 처리 중인 모델 요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.");
+        };
+        let listing = match self.listing() {
+            Ok(listing) => listing,
+            Err((status, code, message)) => return respond_error(client, status, code, &message),
+        };
+        // API 키 계정 ID만 받아요. 구독 계정 ID는 여기서 404예요(구독은 `native/` 경로가 맡아요).
+        if listing.native_port == 0 || !listing.api_accounts.iter().any(|account| account.id == id) {
+            return respond_error(client, 404, "HUB_ACCOUNT_UNAVAILABLE", "이 API 키는 지금 허브에서 쓸 수 없어요.");
+        }
+        let body = match read_body(client, request, Instant::now() + API_BODY_TIMEOUT) {
+            Ok(body) => body,
+            Err(Refusal::Reply(status, code, message)) => return respond_error(client, status, code, message),
+            Err(Refusal::Drop) => return,
+        };
+        let Some(token) = self.backend.native_token() else {
+            return respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에 연결하지 못했어요. 서비스가 켜져 있는지 확인해 주세요.");
+        };
+        let headers: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower == "content-type" || lower == "accept" || lower == "user-agent" || lower.starts_with("x-omp-")
+            })
+            .cloned()
+            .collect();
+        // 응답은 몇 분에 걸쳐 흘러요. 읽는 쪽(기기)이 느려도 그 사이 끊지 않게 쓰기 대기를 늘려요.
+        let _ = client.set_write_timeout(Some(API_WRITE_TIMEOUT));
+        let sent = send_to_service(listing.native_port, &token, "POST", &format!("/relay/{id}/{suffix}"), &headers, &body, true, API_UPSTREAM_READ_TIMEOUT);
+        drop(token);
+        drop(body);
+        match sent {
+            Ok(mut upstream) => forward_response(client, &mut upstream, Sent::Api),
+            Err(SendFailure::NotSent) => respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에 연결하지 못했어요. 서비스가 켜져 있는지 확인해 주세요."),
+            Err(SendFailure::Unknown) => respond_error_sent(client, 502, "HUB_UPSTREAM_UNKNOWN", "요청을 허브 서비스에 넘기다 끊겼어요. 모델에 전달됐는지 알 수 없어 다시 보내지 않았어요."),
+        }
     }
 }
 
-/// 상대 응답을 머리만 걸러서 그대로 흘려요. 머리를 받기 전에 실패하면 503, 본문 도중 실패하면 그냥 닫아요.
-fn forward_response(client: &mut TcpStream, upstream: &mut TcpStream) {
+fn device_body_limit(path: &str) -> usize {
+    if path.starts_with("/hub/v1/api/") { API_BODY_LIMIT } else { BODY_LIMIT }
+}
+
+/// `api/` 경로의 동시 연결 자리. 놓으면 돌려줘요.
+struct ApiSlot<'a>(&'a AtomicUsize);
+impl<'a> ApiSlot<'a> {
+    fn take(open: &'a AtomicUsize) -> Option<Self> {
+        if open.fetch_add(1, Ordering::SeqCst) >= MAX_API_CONNECTIONS {
+            open.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(open))
+    }
+}
+impl Drop for ApiSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum SendFailure {
+    /// 서비스에 한 바이트도 쓰기 전에 실패했어요.
+    NotSent,
+    /// 쓰다 실패했어요. 서비스가 일부 또는 전부 받았을 수 있어요.
+    Unknown,
+}
+
+/// 같은 기기의 서비스 내부 listener에 요청 하나를 써요. 내부 토큰만 붙이고 `headers`(이미 거른 것)는 제어 문자가 없는 것만 넘겨요.
+#[allow(clippy::too_many_arguments)]
+fn send_to_service(port: u16, token: &str, method: &str, target: &str, headers: &[(String, String)], body: &[u8], send_length: bool, read_timeout: Duration) -> Result<TcpStream, SendFailure> {
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut upstream = TcpStream::connect_timeout(&address, UPSTREAM_CONNECT_TIMEOUT).map_err(|_| SendFailure::NotSent)?;
+    let _ = upstream.set_read_timeout(Some(read_timeout));
+    let _ = upstream.set_write_timeout(Some(REQUEST_TIMEOUT));
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        if !value.bytes().any(|byte| byte < b' ' && byte != b'\t' || byte == 0x7f) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if send_length {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    upstream.write_all(head.as_bytes()).and_then(|_| upstream.write_all(body)).and_then(|_| upstream.flush()).map_err(|_| SendFailure::Unknown)?;
+    Ok(upstream)
+}
+
+/// 서비스 응답이 어느 경로의 것인지. 머리를 받기 전에 실패했을 때 알려 줄 말이 달라요.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Native,
+    Api,
+}
+
+/// 상대 응답을 머리만 걸러서 그대로 흘려요. 머리를 받기 전에 실패하면 503(api는 결과를 알 수 없는 502), 본문 도중 실패하면 그냥 닫아요.
+fn forward_response(client: &mut TcpStream, upstream: &mut TcpStream, sent: Sent) {
+    let invalid = |client: &mut TcpStream| match sent {
+        Sent::Native => respond_error_sent(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에서 올바른 응답을 받지 못했어요."),
+        Sent::Api => respond_error_sent(client, 502, "HUB_UPSTREAM_UNKNOWN", "허브 서비스에서 올바른 응답을 받지 못했어요. 모델에 전달됐는지 알 수 없어 다시 보내지 않았어요."),
+    };
     let mut buffer = Vec::with_capacity(4096);
     let end = loop {
         if let Some(end) = head_end(&buffer) {
@@ -638,12 +777,9 @@ fn forward_response(client: &mut TcpStream, upstream: &mut TcpStream) {
         let failed = buffer.len() > UPSTREAM_HEAD_LIMIT;
         match upstream.read(&mut chunk) {
             Ok(count) if count > 0 && !failed => buffer.extend_from_slice(&chunk[..count]),
-            _ => {
-                return respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에서 올바른 응답을 받지 못했어요.");
-            }
+            _ => return invalid(client),
         }
     };
-    let invalid = |client: &mut TcpStream| respond_error(client, 503, "HUB_SERVICE_UNAVAILABLE", "허브 기기의 Ojak 서비스에서 올바른 응답을 받지 못했어요.");
     let Ok(head) = std::str::from_utf8(&buffer[..end - 4]) else { return invalid(client) };
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
@@ -776,7 +912,7 @@ mod tests {
 
     #[test]
     fn healthz_needs_no_auth_and_other_routes_do() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let reply = get(fixture.addr, "/hub/v1/healthz", None);
         assert_eq!(reply.status, 200);
         assert_eq!(reply.json(), json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
@@ -791,12 +927,12 @@ mod tests {
     #[test]
     fn pairing_flow_accounts_and_revoke() {
         let accounts = vec![account("acct-1"), account("acct-2")];
-        let fixture = start(Ok(Listing { native_port: 4999, accounts: accounts.clone() }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: 4999, accounts: accounts.clone(), api_accounts: vec![] }), Some("N"));
         let (id, key) = pair_device(&fixture);
         assert_eq!(id.len(), 8);
         let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
         assert_eq!(reply.status, 200);
-        assert_eq!(reply.json(), json!({"accounts": [
+        assert_eq!(reply.json(), json!({"apiAccounts": [], "accounts": [
             {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","auth":"ok"},
             {"id":"acct-2","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","auth":"ok"}]}));
         assert!(!String::from_utf8_lossy(&reply.body).contains("nativePort"));
@@ -817,9 +953,33 @@ mod tests {
         assert_eq!(new.accounts[0].auth, "failing");
     }
 
+    /// 예전 서비스(0.36.x)는 `apiAccounts`를 주지 않는다. 구독 목록은 그대로 읽고 API 계정은 0개다.
+    #[test]
+    fn listing_without_api_accounts_reads_as_empty_and_new_one_is_served() {
+        let old: Listing = serde_json::from_value(json!({"nativePort": 4999, "accounts": []})).unwrap();
+        assert!(old.api_accounts.is_empty());
+        let new: Listing = serde_json::from_value(json!({"nativePort": 4999, "accounts": [], "apiAccounts": [
+            {"id":"api-1","provider":"openai","accountKey":"0123456789ab"}]})).unwrap();
+        assert_eq!(new.api_accounts, vec![api_account("api-1", "openai")]);
+    }
+
+    #[test]
+    fn accounts_response_lists_api_accounts_separately_without_key_material() {
+        let listing = Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let fixture = start(Ok(listing), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
+        assert_eq!(reply.status, 200);
+        let body = reply.json();
+        // 구독 계정 배열에는 구독만: 예전 기기(0.36.x)가 API 계정을 구독 계정으로 읽지 않는다.
+        assert_eq!(body["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(body["accounts"][0]["id"], "acct-1");
+        assert_eq!(body["apiAccounts"], json!([{"id":"api-1","provider":"anthropic","accountKey":"0123456789ab"}]));
+    }
+
     #[test]
     fn pair_code_is_single_use_and_bad_name_does_not_burn_it() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         assert_eq!(post_pair(fixture.addr, &code, "a\nb").status, 400);
         assert_eq!(post_pair(fixture.addr, &code.to_ascii_lowercase(), "맥북").status, 200);
@@ -830,7 +990,7 @@ mod tests {
 
     #[test]
     fn pair_lockout_after_five_failures() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         for _ in 0..5 {
             let reply = post_pair(fixture.addr, "AAAAA-AAAAA", "기기");
@@ -900,7 +1060,7 @@ mod tests {
             let body = r#"{"generation":7}"#;
             let _ = write!(stream, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nETag: \"7\"\r\nContent-Length: {}\r\nConnection: close\r\nKeep-Alive: x\r\n\r\n{body}", body.len());
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")] }), Some("NATIVE-SECRET"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("NATIVE-SECRET"));
         let (_, key) = pair_device(&fixture);
         let body = r#"{"credentialId":"c1"}"#;
         let reply = send(
@@ -941,7 +1101,7 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             let _ = stream.write_all(b"second");
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = get(fixture.addr, "/hub/v1/native/acct-1/v1/snapshot?wait=25000", Some(&key));
         assert_eq!(reply.status, 409);
@@ -954,7 +1114,7 @@ mod tests {
         let up = upstream(|stream| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
         let (_, key) = pair_device(&fixture);
         for path in ["/hub/v1/native/acct-2/v1/snapshot", "/hub/v1/native/acct-1x/v1/snapshot"] {
             let reply = get(fixture.addr, path, Some(&key));
@@ -971,7 +1131,7 @@ mod tests {
     #[test]
     fn proxy_without_listener_or_service_is_503() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = get(fixture.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key));
         assert_eq!(reply.status, 503);
@@ -985,22 +1145,181 @@ mod tests {
         assert!(reply.json()["error"]["message"].as_str().unwrap().contains("업데이트"));
         assert!(!String::from_utf8_lossy(&reply.body).contains("내부 메시지"));
 
-        let off = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let off = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let (_, key) = pair_device(&off);
-        assert_eq!(get(off.addr, "/hub/v1/accounts", Some(&key)).json(), json!({"accounts": []}));
+        assert_eq!(get(off.addr, "/hub/v1/accounts", Some(&key)).json(), json!({"accounts": [], "apiAccounts": []}));
         assert_eq!(get(off.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key)).status, 404);
 
-        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")] }), None);
+        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![] }), None);
         let (_, key) = pair_device(&no_token);
         assert_eq!(get(no_token.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key)).status, 503);
     }
 
+    fn api_account(id: &str, provider: &str) -> ApiAccount {
+        ApiAccount { id: id.into(), provider: provider.into(), account_key: "0123456789ab".into() }
+    }
+
+    fn post_api(addr: SocketAddr, key: &str, path: &str, body: &[u8]) -> Reply {
+        let mut raw = format!("POST {path} HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.write_all(&raw).unwrap();
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        let end = head_end(&bytes).expect("응답 머리");
+        let head = String::from_utf8(bytes[..end - 4].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let headers = lines.map(|line| line.split_once(':').map(|(k, v)| (k.to_string(), v.trim().to_string())).unwrap()).collect();
+        Reply { status, headers, body: bytes[end..].to_vec() }
+    }
+
+    /// 불변식: `native/` 경로는 API 키 계정 ID를 절대 받지 않는다(서비스의 `/native/<API 키 계정>`은 키를 내준다). 서비스에는 닿지도 않는다.
+    #[test]
+    fn native_route_never_accepts_an_api_account_id_so_keys_cannot_leak() {
+        let up = upstream(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let fixture = start(Ok(listing), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        for path in ["/hub/v1/native/api-1/v1/snapshot", "/hub/v1/native/api-1/v1/credential/1/refresh"] {
+            let reply = get(fixture.addr, path, Some(&key));
+            assert_eq!(reply.status, 404, "{path}");
+            assert_eq!(reply.json()["error"]["code"], "HUB_ACCOUNT_UNAVAILABLE");
+        }
+        assert!(up.seen.lock().unwrap().is_empty(), "API 키 계정 요청이 서비스에 닿았어요");
+    }
+
+    #[test]
+    fn api_route_takes_only_api_account_ids_and_posts() {
+        let up = upstream(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let fixture = start(Ok(listing), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        // 구독 계정 ID와 모르는 ID는 404, 어느 쪽도 서비스에 닿지 않는다. 거절은 "보내지 않았다"를 알려 준다.
+        for path in ["/hub/v1/api/acct-1/v1/messages", "/hub/v1/api/nope/v1/messages", "/hub/v1/api/api-1x/v1/messages"] {
+            let reply = post_api(fixture.addr, &key, path, b"{}");
+            assert_eq!(reply.status, 404, "{path}");
+            assert_eq!(reply.json()["error"]["code"], "HUB_ACCOUNT_UNAVAILABLE");
+            assert_eq!(reply.json()["error"]["submitted"], false);
+            assert_eq!(reply.header(MARKER_HEADER), Some("1"));
+        }
+        assert_eq!(get(fixture.addr, "/hub/v1/api/api-1/v1/messages", Some(&key)).status, 405);
+        for path in ["/hub/v1/api/api-1/../acct-1/v1/x", "/hub/v1/api/api-1/v1//x", "/hub/v1/api/api-1/v1/x?a=b"] {
+            assert_eq!(post_api(fixture.addr, &key, path, b"{}").status, 400, "{path}");
+        }
+        assert_eq!(post_api(fixture.addr, "bad-key", "/hub/v1/api/api-1/v1/messages", b"{}").status, 401);
+        assert!(up.seen.lock().unwrap().is_empty(), "거절한 요청이 서비스에 닿았어요");
+        // 목록에 있는 API 계정은 서비스의 /relay 경로로 넘어간다.
+        let reply = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
+        assert_eq!(reply.status, 200);
+        let seen = up.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(String::from_utf8_lossy(&seen[0]).starts_with("POST /relay/api-1/v1/messages HTTP/1.1\r\n"));
+    }
+
+    /// 1 MiB를 넘는 본문을 받고, 서비스의 느린 스트림을 끝까지 흘리며, `Authorization`은 내부 토큰으로 바뀌고 Cloudflare 헤더는 넘기지 않는다.
+    #[test]
+    fn api_route_accepts_big_bodies_streams_to_the_end_and_swaps_authorization() {
+        let up = upstream(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: max-age=5\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst-\r\n");
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(150));
+            let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
+        });
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("NATIVE-SECRET"));
+        let (_, key) = pair_device(&fixture);
+        let body = vec![b'a'; 3 * 1024 * 1024];
+        let mut raw = format!(
+            "POST /hub/v1/api/api-1/v1/pi/stream HTTP/1.1\r\nHost: hub.example\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nUser-Agent: omp/1\r\nX-Omp-Session: s1\r\nCookie: a=b\r\nCf-Access-Jwt-Assertion: jwt-value\r\nCF-Connecting-IP: 203.0.113.9\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        let mut stream = TcpStream::connect(fixture.addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.write_all(&raw).unwrap();
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        let end = head_end(&bytes).expect("응답 머리");
+        let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200 "), "{head}");
+        assert!(head.contains("x-ojak-hub: 1") && head.contains("cache-control: no-store") && !head.contains("max-age"), "{head}");
+        assert_eq!(&bytes[end..], b"6\r\nfirst-\r\n6\r\nsecond\r\n0\r\n\r\n");
+        let seen = up.seen.lock().unwrap();
+        let request = &seen[0];
+        let split = head_end(request).unwrap();
+        let sent_head = String::from_utf8_lossy(&request[..split]).to_string();
+        let lower = sent_head.to_ascii_lowercase();
+        assert!(sent_head.starts_with("POST /relay/api-1/v1/pi/stream HTTP/1.1\r\n"), "{sent_head}");
+        assert!(lower.contains("authorization: bearer native-secret\r\n") && lower.matches("authorization:").count() == 1);
+        assert!(!sent_head.contains(&key), "기기 키가 내부 listener로 넘어갔어요");
+        for wanted in ["content-type: application/json", "accept: text/event-stream", "user-agent: omp/1", "x-omp-session: s1"] {
+            assert!(lower.contains(wanted), "{wanted}: {sent_head}");
+        }
+        for leaked in ["cookie", "jwt-value", "203.0.113.9", "hub.example"] {
+            assert!(!lower.contains(leaked), "{leaked}");
+        }
+        assert_eq!(request.len() - split, body.len(), "본문이 그대로 가야 해요");
+    }
+
+    /// 서비스에 쓰기 전 실패는 `submitted:false`, 응답 머리 전에 서비스가 끊기면 `submitted:true`(결과 알 수 없음)다.
+    #[test]
+    fn api_route_tells_not_sent_from_unknown() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        let reply = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
+        assert_eq!((reply.status, reply.json()["error"]["code"].as_str(), reply.json()["error"]["submitted"].as_bool()), (503, Some("HUB_SERVICE_UNAVAILABLE"), Some(false)));
+        assert_eq!(reply.header(MARKER_HEADER), Some("1"));
+        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), None);
+        let (_, key) = pair_device(&no_token);
+        assert_eq!(post_api(no_token.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}").json()["error"]["submitted"], false);
+
+        let hangup = upstream(|_| {});
+        let fixture = start(Ok(Listing { native_port: hangup.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        let reply = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
+        assert_eq!((reply.status, reply.json()["error"]["code"].as_str(), reply.json()["error"]["submitted"].as_bool()), (502, Some("HUB_UPSTREAM_UNKNOWN"), Some(true)));
+        assert_eq!(reply.header(MARKER_HEADER), Some("1"));
+        assert_eq!(hangup.seen.lock().unwrap().len(), 1, "다시 보내지 않아요");
+    }
+
+    /// api 경로의 동시 연결은 따로 센다: 가득 차면 `HUB_BUSY`(submitted:false)이고, 다른 경로는 굶지 않는다.
+    #[test]
+    fn api_route_has_its_own_connection_cap_and_does_not_starve_other_routes() {
+        let fixture = start(Ok(Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let (_, key) = pair_device(&fixture);
+        // 본문을 다 보내지 않는 연결 32개가 자리를 쥔다(자리는 목록 확인 앞에서 잡는다).
+        let mut holders = Vec::new();
+        for _ in 0..MAX_API_CONNECTIONS {
+            let mut stream = TcpStream::connect(fixture.addr).unwrap();
+            write!(stream, "POST /hub/v1/api/api-1/v1/messages HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx").unwrap();
+            holders.push(stream);
+        }
+        let started = Instant::now();
+        while fixture.hub.api_open.load(Ordering::SeqCst) < MAX_API_CONNECTIONS {
+            assert!(started.elapsed() < Duration::from_secs(10), "자리를 쥐지 못했어요");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let busy = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
+        assert_eq!((busy.status, busy.json()["error"]["code"].as_str(), busy.json()["error"]["submitted"].as_bool()), (503, Some("HUB_BUSY"), Some(false)));
+        assert_eq!(busy.header(MARKER_HEADER), Some("1"));
+        assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some(&key)).status, 200, "다른 경로가 굶으면 안 돼요");
+        drop(holders);
+    }
+
     #[test]
     fn rejects_oversized_and_chunked_requests() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let huge = "a".repeat(HEAD_LIMIT + 10);
         assert_eq!(send(fixture.addr, &format!("GET /hub/v1/healthz HTTP/1.1\r\nX-Pad: {huge}\r\n\r\n")).status, 431);
         assert_eq!(send(fixture.addr, &format!("POST /hub/v1/pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n", BODY_LIMIT + 1)).status, 413);
+        assert_eq!(send(fixture.addr, &format!("POST /hub/v1/api/a/v1/x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", API_BODY_LIMIT + 1)).status, 413);
         assert_eq!(send(fixture.addr, "POST /hub/v1/pair HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").status, 411);
         assert_eq!(send(fixture.addr, "POST /hub/v1/healthz HTTP/1.1\r\n\r\n").status, 405);
         assert_eq!(send(fixture.addr, "GET /other HTTP/1.1\r\n\r\n").status, 404);
@@ -1010,7 +1329,7 @@ mod tests {
     #[test]
     fn requests_that_did_not_pass_cloudflare_access_are_refused() {
         let home = TempHome::new();
-        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), token: None }), true));
+        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), token: None }), true));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = Arc::clone(&hub);
@@ -1038,7 +1357,7 @@ mod tests {
     /// cloudflared 뒤에서는 모든 연결이 같은 기기에서 와요. 틀린 코드 잠금은 Cloudflare가 적어 준 주소별로 걸려요.
     #[test]
     fn pair_lockout_follows_the_address_cloudflare_reports() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         let pair = |ip: &str, code: &str| {
             let body = json!({"code": code, "name": "기기"}).to_string();
@@ -1068,7 +1387,7 @@ mod tests {
 
     #[test]
     fn claim_flow_request_wait_approve_collect_once() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), None);
         let (_, approver_key) = pair_device(&fixture);
         let created = claim_post(fixture.claim_addr, "  새 맥북 ", Some("203.0.113.7"));
         assert_eq!(created.status, 201, "{}", String::from_utf8_lossy(&created.body));
@@ -1148,7 +1467,7 @@ mod tests {
 
     #[test]
     fn claim_lookup_hides_why_it_failed_and_cancel_works() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let body = claim_post(fixture.claim_addr, "기기", None).json();
         let (id, secret) = (body["claimId"].as_str().unwrap().to_string(), body["secret"].as_str().unwrap().to_string());
         let not_found = |reply: Reply| {
@@ -1171,7 +1490,7 @@ mod tests {
 
     #[test]
     fn expired_claim_is_gone_and_cannot_be_approved() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let past = now_ms() - crate::state::CODE_TTL_MS - 1_000;
         let old = fixture.hub.store.create_claim("옛 기기", "203.0.113.1", past).unwrap();
         assert_eq!(claim_call(fixture.claim_addr, "GET", &old.id, Some(&old.secret)).status, 404);
@@ -1184,7 +1503,7 @@ mod tests {
 
     #[test]
     fn claim_creation_is_limited_per_address_and_overall() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         for _ in 0..3 {
             assert_eq!(claim_post(fixture.claim_addr, "기기", Some("203.0.113.9")).status, 201);
         }
@@ -1204,7 +1523,7 @@ mod tests {
 
     #[test]
     fn claim_codes_do_not_collide_while_pending() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let mut codes = std::collections::HashSet::new();
         for index in 0..20 {
             let claim = fixture.hub.store.create_claim("기기", &format!("10.0.0.{}", index / 3), now_ms()).unwrap();
@@ -1214,7 +1533,7 @@ mod tests {
 
     #[test]
     fn wrong_approval_codes_lock_the_approving_device_after_five() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let (_, first) = pair_device(&fixture);
         let (_, second) = pair_device(&fixture);
         let claim = claim_post(fixture.claim_addr, "기기", None).json();
@@ -1234,7 +1553,7 @@ mod tests {
 
     #[test]
     fn host_approver_is_locked_separately_from_devices() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
         let claim = fixture.hub.store.create_claim("기기", "10.0.0.1", now_ms()).unwrap();
         for _ in 0..5 {
             assert_eq!(fixture.hub.store.approve_claim(HOST_APPROVER, "999999", now_ms()).unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
@@ -1246,7 +1565,7 @@ mod tests {
 
     #[test]
     fn claim_listener_only_serves_the_three_public_routes() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
         let (_, key) = pair_device(&fixture);
         for (method, path) in [
             ("GET", "/hub/v1/accounts"),

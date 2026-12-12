@@ -428,6 +428,27 @@ impl Drop for Ticket<'_> {
 }
 
 impl Permit {
+    /// 허브 중계 요청(`/relay`)은 내부 listener로 들어오지만 모델 스트림이다. 연결 허가를 native 몫에서 공개 몫으로 옮겨, 몇 분씩 이어지는
+    /// 스트림이 native 인증 연결(gateway의 long-poll·refresh)을 굶기지 않게 한다. 기다리지 않고, 공개 몫이 없으면 거절한다.
+    /// 이미 native 장기 몫(`promote`)을 쥔 허가는 옮기지 않는다(호출자가 만들지 않는 경우).
+    pub(super) fn into_public(&mut self) -> Result<(), Overload> {
+        if self.scope == Scope::Public {
+            return Ok(());
+        }
+        debug_assert!(!self.special);
+        let limits = self.admission.limits();
+        let mut inner = self.admission.inner.lock();
+        if inner.counts.public >= limits.public {
+            let active = inner.counts.public;
+            drop(inner);
+            return Err(self.admission.reject(Scope::Public, "connection", active, limits.public));
+        }
+        inner.counts.native = inner.counts.native.saturating_sub(1);
+        inner.counts.public += 1;
+        self.scope = Scope::Public;
+        Ok(())
+    }
+
     /// 요청 종류가 밝혀진 뒤 장기 연결 몫을 더 쥔다. native long-poll용이며 기다리지 않는다.
     /// 이미 쥐었으면 아무 일도 하지 않는다. 연결 허가는 그대로 유지하므로 실패해도 짧은 요청 몫은 줄지 않는다.
     pub(super) fn promote(&mut self) -> Result<(), Overload> {

@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="ko" class="dark">
+<head>
+<meta charset="utf-8">
+<title>Ojak 시안: 연결 화면 재구성과 기기 허브 (2026-12-01)</title>
+<!-- 실제 앱 스타일시트를 그대로 쓴다. 아래 <style>의 mx-* 규칙만 이 시안에서 새로 제안하는 것이다. -->
+<link rel="stylesheet" href="../../apps/desktop/src/styles.css">
+<style>
+  /* 시안 페이지 뼈대(앱에 들어가지 않는다) */
+  html, body { height: auto; overflow: auto; background: #0e0e10; }
+  body { padding: 28px; display: grid; gap: 34px; justify-items: start; }
+  html.dark { color-scheme: dark; --surface:#202023; --surface-secondary:#27272b; --surface-hover:#333338; --sidebar:#212125; --text:#ededf0; --secondary:#b0b0ba; --tertiary:#9999a4; --line:#38383e; --strong-line:#4a4a52; --accent:#529cff; --accent-text:#fff; --accent-tint:#283b57; --good:#80c898; --good-tint:#293c30; --warning:#e5b760; --warning-tint:#443a26; --danger:#f28c86; --danger-tint:#432d2d; --selected:#2a3b56; --control:#37373c; --p-claude:#d69e80; --p-codex:#7fb193; --p-grok:#a4a4ae; --p-zai:#a996cc; }
+  .caption { color: #c9c9d2; font: 600 15px/1.5 "Pretendard Variable", sans-serif; margin: 0 0 10px; }
+  .caption small { display: block; font-weight: 400; font-size: 12.5px; color: #8f8f9a; margin-top: 2px; }
+  .frame { width: 1180px; height: 780px; border-radius: 12px; overflow: hidden; position: relative; box-shadow: 0 0 0 1px #3a3a40; }
+  .frame .window { height: 780px; }
+  .frame .sidebar { background: #212125; }
+  .frame .workspace-scroll { overflow: hidden; }
+  .dim::after { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.42); }
+  .frame .modal { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2; display: block; }
+  .states { width: 1180px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .states .panel { margin: 0; }
+
+  /* ── 여기부터 제안하는 새 규칙 ── */
+  .mx-tabs { margin-bottom: 16px; }
+  .mx-tabs button small { margin-left: 6px; color: var(--tertiary); font-variant-numeric: tabular-nums; }
+  .mx-tabs button .mx-alert { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); margin-left: 6px; vertical-align: 1px; }
+  .mx-rows { list-style: none; margin: 0; padding: 0; }
+  .mx-row { display: grid; grid-template-columns: minmax(0, 1.5fr) 96px minmax(0, 1fr) 34px 28px; gap: 12px; align-items: center; padding: 9px 18px; }
+  .mx-row + .mx-row { border-top: 1px solid var(--line); }
+  .mx-row .name { font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mx-row .name small { display: block; font-weight: 400; color: var(--tertiary); font-size: var(--fs-meta); }
+  .mx-row .state, .mx-row > .tag { justify-self: start; }
+  .mx-more { width: 26px; min-width: 26px; height: 26px; min-height: 26px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--tertiary); font-size: 16px; line-height: 1; border-radius: 6px; }
+  .mx-group { display: flex; align-items: center; gap: 9px; padding: 9px 18px; background: var(--surface-secondary); border-top: 1px solid var(--line); font-size: var(--fs-meta); color: var(--secondary); }
+  .mx-group:first-of-type { border-top: 0; }
+  .mx-group b { color: var(--text); font-weight: 600; font-size: var(--fs-body); }
+  .mx-group .button { margin-left: auto; min-height: 24px; padding: 2px 9px; font-size: var(--fs-meta); }
+  .mx-line { display: flex; align-items: center; gap: 10px; padding: 11px 18px; }
+  .mx-line + .mx-line { border-top: 1px solid var(--line); }
+  .mx-line .grow { flex: 1; min-width: 0; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mx-line b { font-weight: 600; min-width: 120px; }
+  .mx-line .chev { color: var(--tertiary); }
+  .mx-facts { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 7px 12px; margin: 0; padding: 14px 18px; }
+  .mx-facts dt { color: var(--tertiary); }
+  .mx-facts dd { margin: 0; }
+  .mx-invite { display: flex; gap: 8px; padding: 0 18px 14px; }
+  .mx-invite input { flex: 1; font-family: var(--mono); font-size: var(--fs-meta); }
+  .mx-steps { margin: 0; padding: 14px 18px 4px 36px; color: var(--secondary); line-height: 1.75; }
+  .mx-steps code { background: var(--surface-hover); padding: 1px 6px; border-radius: 4px; }
+  .mx-token { font-family: var(--mono); font-size: var(--fs-meta); background: var(--surface-secondary); border: 1px solid var(--line); border-radius: 8px; padding: 11px 12px; overflow-wrap: anywhere; color: var(--secondary); line-height: 1.6; }
+  .mx-note { display: flex; gap: 8px; align-items: flex-start; padding: 10px 18px; border-top: 1px solid var(--line); color: var(--tertiary); font-size: var(--fs-meta); line-height: 1.6; }
+  .mx-banner { margin: 12px 18px; padding: 10px 12px; border-radius: 6px; font-size: var(--fs-meta); line-height: 1.6; display: flex; gap: 10px; align-items: center; }
+  .mx-banner.warn { background: var(--warning-tint); color: var(--warning); }
+  .mx-banner.bad { background: var(--danger-tint); color: var(--danger); }
+  .mx-banner .button { margin-left: auto; flex: none; }
+  .mx-usage { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, .9fr); gap: 12px; align-items: center; padding: 11px 18px; }
+  .mx-usage + .mx-usage { border-top: 1px solid var(--line); }
+  .mx-usage .who { font-weight: 560; }
+  .mx-usage .who small { display: block; font-weight: 400; color: var(--tertiary); font-size: var(--fs-meta); }
+  .mx-usage .verdict { display: flex; align-items: center; gap: 7px; font-size: var(--fs-meta); }
+  .mx-usage .meter { display: grid; grid-template-columns: 34px 1fr auto; gap: 8px; align-items: center; font-size: var(--fs-meta); color: var(--secondary); }
+  .mx-usage .reset { font-size: var(--fs-meta); color: var(--tertiary); }
+  .mx-origin { margin-left: 6px; font-weight: 400; }
+</style>
+</head>
+<body>
+
+<!-- 사이드바는 모든 시안에서 같다. 스크립트가 각 frame에 넣는다. -->
+<template id="sidebar">
+  <aside class="sidebar">
+    <div class="sidebar-titlebar"></div>
+    <div class="brand"><span style="width:28px;height:28px;border-radius:7px;background:#3b4a8c;display:inline-block"></span><span>Ojak<small>오작</small></span></div>
+    <nav class="nav">
+      <button type="button" data-nav="usage"><span>사용 현황</span><small>확인 2</small></button>
+      <button type="button" data-nav="sessions"><span>세션</span><small>8</small></button>
+      <button type="button" data-nav="connect"><span>연결</span></button>
+      <button type="button" data-nav="tokens"><span>토큰·비용</span></button>
+    </nav>
+    <div class="side-foot">
+      <div class="row"><span class="live"></span>서비스 켜짐</div>
+      <div class="row">자동으로 고르기 <button type="button" class="switch" role="switch" aria-checked="true"></button></div>
+      <div class="row muted"><span>한도 1분 전 확인</span></div>
+      <div class="credit"><span>Ojak 0.33.0</span></div>
+    </div>
+  </aside>
+</template>
+
+<!-- ───────────── 1. 연결 › 계정 ───────────── -->
+<section>
+  <p class="caption">1. 연결 › 계정 (기본 탭)<small>긴 한 장이던 연결 화면을 탭 넷으로 나눈다. 계정마다 로그인이 있는 곳(이 기기·허브)을 보여 주고, 연결 해제는 ⋯ 안으로 옮긴다.</small></p>
+  <div class="frame" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1><div class="sub">Ojak이 고를 수 있는 계정과, 그 계정을 쓰는 도구예요.</div></div><button type="button" class="button primary">계정 추가</button></div>
+    <div class="segmented mx-tabs">
+      <button type="button" aria-pressed="true">계정<small>11</small></button>
+      <button type="button" aria-pressed="false">기기 허브<small>4</small></button>
+      <button type="button" aria-pressed="false">도구와 앱<span class="mx-alert"></span></button>
+      <button type="button" aria-pressed="false">서비스</button>
+    </div>
+    <div class="panel">
+      <div class="mx-group"><span class="dot" style="--c:var(--p-claude)"></span><b>Claude</b><span>구독 5 · 이 기기 2, 허브 3</span></div>
+      <ul class="mx-rows">
+        <li class="mx-row"><span class="name">claude-work<small>work@example.com</small></span><span class="tag">이 기기</span><span class="state tag good">쓸 수 있음</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">claude-personal<small>me@example.com</small></span><span class="tag">이 기기</span><span class="state tag bad">한도 소진 · 18시간 뒤</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">claude-team<small>team@example.com</small></span><span class="tag accent">허브</span><span class="state tag good">쓸 수 있음</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">claude-lab<small>lab@example.com</small></span><span class="tag accent">허브</span><span class="state tag good">쓸 수 있음</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">claude-ops<small>ops@example.com</small></span><span class="tag accent">허브</span><span class="state tag warning">허브에서 로그인 필요</span><button type="button" class="switch" role="switch" aria-checked="true" disabled></button><button type="button" class="mx-more">⋯</button></li>
+      </ul>
+      <div class="mx-group"><span class="dot" style="--c:var(--p-codex)"></span><b>Codex</b><span>구독 2 · 이 기기 1, 허브 1</span></div>
+      <ul class="mx-rows">
+        <li class="mx-row"><span class="name">codex-main<small>me@example.com</small></span><span class="tag">이 기기</span><span class="state tag good">쓸 수 있음</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">codex-team<small>team@example.com</small></span><span class="tag accent">허브</span><span class="state tag good">쓸 수 있음</span><button type="button" class="switch" role="switch" aria-checked="true"></button><button type="button" class="mx-more">⋯</button></li>
+      </ul>
+      <div class="mx-group"><b>API 키</b><span>Claude 4 · 2개는 금액·기간 없음</span><button type="button" class="button">키 관리</button></div>
+      <div class="mx-note">스위치는 “새 작업에 이 계정을 쓸지”예요. 허브 계정의 로그인과 연결 해제는 허브 기기에서 해요.</div>
+    </div>
+  </div></div></main></div></div>
+</section>
+
+<!-- ───────────── 2. 기기 허브: 연결 전 ───────────── -->
+<section>
+  <p class="caption">2. 연결 › 기기 허브 (연결 전)<small>할 일은 하나: 초대 문자열 붙여 넣기. 터미널을 열지 않는다. 입력 칸은 비밀번호처럼 가려진다.</small></p>
+  <div class="frame" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1><div class="sub">Ojak이 고를 수 있는 계정과, 그 계정을 쓰는 도구예요.</div></div></div>
+    <div class="segmented mx-tabs">
+      <button type="button" aria-pressed="false">계정<small>3</small></button>
+      <button type="button" aria-pressed="true">기기 허브</button>
+      <button type="button" aria-pressed="false">도구와 앱</button>
+      <button type="button" aria-pressed="false">서비스</button>
+    </div>
+    <div class="panel">
+      <header><h2>다른 기기의 로그인 받아 쓰기</h2><span class="tag">연결 안 됨</span></header>
+      <ol class="mx-steps">
+        <li>로그인을 모아 둔 기기(허브)에서 <b>기기 추가</b>를 눌러 초대 문자열을 만들어요.</li>
+        <li>그 한 줄을 아래에 붙여 넣어요. 10분 안에 한 번만 쓸 수 있어요.</li>
+      </ol>
+      <div class="mx-invite"><input type="password" value="ojak-hub-1,https://hub.example.com,XXXXX" aria-label="초대 문자열"><button type="button" class="button primary">연결</button></div>
+      <div class="mx-note">연결하면 이 기기에 로그인하지 않은 계정을 허브에서 받아 써요. 이 기기에 이미 로그인한 계정은 그대로 이 기기 것을 써요. 본인만 쓰는 기기에만 연결해 주세요.</div>
+    </div>
+    <div class="panel">
+      <div class="mx-line"><b>이 기기를 허브로 쓰기</b><span class="grow">항상 켜 두는 기기 한 대에서만 설정해요. Cloudflare 설정이 한 번 필요해요.</span><button type="button" class="button">설정 방법</button></div>
+    </div>
+  </div></div></main></div></div>
+</section>
+
+<!-- ───────────── 3. 기기 허브: 연결됨 ───────────── -->
+<section>
+  <p class="caption">3. 연결 › 기기 허브 (연결됨)<small>닿는지, 무엇을 받아 왔는지, 끊는 법. 세 가지만 보인다.</small></p>
+  <div class="frame" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1><div class="sub">Ojak이 고를 수 있는 계정과, 그 계정을 쓰는 도구예요.</div></div></div>
+    <div class="segmented mx-tabs">
+      <button type="button" aria-pressed="false">계정<small>11</small></button>
+      <button type="button" aria-pressed="true">기기 허브<small>4</small></button>
+      <button type="button" aria-pressed="false">도구와 앱</button>
+      <button type="button" aria-pressed="false">서비스</button>
+    </div>
+    <div class="panel">
+      <header><span class="live"></span><h2>hub.example.com</h2><span class="tag good">연결됨</span></header>
+      <dl class="mx-facts">
+        <dt>이 기기</dt><dd>맥북 · 12월 1일 등록</dd>
+        <dt>마지막 확인</dt><dd>방금 · 1분마다 확인해요</dd>
+        <dt>받아 온 계정</dt><dd>Claude 3 · Codex 1</dd>
+      </dl>
+      <ul class="mx-rows" style="border-top:1px solid var(--line)">
+        <li class="mx-row"><span class="name"><span class="dot lead" style="--c:var(--p-claude)"></span>claude-team</span><span></span><span class="state tag good">쓸 수 있음</span><span></span><span></span></li>
+        <li class="mx-row"><span class="name"><span class="dot lead" style="--c:var(--p-claude)"></span>claude-lab</span><span></span><span class="state tag good">쓸 수 있음</span><span></span><span></span></li>
+        <li class="mx-row"><span class="name"><span class="dot lead" style="--c:var(--p-claude)"></span>claude-ops</span><span></span><span class="state tag warning">허브에서 로그인 필요</span><span></span><span></span></li>
+        <li class="mx-row"><span class="name"><span class="dot lead" style="--c:var(--p-codex)"></span>codex-team</span><span></span><span class="state tag good">쓸 수 있음</span><span></span><span></span></li>
+      </ul>
+      <div class="row-actions"><span class="hint">끊으면 허브 계정은 1분쯤 안에 멈춰요. 허브에서도 이 기기를 지워 주세요.</span><button type="button" class="button">다시 확인</button><button type="button" class="danger-button">연결 끊기…</button></div>
+    </div>
+    <div class="mx-note" style="border:0;padding:0 2px">허브 계정의 남은 한도는 이 기기에서 알 수 없어요. 한도에 걸리면 다른 계정으로 넘어가요.</div>
+  </div></div></main></div></div>
+</section>
+
+<!-- ───────────── 3b. 문제 상태 셋 ───────────── -->
+<section>
+  <p class="caption">3-1. 기기 허브: 문제가 생겼을 때<small>원인마다 문구와 버튼이 다르다. 셋 다 받아 둔 계정이 어떻게 되는지를 먼저 말한다.</small></p>
+  <div class="states">
+    <div class="panel"><header><span class="dot waiting"></span><h2>hub.example.com</h2><span class="tag warning">닿지 않음</span></header>
+      <div class="mx-banner warn">허브에 닿지 못했어요. 받아 둔 출입증이 만료될 때까지는 계속 써요.<button type="button" class="button">다시 확인</button></div>
+      <div class="mx-note">허브 기기가 켜져 있는지, 이 기기의 인터넷을 확인해 주세요. 3분 전부터.</div></div>
+    <div class="panel"><header><span class="dot waiting"></span><h2>hub.example.com</h2><span class="tag warning">출입 토큰 거절</span></header>
+      <div class="mx-banner warn">허브 앞의 출입 토큰이 거절됐어요. 받아 둔 출입증이 만료되면 멈춰요.<button type="button" class="button">새 초대 문자열 넣기</button></div>
+      <div class="mx-note">허브에서 토큰을 새로 만든 뒤 기기 추가를 다시 해 주세요.</div></div>
+    <div class="panel"><header><span class="dot off"></span><h2>hub.example.com</h2><span class="tag bad">허브에서 끊김</span></header>
+      <div class="mx-banner bad">허브가 이 기기를 지웠어요. 허브 계정을 내렸어요.<button type="button" class="button">연결 지우기</button></div>
+      <div class="mx-note">다시 쓰려면 허브에서 새 초대 문자열을 받아 주세요.</div></div>
+  </div>
+</section>
+
+<!-- ───────────── 4. 허브 기기 ───────────── -->
+<section>
+  <p class="caption">4. 연결 › 기기 허브 (이 기기가 허브일 때)<small>붙은 기기와 내주는 계정. 로그인이 끊긴 계정이 있으면 여기서 바로 보인다.</small></p>
+  <div class="frame" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1><div class="sub">Ojak이 고를 수 있는 계정과, 그 계정을 쓰는 도구예요.</div></div></div>
+    <div class="segmented mx-tabs">
+      <button type="button" aria-pressed="false">계정<small>6</small></button>
+      <button type="button" aria-pressed="true">기기 허브<span class="mx-alert"></span></button>
+      <button type="button" aria-pressed="false">도구와 앱</button>
+      <button type="button" aria-pressed="false">서비스</button>
+    </div>
+    <div class="panel">
+      <header><span class="live"></span><h2>이 기기가 허브예요</h2><span class="aside">hub.example.com</span><span class="tag good">켜짐</span></header>
+      <div class="mx-banner warn">Claude 계정 1개가 로그인이 필요해서 다른 기기에 내주지 못하고 있어요.<button type="button" class="button">계정 보기</button></div>
+      <div class="mx-group"><b>붙은 기기</b><span>3대</span><button type="button" class="button">기기 추가…</button></div>
+      <ul class="mx-rows">
+        <li class="mx-row"><span class="name">맥북</span><span></span><span class="muted">방금 사용</span><span></span><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">윈도우 PC</span><span></span><span class="muted">3일 전 사용</span><span></span><button type="button" class="mx-more">⋯</button></li>
+        <li class="mx-row"><span class="name">pi5<small>12월 1일 등록</small></span><span></span><span class="muted">아직 쓴 적 없음</span><span></span><button type="button" class="mx-more">⋯</button></li>
+      </ul>
+      <div class="mx-group"><b>내주는 계정</b><span>Claude 2 · Codex 1 · API 키는 내주지 않아요</span></div>
+      <div class="mx-note">기기를 지워도 이미 받아 간 출입증은 만료될 때까지(보통 몇 시간) 쓸 수 있어요. 바로 막으려면 그 계정을 다시 로그인해 주세요.</div>
+    </div>
+  </div></div></main></div></div>
+</section>
+
+<!-- ───────────── 5. 기기 추가 대화상자 ───────────── -->
+<section>
+  <p class="caption">5. 기기 추가 (허브에서)<small>초대 문자열은 가려서 보여 주고 복사만 시킨다. 남은 시간이 보인다.</small></p>
+  <div class="frame dim" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1></div></div>
+  </div></div></main></div>
+    <div class="modal">
+      <div class="modal-heading"><div><h2>기기 추가</h2><p>붙일 기기의 Ojak에서 연결 › 기기 허브에 붙여 넣어요.</p></div></div>
+      <div class="mx-token">ojak-hub-1,https://hub.example.com,•••••-•••••,••••••••.access,••••••••••••••••</div>
+      <p class="field-help">9분 41초 남음 · 한 번만 쓸 수 있어요. 출입 토큰이 들어 있으니 메신저나 메모에 남기지 마세요.</p>
+      <div class="modal-footer"><button type="button">닫기</button><button type="button" class="primary">복사</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────── 6. 도구와 앱 ───────────── -->
+<section>
+  <p class="caption">6. 연결 › 도구와 앱<small>정상인 것은 한 줄. 손볼 것만 펼쳐진다. 같은 경로 11줄은 명령 2개로 줄인다.</small></p>
+  <div class="frame" data-nav="connect"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>연결</h1><div class="sub">Ojak이 고를 수 있는 계정과, 그 계정을 쓰는 도구예요.</div></div></div>
+    <div class="segmented mx-tabs">
+      <button type="button" aria-pressed="false">계정<small>11</small></button>
+      <button type="button" aria-pressed="false">기기 허브<small>4</small></button>
+      <button type="button" aria-pressed="true">도구와 앱<span class="mx-alert"></span></button>
+      <button type="button" aria-pressed="false">서비스</button>
+    </div>
+    <div class="panel">
+      <div class="mx-line"><b>omp</b><span class="grow">계정 연결 11개 실행 중 · 새 세션에서 /model 로 ojak-* 를 골라요</span><span class="tag good">연결됨</span><span class="chev">›</span></div>
+      <div class="mx-line"><b>Claude Code</b><span class="grow">터미널의 claude 가 Ojak을 거쳐 실행돼요</span><span class="tag good">연결됨</span><span class="chev">›</span></div>
+      <div class="mx-line"><b>Codex</b><span class="grow">터미널의 codex 가 Ojak을 거쳐 실행돼요</span><span class="tag good">연결됨</span><span class="chev">›</span></div>
+    </div>
+    <div class="panel">
+      <header><h2>앱에서 쓰기</h2><span class="aside">설치된 앱 2개</span></header>
+      <div class="mx-line"><b>Orca</b><span class="grow">local-default 프로필이 터미널 명령을 써요</span><span class="tag good">사용 중</span></div>
+      <div class="mx-line"><b>cmux</b><span class="grow">cmux가 자체 Claude를 먼저 쓸 수 있어요. 아래 전체 경로를 넣어 주세요.</span><span class="tag warning">설정 필요</span></div>
+      <div class="mx-line"><span class="grow">Claude Code <code class="command-chip">~/Library/…/AI Account Manager/bin/claude</code></span><button type="button" class="button">복사</button></div>
+      <div class="mx-line"><span class="grow">Codex <code class="command-chip">~/Library/…/AI Account Manager/bin/codex</code></span><button type="button" class="button">복사</button></div>
+      <div class="mx-note">Superset · Conductor · VS Code · Cursor는 설치돼 있지 않아요. 설치하면 여기에 나타나요.</div>
+    </div>
+  </div></div></main></div></div>
+</section>
+
+<!-- ───────────── 7. 사용 현황 ───────────── -->
+<section>
+  <p class="caption">7. 사용 현황: 허브 계정과 API 키 표시<small>허브 계정은 꼬리표로 구분하고, 한도를 모르는 것은 모른다고 쓴다. 만료된 API 키에 초록 “사용 가능”을 붙이지 않는다.</small></p>
+  <div class="frame" data-nav="usage"><div class="window"><main class="main-pane"><div class="main-titlebar"></div><div class="workspace-scroll"><div class="main-content">
+    <div class="top"><div><h1>사용 현황</h1><div class="sub">새 작업을 보낼 계정과 남은 한도를 확인하세요.</div></div><button type="button" class="button">배정 설정</button></div>
+    <div class="usage-summary"><span><span class="live inline"></span>쓸 수 있는 계정 5</span><span><span class="dot waiting"></span>확인 필요 2</span></div>
+    <div class="panel">
+      <header><span class="dot" style="--c:var(--p-claude)"></span><h2>Anthropic</h2><span class="aside">자동 배정</span></header>
+      <div class="mx-usage"><span class="who">claude-work<small>Claude Code</small></span><span class="verdict"><span class="dot" style="--c:var(--good)"></span>쓸 수 있음</span><span class="meter"><span>주간</span><span class="bar"><i style="width:50%"></i></span><span>50% 남음</span></span><span class="reset">(월) 오전 06:00 리셋</span></div>
+      <div class="mx-usage"><span class="who">claude-personal<small>Claude Code</small></span><span class="verdict" style="color:var(--danger)"><span class="dot off"></span>쉬는 중 · 주간 한도 소진</span><span class="meter"><span>주간</span><span class="bar mini bad"><i style="width:2%"></i></span><span style="color:var(--danger)">소진</span></span><span class="reset">18시간 뒤 다시 확인</span></div>
+      <div class="mx-usage"><span class="who">claude-team<span class="tag accent mx-origin">허브</span><small>Claude Code</small></span><span class="verdict"><span class="dot" style="--c:var(--good)"></span>쓸 수 있음</span><span class="meter" style="grid-template-columns:1fr"><span class="muted">남은 한도는 허브에서만 알 수 있어요</span></span><span class="reset">—</span></div>
+      <div class="mx-usage"><span class="who">claude-ops<span class="tag accent mx-origin">허브</span><small>Claude Code</small></span><span class="verdict" style="color:var(--warning)"><span class="dot waiting"></span>허브에서 로그인 필요</span><span class="meter" style="grid-template-columns:1fr"><span class="muted">—</span></span><span class="reset">—</span></div>
+      <div class="mx-usage"><span class="who">credit-key-a<small>API 키</small></span><span class="verdict" style="color:var(--tertiary)"><span class="dot idle"></span>만료됨 · 쓰지 않아요</span><span class="meter" style="grid-template-columns:1fr"><span class="muted">11월 15일 만료 · $179.45 못 씀(추정)</span></span><span class="reset">—</span></div>
+      <div class="mx-usage"><span class="who">credit-key-b<small>API 키</small></span><span class="verdict" style="color:var(--warning)"><span class="dot waiting"></span>금액·기간 없음</span><span class="meter" style="grid-template-columns:1fr"><span class="muted">쓰면 조직 요금으로 나가요</span></span><span class="reset"><button type="button" class="button" style="min-height:24px;padding:2px 9px">금액·기간 넣기</button></span></div>
+    </div>
+  </div></div></main></div></div>
+</section>
+
+<script>
+  // 사이드바를 각 frame에 넣고 현재 메뉴를 표시한다.
+  for (const frame of document.querySelectorAll(".frame")) {
+    const side = document.getElementById("sidebar").content.cloneNode(true);
+    side.querySelector(`[data-nav="${frame.dataset.nav}"]`).setAttribute("aria-current", "page");
+    frame.querySelector(".window").prepend(side);
+  }
+</script>
+</body>
+</html>
