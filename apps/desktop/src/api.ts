@@ -105,14 +105,17 @@ export const ompModelCheck = () => native<OmpModelCheck>("omp_bridge_action", { 
 export interface HubAccount { accountKey: string; provider: string; email: string; auth: "ok" | "unknown" | "failing"; enabled: boolean; local: boolean; running: boolean }
 /// `failover`: 허브 우선·로컬 대체 상태. `ask`면 허브가 2분 넘게 닿지 않아 "로컬로 전환할까요?"를 물을 때다. 예전 서비스에는 없다.
 export type HubFailover = "none" | "ask" | "declined" | "local";
-export interface HubStatus { role: "none" | "device"; host: boolean; url: string | null; deviceId: string | null; joinedAt: number | null; state: "ok" | "unreachable" | "access-denied" | "unauthorized" | "pending" | "inactive"; checkedAt: number | null; failingSince: number | null; accounts: HubAccount[]; failover?: HubFailover }
+/// `apiAccounts`: 허브가 이 기기에 중계해 주는 API 키 수. 예전 서비스에는 없다.
+export interface HubStatus { role: "none" | "device"; host: boolean; url: string | null; deviceId: string | null; joinedAt: number | null; state: "ok" | "unreachable" | "access-denied" | "unauthorized" | "pending" | "inactive"; checkedAt: number | null; failingSince: number | null; accounts: HubAccount[]; apiAccounts?: number; failover?: HubFailover }
 export const hubStatus = () => rpc<HubStatus>("hub.status");
 /// 허브 장애 팝업의 답. `useLocal: true`면 이 기기 로그인으로 전환, `false`면 허브를 기다린다(로컬 사용 중이면 허브로 돌아간다).
 export const answerHubFailover = (useLocal: boolean) => rpc<HubStatus>("hub.failover", { useLocal });
 export const setHubAccountEnabled = (accountKey: string, enabled: boolean) => rpc<HubStatus>("hub.setAccountEnabled", { accountKey, enabled });
 /// 이 기기가 허브일 때 다른 기기에 내주는 계정.
 export interface HubSharedAccount { id: string; provider: string; identityKey: string; accountKey: string; email: string; auth: "ok" | "unknown" | "failing" }
-export interface HubShared { nativePort: number; accounts: HubSharedAccount[] }
+/// `apiAccounts`: 허브가 요청을 대신 보내 줄 수 있는 API 키(키 값은 없다). 예전 서비스에는 없다.
+export interface HubSharedApiAccount { id: string; provider: string; accountKey: string }
+export interface HubShared { nativePort: number; accounts: HubSharedAccount[]; apiAccounts?: HubSharedApiAccount[] }
 export const hubShared = () => rpc<HubShared>("hub.accounts");
 export interface HubDevice { id: string; name: string; createdAt: number; lastSeenAt: number | null; revoked: boolean }
 export interface HubHostInfo { url: string; devices: HubDevice[] }

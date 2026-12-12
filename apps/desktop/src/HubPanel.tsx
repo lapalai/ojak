@@ -287,7 +287,7 @@ function HubJoinedPanel({ hub, masked, online, onRefresh, onShowTools }: { hub: 
       <dl className="conn-facts">
         <dt>{t("hub.fact.device")}</dt><dd>{hub.deviceId ?? "—"}{hub.joinedAt ? ` · ${t("hub.fact.joined", { date: registeredDate(hub.joinedAt) })}` : ""}</dd>
         <dt>{t("hub.fact.checked")}</dt><dd>{hub.checkedAt ? `${relativeTime(hub.checkedAt)} · ${t("hub.fact.interval")}` : t("hub.fact.notYet")}</dd>
-        <dt>{t("hub.fact.accounts")}</dt><dd>{providerCountText(remote, otherAccounts) || t("hub.fact.none")}</dd>
+        <dt>{t("hub.fact.accounts")}</dt><dd>{[providerCountText(remote, otherAccounts), hub.apiAccounts ? t("hub.fact.apiKeys", { count: hub.apiAccounts }) : ""].filter(Boolean).join(" · ") || t("hub.fact.none")}</dd>
       </dl>
       {remote.length > 0 && <ul className="conn-rows conn-rows-top">{remote.map((account, index) => {
         const view = hubAccountView(account, hub.state);
@@ -387,7 +387,7 @@ function HubHostPanel({ hub, shared, sharedError, masked, onShowAccounts }: { hu
       <ActionFeedback error={infoError} message={null} />
       {!pair && <ActionFeedback error={pairAction.error} message={null} />}
       {!revoking && <ActionFeedback error={revokeAction.error} message={revokeAction.message} />}
-      <div className="conn-group"><b>{t("hub.host.shared")}</b><span>{shared ? [providerCountText(sharedAccounts, otherAccounts), t("hub.host.noApiKeys")].filter(Boolean).join(" · ") : t("common.checking")}</span></div>
+      <div className="conn-group"><b>{t("hub.host.shared")}</b><span>{shared ? [providerCountText(sharedAccounts, otherAccounts), shared.apiAccounts?.length ? t("hub.fact.apiKeys", { count: shared.apiAccounts.length }) : "", t("hub.host.noApiKeys")].filter(Boolean).join(" · ") : t("common.checking")}</span></div>
       {shared && sharedAccounts.length > 0 && <ul className="conn-rows">{sharedAccounts.map((account, index) => <li key={account.id} className="conn-row conn-row-plain">
         <span className="name"><Dot className="lead" provider={canonicalProvider(account.provider)} />{hubAccountName(account.email, index, masked)}</span><span />
         <span className="state">{account.auth === "failing" ? <Badge tone="warning">{t("hub.host.loginRequired")}</Badge> : <Badge tone="good">{t("hub.host.sharing")}</Badge>}</span>

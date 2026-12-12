@@ -5,7 +5,7 @@
 //! 여기서 서비스 토큰과 기기 키를 붙여 허브로 한 번만 넘기고 응답을 그대로 돌려준다. access token은 응답 본문으로
 //! 지나갈 뿐 저장하지 않는다. 환경 변수의 프록시는 쓰지 않고 리다이렉트는 따라가지 않는다.
 
-use super::{finish, respond, Request};
+use super::{finish, respond, ForwardFailure, Request};
 use aam_protocol::{
     hub::{access_value, normalize_url, ACCESS_ID_HEADER, ACCESS_SECRET_HEADER, MARKER_HEADER},
     ApiError, Paths,
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -49,6 +49,15 @@ pub(super) struct HubAccount {
     /// 허브가 알려 준 로그인 상태: `ok` · `unknown` · `failing`. 예전 허브라 값이 없거나 모르는 값이면 `unknown`.
     /// gateway를 다시 띄울지 정하는 연결 정보(`HubBinding`)에는 넣지 않는다.
     pub auth: String,
+}
+
+/// 허브가 알려 준 API 키 계정 하나. 키·지문·이메일은 오지 않는다. `account_key`는 허브가 계산한 비식별 별칭이다.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct HubApiAccount {
+    pub id: String,
+    /// `anthropic` · `openai`(gateway 공급자 ID).
+    pub provider: String,
+    pub account_key: String,
 }
 
 pub(super) enum HubFailure {
@@ -90,14 +99,15 @@ fn hub_request(hub: &HubClient, method: Method, path: &str) -> Option<RequestBui
             .build()
             .ok()
     });
-    Some(
-        CLIENT
-            .as_ref()?
-            .request(method, format!("{}{path}", hub.url))
-            .bearer_auth(&hub.token)
-            .header(ACCESS_ID_HEADER, &hub.access_id)
-            .header(ACCESS_SECRET_HEADER, &hub.access_secret),
-    )
+    Some(authorize(CLIENT.as_ref()?, hub, method, path))
+}
+
+fn authorize(client: &Client, hub: &HubClient, method: Method, path: &str) -> RequestBuilder {
+    client
+        .request(method, format!("{}{path}", hub.url))
+        .bearer_auth(&hub.token)
+        .header(ACCESS_ID_HEADER, &hub.access_id)
+        .header(ACCESS_SECRET_HEADER, &hub.access_secret)
 }
 
 fn read_limited(response: Response) -> Option<Vec<u8>> {
@@ -106,8 +116,8 @@ fn read_limited(response: Response) -> Option<Vec<u8>> {
     (body.len() as u64 <= BODY_LIMIT).then_some(body)
 }
 
-/// 허브가 지금 내줄 수 있는 계정 목록.
-pub(super) fn hub_accounts(hub: &HubClient) -> Result<Vec<HubAccount>, HubFailure> {
+/// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록. 구독 목록 해석은 API 계정 목록의 모양과 무관하다.
+pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubApiAccount>), HubFailure> {
     let response = hub_request(hub, Method::GET, "/hub/v1/accounts")
         .ok_or(HubFailure::Unreachable)?
         .timeout(Duration::from_secs(10))
@@ -122,7 +132,9 @@ pub(super) fn hub_accounts(hub: &HubClient) -> Result<Vec<HubAccount>, HubFailur
         _ => return Err(HubFailure::Unreachable),
     }
     let body = read_limited(response).ok_or(HubFailure::Unreachable)?;
-    parse_hub_accounts(&serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?).ok_or(HubFailure::Unreachable)
+    let value: Value = serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?;
+    let accounts = parse_hub_accounts(&value).ok_or(HubFailure::Unreachable)?;
+    Ok((accounts, parse_hub_api_accounts(&value)))
 }
 
 /// 허브에 요청 하나를 보내고 허브가 직접 만든 200 응답의 JSON을 돌려준다(`hub_accounts`와 같은 해석 규칙).
@@ -221,8 +233,23 @@ fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
     }).collect()
 }
 
+/// 허브의 `apiAccounts`. 없거나(예전 허브) 형식이 틀리면 빈 목록이다. 구독 계정 해석과 섞이지 않는다.
+/// 한 행이라도 틀리면 목록 전체를 버린다(일부만 믿고 요청을 보내지 않는다).
+fn parse_hub_api_accounts(body: &Value) -> Vec<HubApiAccount> {
+    let Some(rows) = body.get("apiAccounts").and_then(Value::as_array) else { return Vec::new() };
+    let safe = |text: &str| !text.is_empty() && text.len() <= 128 && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    rows.iter()
+        .map(|row| {
+            let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|text| safe(text)).map(str::to_owned);
+            let provider = text("provider").filter(|provider| matches!(provider.as_str(), "anthropic" | "openai"))?;
+            Some(HubApiAccount { id: text("id")?, provider, account_key: text("accountKey")? })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
 /// broker 경로(`v1/snapshot?wait=…`)로 허브 URL을 만들어도 되는 글자뿐인지.
-fn safe_route(route: &str) -> bool {
+pub(super) fn safe_route(route: &str) -> bool {
     let (path, query) = route.split_once('?').unwrap_or((route, ""));
     path.split('/').all(|segment| !segment.is_empty() && segment != "." && segment != ".." && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)))
         && query.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'#')
@@ -271,6 +298,130 @@ pub(super) fn relay(client: &mut TcpStream, hub: &HubClient, account: &str, requ
     );
     let _ = client.write_all(head.as_bytes()).and_then(|_| client.write_all(&body));
     finish(client);
+}
+
+/// 허브 모델 요청은 허브가 응답 머리를 줄 때까지 길게 기다릴 수 있고, 스트림은 토큰 사이 간격만 본다(전체 시간 제한 없음).
+/// reqwest blocking의 `timeout`은 머리를 기다리는 동안과 본문 `read` 한 번마다 따로 적용된다.
+const API_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 오류 응답에서 "허브가 공급자에 보내지 않았다" 표시를 찾으려고 미리 읽는 최대 바이트.
+const API_REJECT_PEEK: usize = 16 * 1024;
+
+fn api_client() -> Option<&'static Client> {
+    static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
+        Client::builder()
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .timeout(API_IDLE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .ok()
+    });
+    CLIENT.as_ref()
+}
+
+/// 허브의 API 키로 모델 요청 하나를 보내고, 응답을 `TcpStream`으로 돌려준다(기존 `peek_response`·`copy_metered`가 그대로 쓴다).
+/// 허브 응답 머리를 받으면 loopback 소켓 한 쌍을 만들어 다른 스레드가 상태줄·안전한 머리·chunked로 다시 싼 본문을 써 넣는다.
+///
+/// 재시도 규칙(유료 요청이 두 번 실행되지 않게): `NotSent`는 다른 후보로 넘어가도 되는 경우뿐이다 —
+/// (1) 요청 바이트를 보내기 전 실패(요청 생성·허브 연결·TLS 실패), (2) 허브가 표시 헤더와 `"submitted": false`로 "공급자에 보내지 않았다"고 보장한 거절.
+/// 그 밖의 모든 이상(표시 없는 응답 = Cloudflare 오류, 머리 전 단절, 읽기 실패)은 `Unknown`이다.
+pub(super) fn relay_api(hub: &HubClient, account: &str, route: &str, request: &Request, body: &[u8]) -> Result<TcpStream, ForwardFailure> {
+    if !safe_route(route) || route.contains('?') {
+        return Err(ForwardFailure::NotSent);
+    }
+    let client = api_client().ok_or(ForwardFailure::NotSent)?;
+    let mut outgoing = authorize(client, hub, Method::POST, &format!("/hub/v1/api/{account}/{route}"));
+    for (name, value) in &request.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "content-type" || lower == "accept" || lower == "user-agent" || lower.starts_with("x-omp-") {
+            outgoing = outgoing.header(name.as_str(), value.as_str());
+        }
+    }
+    let mut response = match outgoing.body(body.to_vec()).send() {
+        Ok(response) => response,
+        Err(error) if error.is_connect() || error.is_builder() => return Err(ForwardFailure::NotSent),
+        Err(_) => return Err(ForwardFailure::Unknown),
+    };
+    // 허브가 만든 응답에만 표시 헤더가 있다. 없으면(Cloudflare 오류 등) 요청이 어디까지 갔는지 알 수 없다.
+    if !response.headers().contains_key(MARKER_HEADER) {
+        return Err(ForwardFailure::Unknown);
+    }
+    let mut prefix = Vec::new();
+    if response.status().as_u16() >= 400 {
+        if (&mut response).take(API_REJECT_PEEK as u64).read_to_end(&mut prefix).is_err() {
+            return Err(ForwardFailure::Unknown);
+        }
+        // 허브·서비스가 만든 오류(`HUB_*` 코드)는 "보내지 않았다"는 보장이 없으면 요청이 어디까지 갔는지 모른다. 공급자가 낸 오류(키 거절·한도·과부하)는 그대로 넘긴다.
+        let error = serde_json::from_slice::<Value>(&prefix).ok();
+        let code = error.as_ref().and_then(|value| value.pointer("/error/code")).and_then(Value::as_str).unwrap_or_default();
+        let submitted = error.as_ref().and_then(|value| value.pointer("/error/submitted")).and_then(Value::as_bool);
+        if submitted == Some(false) {
+            return Err(ForwardFailure::NotSent);
+        }
+        if code.starts_with("HUB_") || submitted == Some(true) {
+            return Err(ForwardFailure::Unknown);
+        }
+    }
+    // 요청은 이미 나갔다. 이후 실패는 모두 Unknown이다.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| ForwardFailure::Unknown)?;
+    let address = listener.local_addr().map_err(|_| ForwardFailure::Unknown)?;
+    let upstream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|_| ForwardFailure::Unknown)?;
+    let local = upstream.local_addr().map_err(|_| ForwardFailure::Unknown)?;
+    let _ = upstream.set_read_timeout(Some(API_IDLE_TIMEOUT));
+    std::thread::Builder::new()
+        .name("hub-api-pump".into())
+        .spawn(move || pump(listener, local, response, &prefix))
+        .map_err(|_| ForwardFailure::Unknown)?;
+    Ok(upstream)
+}
+
+/// 허브 응답을 loopback 소켓에 HTTP/1.1 chunked로 써 넣는다. 우리가 연결한 소켓(`local`)만 받는다. 읽기가 실패하면 마침 chunk 없이 닫는다.
+fn pump(listener: TcpListener, local: SocketAddr, mut response: reqwest::blocking::Response, prefix: &[u8]) {
+    let mut sink = loop {
+        match listener.accept() {
+            Ok((stream, peer)) if peer == local => break stream,
+            Ok(_) => continue,
+            Err(_) => return,
+        }
+    };
+    drop(listener);
+    let status = response.status();
+    let mut head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or("Status"));
+    for name in ["content-type", "retry-after", "retry-after-ms"] {
+        if let Some(value) = response.headers().get(name).and_then(|value| value.to_str().ok()).filter(|value| !value.chars().any(char::is_control)) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    if sink.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let write_chunk = |sink: &mut TcpStream, data: &[u8]| -> std::io::Result<()> {
+        let mut framed = Vec::with_capacity(data.len() + 12);
+        framed.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+        framed.extend_from_slice(data);
+        framed.extend_from_slice(b"\r\n");
+        sink.write_all(&framed)
+    };
+    if !prefix.is_empty() && write_chunk(&mut sink, prefix).is_err() {
+        return;
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match response.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if write_chunk(&mut sink, &buffer[..read]).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+    let _ = sink.write_all(b"0\r\n\r\n");
 }
 
 #[cfg(test)]

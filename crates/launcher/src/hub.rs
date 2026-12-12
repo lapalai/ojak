@@ -157,6 +157,15 @@ fn provider_label(provider: &str) -> &str {
     }
 }
 
+/// API 키 공급자 이름. 허브는 gateway 공급자(`anthropic`·`openai`)를 준다.
+fn api_provider_label(provider: &str) -> &str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        other => other,
+    }
+}
+
 // ---- HTTP ----
 
 struct Reply {
@@ -585,7 +594,7 @@ pub(crate) fn leave(paths: &Paths) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct StatusReport {
     joined: bool,
@@ -601,6 +610,9 @@ struct StatusReport {
     /// 공급자별 허브 계정 수. 허브에 닿지 못했거나 폐기된 경우 `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     accounts: Option<BTreeMap<String, u64>>,
+    /// 허브가 중계해 주는 API 키 수(공급자별). 예전 허브는 `apiAccounts`를 주지 않아 `None`이다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_accounts: Option<BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -608,6 +620,16 @@ struct StatusReport {
 fn count_by_provider(body: &Value) -> Option<BTreeMap<String, u64>> {
     let mut counts = BTreeMap::new();
     for account in body.get("accounts")?.as_array()? {
+        let provider = account.get("provider").and_then(Value::as_str)?;
+        *counts.entry(provider.to_string()).or_insert(0) += 1;
+    }
+    Some(counts)
+}
+
+/// `apiAccounts`의 공급자별 수. 없거나 배열이 아니거나 형식이 틀린 행이 있으면 `None`(구독 계정 수에는 영향이 없다).
+fn count_api_by_provider(body: &Value) -> Option<BTreeMap<String, u64>> {
+    let mut counts = BTreeMap::new();
+    for account in body.get("apiAccounts")?.as_array()? {
         let provider = account.get("provider").and_then(Value::as_str)?;
         *counts.entry(provider.to_string()).or_insert(0) += 1;
     }
@@ -637,6 +659,13 @@ fn format_status(report: &StatusReport) -> String {
             lines.push(format!("허브 계정: {total}개 ({})", parts.join(", ")));
         }
     }
+    if !report.revoked {
+        if let Some(api) = report.api_accounts.as_ref().filter(|api| !api.is_empty()) {
+            let total: u64 = api.values().sum();
+            let parts: Vec<String> = api.iter().map(|(provider, count)| format!("{} {count}개", api_provider_label(provider))).collect();
+            lines.push(format!("허브 API 키: {total}개 ({})", parts.join(", ")));
+        }
+    }
     if let Some(message) = &report.error {
         lines.push(message.clone());
     }
@@ -645,7 +674,7 @@ fn format_status(report: &StatusReport) -> String {
 
 fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
     let Some(record) = read_client(paths)? else {
-        return Ok(StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, error: None });
+        return Ok(StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, error: None });
     };
     let mut report = StatusReport {
         joined: true,
@@ -655,6 +684,7 @@ fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
         reachable: false,
         revoked: false,
         accounts: None,
+        api_accounts: None,
         error: None,
     };
     let client = http_client()?;
@@ -666,7 +696,10 @@ fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
     match send(&client, &format!("{}/hub/v1/accounts", record.url), record.access(), Some(&record.token), None) {
         Ok(reply) if reply.access_denied() => report.error = Some(access_denied_error().message),
         Ok(reply) if reply.from_hub && reply.status == 200 => match reply.json().as_ref().and_then(count_by_provider) {
-            Some(counts) => report.accounts = Some(counts),
+            Some(counts) => {
+                report.accounts = Some(counts);
+                report.api_accounts = reply.json().as_ref().and_then(count_api_by_provider);
+            }
             None => report.error = Some("허브 계정 목록 형식이 맞지 않아요.".into()),
         },
         Ok(reply) if reply.from_hub && reply.status == 401 => report.revoked = true,
@@ -735,7 +768,7 @@ mod tests {
 
     #[test]
     fn status_text_never_contains_token_and_explains_states() {
-        let not_joined = StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, error: None };
+        let not_joined = StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, error: None };
         assert!(format_status(&not_joined).contains("연결돼 있지 않아요"));
         let mut accounts = BTreeMap::new();
         accounts.insert("anthropic".to_string(), 2);
@@ -748,11 +781,16 @@ mod tests {
             reachable: true,
             revoked: false,
             accounts: Some(accounts),
+            api_accounts: Some(BTreeMap::from([("anthropic".to_string(), 2), ("openai".to_string(), 1)])),
             error: None,
         };
         let text = format_status(&ok);
         assert!(text.contains("기기 ID: 0a1b2c3d") && text.contains("닿아요") && text.contains("3개 (Claude 2개, Codex 1개)"), "{text}");
-        let revoked = StatusReport { revoked: true, accounts: None, ..ok };
+        assert!(text.contains("허브 API 키: 3개 (Anthropic 2개, OpenAI 1개)"), "{text}");
+        // 예전 허브(apiAccounts 없음)나 0개면 줄이 없다.
+        assert!(!format_status(&StatusReport { api_accounts: None, ..ok.clone() }).contains("허브 API 키"));
+        assert!(!format_status(&StatusReport { api_accounts: Some(BTreeMap::new()), ..ok.clone() }).contains("허브 API 키"));
+        let revoked = StatusReport { revoked: true, accounts: None, api_accounts: None, ..ok };
         assert!(format_status(&revoked).contains("폐기됐어요"));
         let value = serde_json::to_value(&revoked).unwrap();
         assert!(value.get("token").is_none() && value["deviceId"] == "0a1b2c3d" && value["revoked"] == true);
@@ -935,7 +973,7 @@ mod tests {
         let key = "cd".repeat(32);
         let (url, requests) = fake_hub(vec![
             (200, true, r#"{"ok":true}"#.into()),
-            (200, true, r#"{"accounts":[{"provider":"anthropic"},{"provider":"openai-codex"}]}"#.into()),
+            (200, true, r#"{"accounts":[{"provider":"anthropic"},{"provider":"openai-codex"}],"apiAccounts":[{"id":"k1","provider":"anthropic","accountKey":"0123456789ab"}]}"#.into()),
             (200, true, r#"{"ok":true}"#.into()),
             (401, true, r#"{"error":{"code":"HUB_DEVICE_UNAUTHORIZED","message":"x"}}"#.into()),
             // Cloudflare Access가 만든 401은 폐기가 아니에요.
@@ -946,6 +984,7 @@ mod tests {
         let report = build_status(&paths).unwrap();
         assert!(report.reachable && !report.revoked);
         assert_eq!(report.accounts.as_ref().unwrap().len(), 2);
+        assert_eq!(report.api_accounts.as_ref().unwrap().get("anthropic"), Some(&1));
         let _health = requests.recv().unwrap();
         let accounts = requests.recv().unwrap();
         assert!(accounts.starts_with("GET /hub/v1/accounts ") && accounts.contains(&format!("Bearer {key}")) && carries_access_token(&accounts), "{accounts}");

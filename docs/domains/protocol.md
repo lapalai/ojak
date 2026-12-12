@@ -3,26 +3,26 @@
 ## 개요
 공유 serde 타입, 상수, 프로세스 identity, 로컬 RPC 클라이언트/코덱(macOS Unix socket, Windows named pipe — `ipc.rs`, 권한 도우미 `secure.rs`, Windows API `winutil.rs`). `apps/desktop/src/types.ts`가 같은 타입을 TypeScript로 복제한다.
 
-## 상수 (`src/lib.rs`)
+## 상수 (`crates/protocol/src/lib.rs`)
 | 이름 | 값 | 위치 |
 |---|---|---|
-| `PROTOCOL_VERSION` | 1 | `lib.rs:27` |
-| `MAX_FRAME` | 1 MiB | `lib.rs:28` |
-| `NATIVE_DEFAULT_MODEL` | `native-default` (모델 미지정, `--model` 주입 안 함) | `lib.rs:30` |
-| `INTEGRATION_VERSION` | 2 (integration.json이 진입 경로를 저장) | `lib.rs:33` |
-| `BRIDGE_PORT` | 4020 | `lib.rs:35` |
+| `PROTOCOL_VERSION` | 1 | `crates/protocol/src/lib.rs:27` |
+| `MAX_FRAME` | 1 MiB | `crates/protocol/src/lib.rs:28` |
+| `NATIVE_DEFAULT_MODEL` | `native-default` (모델 미지정, `--model` 주입 안 함) | `crates/protocol/src/lib.rs:30` |
+| `INTEGRATION_VERSION` | 2 (integration.json이 진입 경로를 저장) | `crates/protocol/src/lib.rs:33` |
+| `BRIDGE_PORT` | 4020 | `crates/protocol/src/lib.rs:35` |
 
-## 경로 (`Paths::discover`, `lib.rs:74`)
-- `AAM_HOME` 기본값: macOS `~/Library/Application Support/AI Account Manager`, Windows `%APPDATA%\AI Account Manager`(`APPDATA`가 없으면 `~/AppData/Roaming/AI Account Manager`) (`lib.rs:82-98`)
+## 경로 (`Paths::discover`, `crates/protocol/src/lib.rs:74`)
+- `AAM_HOME` 기본값: macOS `~/Library/Application Support/AI Account Manager`, Windows `%APPDATA%\AI Account Manager`(`APPDATA`가 없으면 `~/AppData/Roaming/AI Account Manager`) (`crates/protocol/src/lib.rs:82-98`)
 - 하위: `state.sqlite3`, `profiles/`, `bin/`(shim), `bridge.json`, `bridge.token`, `integration.json`, `logs/`, Unix socket용 `run/`. 그 밖의 기록은 각 crate가 쓴다: `service-install.json`·`shell-integration.json`(launcher), `ui-settings.json`(desktop이 쓰고 launcher는 읽기만 한다), `bridge-native.token`(service `bridge.rs`), `omp-observations/`(adapters·launcher), Windows 전용 `omp-broker-service.json`·`installer-update.json`·`service-supervisor.{lock,gate,retire,child,process}`
-- socket: macOS/Unix `AAM_HOME/run/<fnv(AAM_HOME) hex>.sock`(`Paths::prepare`가 `run/`을 `secure::restrict_dir`로 0700 제한, `lib.rs:101-121`), Windows named pipe `\\.\pipe\aam-<fnv hex>`
+- socket: macOS/Unix `AAM_HOME/run/<fnv(AAM_HOME) hex>.sock`(`Paths::prepare`가 `run/`을 `secure::restrict_dir`로 0700 제한, `crates/protocol/src/lib.rs:101-121`), Windows named pipe `\\.\pipe\aam-<fnv hex>`
 
 ## RPC
-- `call` (`lib.rs:702`): 4바이트 길이 prefix + JSON `RpcRequest` → `RpcResponse`
-- `read_frame`/`write_frame` (`lib.rs:679`, `lib.rs:693`)
-- Windows `call_for_process`(`lib.rs:708`)는 요청을 보낼 **동일 pipe 연결**에서 현재 사용자와 기대 서버 PID를 검사한다. 호출자는 PID 재사용을 막도록 검증한 프로세스 핸들을 호출 완료까지 유지해야 한다. installer의 안전 승인·취소는 이 경로를 쓰며, RPC wire version·메서드·프레임 형식은 바꾸지 않는다.
+- `call` (`crates/protocol/src/lib.rs:702`): 4바이트 길이 prefix + JSON `RpcRequest` → `RpcResponse`
+- `read_frame`/`write_frame` (`crates/protocol/src/lib.rs:679`, `crates/protocol/src/lib.rs:693`)
+- Windows `call_for_process`(`crates/protocol/src/lib.rs:708`)는 요청을 보낼 **동일 pipe 연결**에서 현재 사용자와 기대 서버 PID를 검사한다. 호출자는 PID 재사용을 막도록 검증한 프로세스 핸들을 호출 완료까지 유지해야 한다. installer의 안전 승인·취소는 이 경로를 쓰며, RPC wire version·메서드·프레임 형식은 바꾸지 않는다.
 - Windows 서비스는 시작 시 자기 프로세스 DACL에 현재 사용자 SID의 `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`, 토큰 DACL에 `TOKEN_QUERY`만 추가해 관리자 SSH와 일반 데스크톱 사이에서도 기존 SID 검증을 수행할 수 있게 한다. 기존 ACE를 유지하고 강제 종료·메모리·토큰 수정 권한은 추가하지 않는다. 설정 실패는 `PEER_ACCESS_SETUP_FAILED`로 시작을 중단하며, 확인 실패를 같은 사용자로 간주하는 fallback은 없다. 0.16.6 격리 실행에서 관리자 서비스 → 일반 Session 1 조회와 일반 권한 서비스의 시작·응답을 확인했다.
-- `resetCredits.read({accountId,refresh?})`는 저장된 결과 또는 명시적 공급자 조회, `resetCredits.redeem({accountId,quoteId,creditId,requestId,confirmed})`는 확인된 한 번의 사용이다. 두 메서드만 RPC 읽기 제한 90초를 사용하며 나머지는 60초다(`lib.rs:738`, 쓰기 제한은 5초 `lib.rs:741`). 전송 실패를 mutation 재시도 근거로 쓰지 않는다.
+- `resetCredits.read({accountId,refresh?})`는 저장된 결과 또는 명시적 공급자 조회, `resetCredits.redeem({accountId,quoteId,creditId,requestId,confirmed})`는 확인된 한 번의 사용이다. 두 메서드만 RPC 읽기 제한 90초를 사용하며 나머지는 60초다(`crates/protocol/src/lib.rs:738`, 쓰기 제한은 5초 `crates/protocol/src/lib.rs:741`). 전송 실패를 mutation 재시도 근거로 쓰지 않는다.
 
 ## 기기 허브 규칙 (`crates/protocol/src/hub.rs`)
 허브(`aam-hub`)·서비스·launcher가 같이 쓰는 규칙이다. 세 곳이 따로 구현하지 않는다. 동작은 [hub](hub.md).
@@ -30,28 +30,29 @@
 - `Invite`(`encode`/`parse`): 초대 문자열 `ojak-hub-1,<주소>,<코드>,<Client ID>,<Client Secret>`. 서비스 토큰이 들어 있어 `Debug`가 없다.
 - `access_value`: Cloudflare Access 서비스 토큰 값으로 쓸 수 있는 글자(영문·숫자·`._-`, 256자 이하). 요청 헤더에 그대로 들어가므로 여기서 거른다.
 - 헤더 이름: `MARKER_HEADER`(`x-ojak-hub`, 허브가 만든 응답 표시), `ACCESS_ID_HEADER`·`ACCESS_SECRET_HEADER`.
+- 허브 응답 형식(0.37.0): `GET /hub/v1/accounts`는 `{accounts, apiAccounts}`이고 `apiAccounts`는 `{id,provider,accountKey}` 배열이다(없으면 빈 목록으로 읽는다). `api/` 경로의 오류는 `{error:{code,message,submitted}}`이며 `x-ojak-hub`가 붙은 `submitted:false`만 "공급자에 보내지 않았다"는 보장이다. 규칙의 정본은 [hub](hub.md)·[omp-bridge](omp-bridge.md). 이 크레이트에 새 타입은 없다(허브·서비스가 각자 읽는다).
 - `secure::read_secret_line(prompt)`: 비밀 한 줄을 표준 입력에서 읽는다(터미널이면 화면에 보이지 않게). API 키 등록, `aam-hub setup`, `aam hub join`이 쓴다.
 
 ## 주요 엔티티
-`Account`, `Session`, `Snapshot`, `Policy`(`Default` 구현 `lib.rs:337-357`), `ProcessIdentity`(`lib.rs:372`), `LaunchIntent`, `LeaseGrant`, `Decision`, `ProjectRoute`, `ApiError`, `CreditsState`, `ExtraUsageState`, `AccountQuotaSummary`(+`CreditsSummary`·`ExtraUsageSummary`·`ExpiringQuota`). `process_identity` 함수는 macOS `src/process.rs:70`, Windows `src/process.rs:113`에 구현이 있고 그 밖의 OS는 `UNSUPPORTED_PLATFORM` 오류를 돌려주는 stub(`src/process.rs:125`)이다.
+`Account`, `Session`, `Snapshot`, `Policy`(`Default` 구현 `crates/protocol/src/lib.rs:337-357`), `ProcessIdentity`(`crates/protocol/src/lib.rs:372`), `LaunchIntent`, `LeaseGrant`, `Decision`, `ProjectRoute`, `ApiError`, `CreditsState`, `ExtraUsageState`, `AccountQuotaSummary`(+`CreditsSummary`·`ExtraUsageSummary`·`ExpiringQuota`). `process_identity` 함수는 macOS `crates/protocol/src/process.rs:70`, Windows `crates/protocol/src/process.rs:113`에 구현이 있고 그 밖의 OS는 `UNSUPPORTED_PLATFORM` 오류를 돌려주는 stub(`crates/protocol/src/process.rs:125`)이다.
 
-`Account.omp_credential_pins`(`Vec<OmpCredentialPin{provider,hash}>`, `#[serde(default)]`, `lib.rs:230-232`)는 원본 OMP usage identity의 scope/case를 보존한 관측용 digest다.
+`Account.omp_credential_pins`(`Vec<OmpCredentialPin{provider,hash}>`, `#[serde(default)]`, `crates/protocol/src/lib.rs:230-232`)는 원본 OMP usage identity의 scope/case를 보존한 관측용 digest다.
 
-`Policy`의 `#[serde(default)]` 필드(`lib.rs:294-336`): `allocation_mode`(`Smart`/`Priority`, 기본 `Smart`), `auto_takeover`(기본 true), `provider_pins`(공급자→계정 ID), `expiring_boost`(기본 false), `expiring_window_hours`(기본 48), `expiring_min_percent`(기본 30). 구버전 저장 정책에 없어도 읽힌다.
+`Policy`의 `#[serde(default)]` 필드(`crates/protocol/src/lib.rs:294-336`): `allocation_mode`(`Smart`/`Priority`, 기본 `Smart`), `auto_takeover`(기본 true), `provider_pins`(공급자→계정 ID), `expiring_boost`(기본 false), `expiring_window_hours`(기본 48), `expiring_min_percent`(기본 30). 구버전 저장 정책에 없어도 읽힌다.
 
 `ObservedAttribution.route`는 선택 필드(`bridge` / `direct` / `unknown`, 누락·null은 확인 불가)다. 요청별 hook에서 관측한 경로만 나타내며 응답 완료나 계정 identity를 승격하지 않는다. 역할을 알 수 없는 경로 기록의 `role`은 `unknown`이다. 과거 공급자 이름으로 route를 채우지 않는다.
 
 `Snapshot.quotaSummaries`는 서비스가 계산한 현재 계정 그룹별 한도 요약이다(`#[serde(default)]`, 구서비스에는 누락될 수 있음). 각 `AccountQuotaSummary`는 `accountIds`, `kind`(available/reserve/partial/resting/excluded/login/unknown), `until`, `models`, `label`, `rate`, 선택 필드 `expiring`을 담는다. 실제 실행 입장 허용은 `route.explain`/`lease.acquire`가 판단한다. 화면은 누락된 요약을 자체 계산해 성공으로 대체하지 않는다.
 새 필드(모두 `#[serde(default)]`, `types.ts` 미러): `Account.credits`(`CreditsState`), `Account.extra_usage`(`ExtraUsageState`), `Policy.use_credits_after_limit`·`use_extra_usage_after_limit`(기본 false), `LeaseGrant.credits_fallback`·`extra_usage_fallback`, `AccountQuotaSummary.credits`·`extra_usage`와 `kind`의 `credits`/`extra`. 크레딧은 ChatGPT 크레딧 단위(금액 아님), 추가 사용량은 USD다. 둘을 섞지 않는다.
 Claude API 크레딧 fallback 필드(0.18.0, 모두 `#[serde(default)]`): `Policy.use_api_credit_after_limit`(기본 false)·`api_credit_monthly_limit_usd`(`f64`, 기본 200, `policy.update` 범위 1~100000), `ApiCreditState{period_start,used_usd,unmetered_requests,updated_at}`와 `Account.api_credit`(키 계정 `tool:"api"`만 채움, UTC 달력월 기간), `ApiCreditSummary{active,used_usd,limit_usd,limit_reached,unmetered}`와 `AccountQuotaSummary.api_credit` + `kind` `api-credit`(활성), `LaunchIntent.non_interactive`(launcher가 `arguments::non_interactive`로 채움, `types.ts`도 선언), `LeaseGrant.api_credit_fallback`(`types.ts` 미러 없음). 나머지는 `types.ts` 미러가 있다. 금액은 Ojak의 USD 추정치이며 청구액이 아니다. 새 RPC `account.apiKeyAdd`·`apiCredit.record`는 [service-core](service-core.md)를 따른다.
-- Claude 웹 초기화권(0.27.0): `ResetInventory.source`(`oauth|web`, 옛 기록은 `oauth`)·`web: Option<ResetWebStatus>`가 추가됐다(`web`은 Claude 계정에만 채우며 연결 전이면 `disconnected`). `ResetWebStatus{accountId,connected,state(disconnected|waiting_browser|login_required|syncing|ready|error),lastAttemptAt,lastSuccessAt,nextRefreshAt,errorCode}`, `ResetWebConnection{accountId,connectionId,organizationId}`, `ResetWebJob{accountId,connectionId,organizationId,requestId,expiresAt}`는 `lib.rs`에서 재내보낸다. RPC: `resetWeb.connect{accountId}`→`{connection,status}`, `resetWeb.disconnect`·`resetWeb.status`·`resetWeb.request`{accountId}→`ResetWebStatus`, `resetWeb.poll{clientId}`→`{connections,jobs}`, `resetWeb.complete{clientId,requestId,connectionId,result}`→`{accepted}`. 모든 ID는 UUID이고 알 수 없는 필드는 `INVALID_PARAMS`다. 웹 관측의 `quoteId`는 항상 null이다.
+- Claude 웹 초기화권(0.27.0): `ResetInventory.source`(`oauth|web`, 옛 기록은 `oauth`)·`web: Option<ResetWebStatus>`가 추가됐다(`web`은 Claude 계정에만 채우며 연결 전이면 `disconnected`). `ResetWebStatus{accountId,connected,state(disconnected|waiting_browser|login_required|syncing|ready|error),lastAttemptAt,lastSuccessAt,nextRefreshAt,errorCode}`, `ResetWebConnection{accountId,connectionId,organizationId}`, `ResetWebJob{accountId,connectionId,organizationId,requestId,expiresAt}`는 `crates/protocol/src/lib.rs`에서 재내보낸다. RPC: `resetWeb.connect{accountId}`→`{connection,status}`, `resetWeb.disconnect`·`resetWeb.status`·`resetWeb.request`{accountId}→`ResetWebStatus`, `resetWeb.poll{clientId}`→`{connections,jobs}`, `resetWeb.complete{clientId,requestId,connectionId,result}`→`{accepted}`. 모든 ID는 UUID이고 알 수 없는 필드는 `INVALID_PARAMS`다. 웹 관측의 `quoteId`는 항상 null이다.
 - 초기화권은 `src/reset.rs`의 `ResetCredit`·`ResetInventory`·`ResetOperation`, 화면 미러는 `apps/desktop/src/resets.ts`다. 유료 `CreditsState`와 별개다. inventory의 `known/unknown/unsupported/restricted`와 nullable 수량을 구분하고(`restricted`·`unknown`은 0개가 아니며 합계·`quoteId`가 null이고 사용 권한이 없다. 사유는 고정 토큰 `lookupReason`), `ResetCredit`은 `resetType`(`session/weekly/full/fable/provider/unknown`)·`givesBackWeekly`(Fable 부분 환급, 전체 주간 아님)·`blocking`(범위 토큰)·`unavailableReason`(고정 코드)·`cooldownUntil`을 담고 이 필드가 없는 예전 저장 기록은 `unknown`으로 읽혀 사용할 수 없으며, operation의 `preparing/submitted/unknown/succeeded/declined/resolved`를 그대로 유지한다. `resolved`는 이전 제안이 끝났다는 뜻이지 이 요청의 성공 증거가 아니다.
 - `Snapshot.api_credit_removed: Option<ApiCreditState>`(0.18.1, `#[serde(default, skip_serializing_if = "Option::is_none")]`, `types.ts`의 `apiCreditRemoved`): 연결을 해제한 API 키가 이번 달(UTC 달력월) 쓴 추정 사용액·미확인 요청 수의 합. **표시용**이다(0.23.1부터 Claude 키의 월 상한 판정에는 쓰지 않는다: `Policy.api_credit_monthly_limit_usd`는 Anthropic API 키마다 따로 적용하는 상한이고 합계가 아니다. `AccountQuotaSummary.api_credit.used_usd`/`limit_usd`/`limit_reached`와 `ApiCreditGrantStatus.monthly_limit_reached`도 그 기준이다). 계정이 아니다. 0이면 생략하며, 없으면 이전 서비스·지운 키 없음으로 0으로 본다. 같은 키를 다시 등록하면 지웠던 계정 id를 이어 써 사용액이 계정으로 돌아온다.
 소비 균형·크레딧 풀 필드(0.20.0, 0.23.0부터 풀 목록, 모두 `#[serde(default)]`): `AllocationMode::ExpiryBalanced`(`"expiry-balanced"`), `Policy.api_credit_grants: Vec<ApiCreditGrant{id,account_ids,budget_usd,starts_at,expires_at,confirmed_at,source,expiry_source,billing_estimate}>`(풀 = 같은 Console 조직 잔액을 쓰는 키 묶음, 기본 `[]`), `Policy.balance_api_credit: bool`(기본 false), `Policy.api_credit_billings: Vec<ApiCreditBilling{account_id,cycle:BillingCycle(monthly|annual),next_billing_at,updated_at}>`(구독 계정당 하나, 기본 `[]`), `Session.api_credit_pool: Option<String>`(API 키로 배정된 세션이 입장 때 속한 풀 id, 사용액 귀속용, 없으면 생략). `ExpirySource(exact|billing-estimate, 기본 exact)`, `ApiCreditBillingBasis{account_id,next_billing_at}`. `Snapshot.api_credit_grants: Vec<ApiCreditGrantStatus{id,account_ids,state(upcoming|active|exhausted|expired),budget_usd,used_usd,remaining_usd,starts_at,expires_at,…,expiry_source,billing_estimate,estimate_drift,proactive{allowed,blockedBy}}>`와 `Snapshot.api_credit_billings: Vec<ApiCreditBillingStatus{account_id,cycle,next_billing_at,estimated_expires_at,estimate_blocked_by}>`는 서비스가 매번 계산하며 정책과 같은 순서다. `policy.update`는 `apiCreditGrant:{accountIds,budgetUsd,startsAt,expiresAt,confirmed:true,id?,expirySource?,estimateConfirmed?,billingAccountId?}`(풀 추가·수정)·`apiCreditGrantRemove:id`·`apiCreditBilling:{accountId,cycle,nextBillingAt}`(upsert)·`apiCreditBillingRemove:accountId`를 받는다(`null` 삭제는 없다). 0.22 이하 저장분의 단일 `apiCreditGrant`·`apiCreditBilling`은 서비스가 읽을 때 풀 하나(그때의 모든 Anthropic 키)·목록 하나로 옮긴다. 규칙은 [service-core](service-core.md)의 "소비 균형 배정" 절.
 
 ## 호환성
 - 새 필드는 `#[serde(default)]`로 추가한다. `ProjectRoute`는 `deny_unknown_fields`라 필드를 더 보내면 실패한다.
-- 타입을 바꾸면 `apps/desktop/src/types.ts`(초기화권은 `resets.ts`)도 함께 고친다. `types.ts`의 `LaunchIntent`(`types.ts:213-220`)는 `tool`·`model`·`cwd`·`accountId`·`parentSessionId`·`resumeSessionId`에 더해 `nonInteractive`(0.18.0)를 선언하고, Rust `LaunchIntent`의 `nativeSessionId`·`adopted`·`continueElsewhere`(`lib.rs:548-555`)는 아직 미러하지 않았다.
+- 타입을 바꾸면 `apps/desktop/src/types.ts`(초기화권은 `resets.ts`)도 함께 고친다. `types.ts`의 `LaunchIntent`(`types.ts:213-220`)는 `tool`·`model`·`cwd`·`accountId`·`parentSessionId`·`resumeSessionId`에 더해 `nonInteractive`(0.18.0)를 선언하고, Rust `LaunchIntent`의 `nativeSessionId`·`adopted`·`continueElsewhere`(`crates/protocol/src/lib.rs:548-555`)는 아직 미러하지 않았다.
 
 ## Screen Flow / Lifecycle
 <!-- screen-flows-v3: 2026-09-27, type=library -->

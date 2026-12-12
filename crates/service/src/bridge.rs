@@ -16,7 +16,7 @@ mod hub;
 mod failover;
 
 use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
-use hub::{hub_accounts, read_hub_client, HubAccount, HubClient, HubFailure};
+use hub::{hub_accounts, read_hub_client, HubAccount, HubApiAccount, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
 use serde::{Deserialize, Serialize};
@@ -480,7 +480,7 @@ fn api_credit_pool(candidates: &[Candidate], provider: &str, model: &str, scope:
     if api != aam_adapters::api_credit::ApiProvider::Anthropic && !candidates.iter().any(|candidate| !candidate.api_credit && candidate.enabled) {
         return Vec::new();
     }
-    candidates
+    let usable: Vec<usize> = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| {
@@ -505,7 +505,70 @@ fn api_credit_pool(candidates: &[Candidate], provider: &str, model: &str, scope:
                 })
         })
         .map(|(index, _)| index)
-        .collect()
+        .collect();
+    // 이 기기 자신의 API 키가 허브의 키보다 먼저다. 기기 키를 쓸 수 있는 동안에는 허브 키를 후보에 올리지 않고, 기기 키가 모두 막히거나 이미 시도했을 때만 허브 키로 넘어간다.
+    let own: Vec<usize> = usable.iter().copied().filter(|index| !is_hub_api_key(&candidates[*index].key)).collect();
+    if own.is_empty() { usable } else { own }
+}
+
+/// 허브가 내주는 API 키 후보의 gateway 키(`<공급자>|hub-api:<허브가 계산한 별칭>`). 이 기기에는 gateway가 없고 키 값도 없다.
+fn hub_api_key(account: &HubApiAccount) -> String {
+    format!("{}|hub-api:{}", account.provider, account.account_key)
+}
+
+fn is_hub_api_key(key: &str) -> bool {
+    identity_from_key(key).starts_with("hub-api:")
+}
+
+/// API 키 계정 하나를 이번 요청에 쓸 수 있는지와 그 키가 속한 풀. 후보를 만드는 `candidates()`와 허브가 다른 기기에 중계해도 되는지 보는
+/// `relayable_api()`가 같은 판정을 쓴다(정책 옵트인·월 상한·사용자가 확인한 풀).
+struct ApiGate {
+    usable: bool,
+    /// 이번 달 이 키의 추정 사용액(USD). 새 대화에서 덜 쓴 키를 먼저 고르는 데만 쓴다.
+    used: f64,
+    pool: Option<(String, scheduler::GrantView)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_gate(paid: &PaidPolicy, accounts: &[Account], native_account: Option<&str>, api: aam_adapters::api_credit::ApiProvider, missing_subscription: bool, openai_total: f64, openai_unmetered: bool, now: i64) -> ApiGate {
+    use aam_adapters::api_credit::ApiProvider;
+    // 키 계정은 한도 버킷이 없다. 정책이 켜져 있고 Claude 키는 그 키 자신의 이번 달 사용액이, OpenAI 키는 전체 키의 합계가 상한 미만일 때만 쓸 수 있으며,
+    // 일반 후보로는 절대 쓰이지 않는다(`choose`). 키가 사용자가 확인한 풀에 속하면 그 풀이 진행 중일 때만(시작 전·만료·소진이면 한도 뒤 fallback도) 연다.
+    let account = native_account.and_then(|id| accounts.iter().find(|account| account.id == id));
+    let pool = native_account
+        .and_then(|id| paid.grants.iter().find(|grant| grant.account_ids.iter().any(|key| key == id)))
+        .map(|grant| (grant.id.clone(), scheduler::GrantView::of(grant, &paid.ledger, now)));
+    let grant_open = pool.as_ref().is_none_or(|(_, view)| view.state == scheduler::GrantState::Active);
+    let usable = account.is_some_and(|account| match api {
+        ApiProvider::Anthropic => paid.api && !missing_subscription && grant_open && api_key::usable(api, account, scheduler::api_credit_used(account, now), paid.api_limit_usd),
+        // OpenAI 상한은 모든 키의 합계이고, 금액을 읽지 못한 요청이 한 번이라도 있으면 이번 달은 더 쓰지 않는다. 풀에 속한 키는 그 풀이 진행 중일 때만 연다.
+        ApiProvider::OpenAi => paid.openai_api && !openai_unmetered && grant_open && api_key::usable(api, account, openai_total, paid.openai_api_limit_usd),
+    });
+    ApiGate { usable, used: account.map_or(0.0, |account| scheduler::api_credit_used(account, now)), pool }
+}
+
+/// 허브가 다른 기기에 중계해도 되는 API 키 gateway 하나.
+struct RelayApi {
+    id: String,
+    provider: aam_adapters::api_credit::ApiProvider,
+    key: String,
+    identity: String,
+    port: u16,
+    pool: Option<String>,
+}
+
+/// 중계 본문(gateway 본문)에서 읽는 모델 ID와 대화 요청 여부. 읽지 못하면 모델 없음(미확인 요청으로 기록된다).
+struct RelayHead {
+    model: Option<String>,
+    turn: bool,
+}
+impl RelayHead {
+    fn read(body: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<Value>(body) else { return Self { model: None, turn: false } };
+        let from_options = value.pointer("/options/model/id").and_then(Value::as_str);
+        let qualified = value.get("modelId").and_then(Value::as_str).and_then(|id| id.split_once('/')).map(|(_, id)| id);
+        Self { model: from_options.or(qualified).filter(|id| !id.is_empty()).map(str::to_owned), turn: value.pointer("/options/model").is_some() }
+    }
 }
 
 /// 활성 Claude 프로필이 연결 실패로 gateway 목록에서 빠졌다면 과금 전환으로 장애를 숨기지 않는다.
@@ -890,6 +953,11 @@ struct State {
     broker_known: Option<BrokerIdentities>,
     /// 허브에서 마지막으로 받은 계정 목록과 그때의 연결. 허브에 잠깐 닿지 못해도 떠 있는 gateway를 유지하는 데 쓴다.
     hub_known: Option<(HubClient, Vec<HubAccount>)>,
+    /// 허브가 마지막으로 알려 준 API 키 계정과 그때의 연결. 이 기기에는 gateway도 키도 없고, 요청마다 후보로만 올린다(`candidates`).
+    /// 허브에 잠깐 닿지 못해도 유지하고, 허브가 이 기기를 거절하거나 허브를 떠나면 비운다.
+    hub_api: Option<(HubClient, Vec<HubApiAccount>)>,
+    /// 방금 보내지 못했거나 허브가 거절한 허브 API 키 후보를 잠깐 뺀다(gateway가 없어 `Gateway::unhealthy_until`을 쓸 수 없다).
+    hub_api_unhealthy: BTreeMap<String, i64>,
     /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
     hub_probe: Option<HubProbe>,
     /// 허브 우선·로컬 대체 결정(`bridge_failover.rs`).
@@ -1202,6 +1270,7 @@ impl Bridge {
             {
                 let mut state = self.state();
                 state.hub_known = None;
+                state.hub_api = None;
                 state.hub_probe = None;
             }
             // 허브를 떠났다: 이 기기 로그인을 더 쉬게 둘 이유가 없다.
@@ -1210,14 +1279,22 @@ impl Bridge {
         };
         let known = self.state().hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts);
         let (accounts, outcome) = match hub_accounts(&client) {
-            Ok(accounts) => {
-                self.state().hub_known = Some((client.clone(), accounts.clone()));
+            Ok((accounts, api_accounts)) => {
+                {
+                    let mut state = self.state();
+                    state.hub_known = Some((client.clone(), accounts.clone()));
+                    state.hub_api = Some((client.clone(), api_accounts));
+                }
                 // 허브가 직접 알려 준 목록만 "허브가 맡는 계정"으로 기억한다. 허브에서 빠진 계정은 여기서 빠져 이 기기 로그인이 돌아온다.
                 self.store_hub_covered(&accounts.iter().filter(|account| supported_hub_provider(&account.provider)).map(|account| (account.provider.clone(), account.identity.clone())).collect());
                 (accounts, "ok")
             }
             Err(HubFailure::Unauthorized) => {
-                self.state().hub_known = None;
+                {
+                    let mut state = self.state();
+                    state.hub_known = None;
+                    state.hub_api = None;
+                }
                 // 허브가 이 기기를 지웠다. 장애가 아니므로 이 기기 로그인으로 돌아간다.
                 self.store_hub_covered(&BTreeSet::new());
                 failures.push("HUB_DEVICE_UNAUTHORIZED: 기기 허브가 이 기기를 받아 주지 않았어요. 허브에서 폐기됐다면 `aam hub leave` 뒤 다시 등록해 주세요.".into());
@@ -1968,6 +2045,9 @@ impl Bridge {
     }
 
     fn handle_native(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>, read_deadline: Instant, request_deadline: Instant) {
+        if request.path.starts_with("/relay/") {
+            return self.handle_relay(client, permit, request, rest);
+        }
         if request.path.starts_with("/hub/") {
             return self.handle_hub(client, permit, request, rest, read_deadline, request_deadline);
         }
@@ -2082,6 +2162,109 @@ impl Bridge {
         hub::relay(client, &hub, &id, request, &route, deadline)
     }
 
+    /// 허브가 다른 기기에 내주는 API 키 gateway(`/relay/<API 키 계정 ID>/<gateway 경로>`). `aam-hub`가 `/hub/v1/api/…`를 받아 넘긴다.
+    /// 기기가 이미 `for_gateway`/`rewrite_provider`를 거친 gateway 본문을 그대로 보내므로 본문은 건드리지 않고 이 허브의 키 gateway로 넘긴다.
+    /// 응답 위의 키 거절·잔액 소진 판정과 금액 기록은 이 허브(정본)가 한다. 키 값은 어떤 응답에도 싣지 않는다.
+    ///
+    /// 재시도 계약(기기가 믿는다): `"submitted": false`가 든 응답은 gateway에 한 바이트도 보내기 전의 거절이다. gateway에 보낸 뒤의 이상은 모두
+    /// 실행 여부를 알 수 없는 502(`BRIDGE_EXECUTION_UNKNOWN`)이며 어디서도 다시 보내지 않는다.
+    fn handle_relay(&self, client: &mut TcpStream, permit: &mut admission::Permit, request: Request, rest: Vec<u8>) {
+        let refuse = |client: &mut TcpStream, status: u16, code: &str, message: &str| respond(client, status, &json!({
+            "code": code,
+            "error": {"type": "hub_api_unavailable", "code": code, "message": message, "submitted": false}
+        }));
+        let Some((id, suffix)) = request.path.strip_prefix("/relay/").and_then(|path| path.split_once('/')).map(|(id, suffix)| (id.to_owned(), suffix.to_owned())) else {
+            return refuse(client, 404, "HUB_API_NOT_FOUND", "Unknown relay profile.");
+        };
+        if !self.enabled.load(Ordering::SeqCst) {
+            return refuse(client, 503, "HUB_API_UNAVAILABLE", "Ojak 계정 연결이 꺼져 있어요.");
+        }
+        let token = read_secret(self.paths.home.join("bridge-native.token"));
+        let presented = request.header("authorization").and_then(|s| s.strip_prefix("Bearer ")).unwrap_or("");
+        if token.as_deref().is_none_or(|secret| !constant_eq(presented, secret)) {
+            return respond(client, 401, &json!({"error":"Native broker authentication failed."}));
+        }
+        if request.method != "POST" || !hub::safe_route(&suffix) || suffix.contains('?') {
+            return refuse(client, 400, "HUB_API_BAD_REQUEST", "Invalid relay request.");
+        }
+        let length = match declared_length(&request) {
+            Ok(length) => length,
+            Err(message) => return refuse(client, 400, "HUB_API_BAD_REQUEST", &message),
+        };
+        // 목록에 올리는 조건을 지금 다시 만족하는 키만. 아니면 gateway에 닿기 전에 거절한다(409).
+        let now = now_ms();
+        let Some(api) = self.relayable_api(now).into_iter().find(|api| api.id == id) else {
+            return refuse(client, 409, "HUB_API_UNAVAILABLE", "이 API 키는 지금 허브에서 쓸 수 없어요.");
+        };
+        let req_provider = if api.provider == aam_adapters::api_credit::ApiProvider::OpenAi { "openai-codex" } else { api.provider.id() };
+        if blocked(&self.state().blocks, &api.key, None, "", now) {
+            return refuse(client, 409, "HUB_API_UNAVAILABLE", "이 API 키는 지금 막혀 있어요.");
+        }
+        // 모델 요청과 같은 입장 순서: 연결 허가를 공개 몫으로 옮겨 모델 몫을 얻고, 본문 예산을 예약한 뒤에 본문을 읽는다.
+        if let Err(overload) = permit.into_public() {
+            return self.refuse(client, overload);
+        }
+        if let Err(denied) = permit.promote_wait(&|| native::client_gone(client)) {
+            match denied {
+                admission::Denied::Cancelled => return,
+                admission::Denied::Overload(overload) => return self.refuse(client, overload),
+            }
+        }
+        let mut reservation = match self.admission.reserve_body(length, &|| native::client_gone(client)) {
+            Ok(reservation) => reservation,
+            Err(admission::Denied::Cancelled) => return,
+            Err(admission::Denied::Overload(overload)) => return self.refuse(client, overload),
+        };
+        let mut request = match read_body(client, request, rest, Instant::now() + self.request_timeout) {
+            Ok(request) => request,
+            Err(message) => return refuse(client, 400, "HUB_API_BAD_REQUEST", &message),
+        };
+        let body = std::mem::take(&mut request.body);
+        let head_info = RelayHead::read(&body);
+        let model = head_info.model.clone().unwrap_or_default();
+        if !model.is_empty() {
+            let scope = block_scope(req_provider, &model);
+            if blocked(&self.state().blocks, &api.key, scope.as_deref(), &model, now) {
+                return refuse(client, 409, "HUB_API_UNAVAILABLE", "이 API 키는 지금 막혀 있어요.");
+            }
+        }
+        let Some(gateway_token) = self.gateway_token() else {
+            return refuse(client, 409, "HUB_API_UNAVAILABLE", "허브의 omp 로그인 연결 토큰이 없어요.");
+        };
+        let gateway_request = Request { path: format!("/{suffix}"), query: String::new(), ..request };
+        let mut upstream = match forward(api.port, &gateway_token, &gateway_request, &body) {
+            Ok(stream) => stream,
+            Err(failure) => {
+                self.mark_unhealthy(&api.key, now);
+                return match failure {
+                    ForwardFailure::NotSent => refuse(client, 409, "HUB_API_UNAVAILABLE", "허브의 API 키 연결에 닿지 못했어요."),
+                    ForwardFailure::Unknown => respond_execution_unknown(client),
+                };
+            }
+        };
+        drop(body);
+        reservation.shrink_to(0);
+        let (head, peek) = match peek_response(&mut upstream) {
+            Ok(value) => value,
+            Err(_) => {
+                self.mark_unhealthy(&api.key, now);
+                return respond_execution_unknown(client);
+            }
+        };
+        let decoded = peek_body(&head, &peek);
+        let first = first_event_frame(&decoded).unwrap_or(&decoded);
+        if self.block_rejected_api(&api.key, &head, first, req_provider, &model, "-", now) {
+            // 키 거절·잔액 소진 응답은 그대로 돌려준다. 기기가 같은 응답으로 자기 쪽 차단을 건다.
+            let mut bytes = head;
+            bytes.extend_from_slice(&peek);
+            let _ = (&mut upstream).take(PEEK_LIMIT as u64).read_to_end(&mut bytes);
+            let _ = client.write_all(&bytes);
+            return finish(client);
+        }
+        self.write_log_line(&format_usage_line(now_ms(), req_provider, &model, "-", head_info.turn, 0, &account_key(&api.identity), false, true));
+        self.pass_api_stream(client, &mut upstream, &head, &peek, &api.key, api.pool.as_deref(), &model);
+    }
+
     fn models(&self, client: &mut TcpStream) {
         let ports: Vec<u16> = self.state().gateways.iter_mut().filter_map(|gateway| gateway.running().then_some(gateway.port)).collect();
         let token = self.gateway_token().unwrap_or_default();
@@ -2121,45 +2304,33 @@ impl Bridge {
         use aam_adapters::api_credit::ApiProvider;
         // 요청 공급자(`openai-codex`)와 API 키 gateway의 공급자(`openai`)는 이름이 다르다. 대응하는 API 키 공급자만 같은 풀에 올린다.
         let api_provider = ApiProvider::of_request(provider);
-        // OpenAI 상한은 모든 OpenAI 키의 합계(지운 키 포함)로 본다. Anthropic 상한은 키마다 따로 적용하므로 합계를 만들지 않는다.
+        // OpenAI 상한은 모든 OpenAI 키(지운 키 포함)의 합계로 본다. Anthropic 상한은 키마다 따로 적용하므로 합계를 만들지 않는다.
         let openai_total = scheduler::api_total_used(accounts, ApiProvider::OpenAi, paid.ledger.removed(ApiProvider::OpenAi), now);
         let openai_unmetered = scheduler::api_unmetered(accounts, ApiProvider::OpenAi, paid.ledger.openai_removed_unmetered, now);
         let mut state = self.state();
         let missing_subscription = provider == "anthropic" && missing_claude_gateway(accounts, &state.gateways);
-        state
+        let mut found: Vec<(Candidate, u16)> = state
             .gateways
             .iter_mut()
             .filter(|gateway| gateway.provider == provider || (gateway.api_credit && api_provider.is_some_and(|api| api.id() == gateway.provider)))
             .map(|gateway| {
                 let healthy = gateway.running() && gateway.unhealthy_until <= now;
                 let candidate = if gateway.api_credit {
-                    // 키 계정은 한도 버킷이 없다. 정책이 켜져 있고 Claude 키는 그 키 자신의 이번 달 사용액이, OpenAI 키는 전체 키의 합계가 상한 미만일 때만 후보로 올리며,
-                    // 일반 후보로는 절대 쓰이지 않는다(`choose`). 여러 키 중에서는 이번 달에 덜 쓴 키를 먼저 쓴다(`api_used`).
-                    // 키가 사용자가 확인한 풀에 속하면 그 풀이 진행 중일 때만(시작 전·만료·소진이면 한도 뒤 fallback도) 연다.
-                    let account = gateway.native_account.as_deref().and_then(|id| accounts.iter().find(|account| account.id == id));
-                    let pool = gateway
-                        .native_account
-                        .as_deref()
-                        .and_then(|id| paid.grants.iter().find(|grant| grant.account_ids.iter().any(|key| key == id)))
-                        .map(|grant| (grant.id.clone(), scheduler::GrantView::of(grant, &paid.ledger, now)));
-                    let grant_open = pool.as_ref().is_none_or(|(_, view)| view.state == scheduler::GrantState::Active);
+                    // 키 계정은 한도 버킷이 없다. 후보로 올릴 조건은 `api_gate`가 정한다. 여러 키 중에서는 이번 달에 덜 쓴 키를 먼저 쓴다(`api_used`).
                     let api = ApiProvider::of(&gateway.provider).unwrap_or(ApiProvider::Anthropic);
-                    let usable = account.is_some_and(|account| match api {
-                        ApiProvider::Anthropic => paid.api && !missing_subscription && grant_open && api_key::usable(api, account, scheduler::api_credit_used(account, now), paid.api_limit_usd),
-                        // OpenAI 상한은 모든 키의 합계이고, 금액을 읽지 못한 요청이 한 번이라도 있으면 이번 달은 더 쓰지 않는다. 풀에 속한 키는 그 풀이 진행 중일 때만 연다.
-                        ApiProvider::OpenAi => paid.openai_api && !openai_unmetered && grant_open && api_key::usable(api, account, openai_total, paid.openai_api_limit_usd),
-                    });
-                    let api_used = account.map_or(0.0, |account| crate::scheduler::api_credit_used(account, now));
+                    let gate = api_gate(paid, accounts, gateway.native_account.as_deref(), api, missing_subscription, openai_total, openai_unmetered, now);
+                    let usable = gate.usable;
                     // 소비 균형의 선제 사용: 모드·그 공급자의 옵트인·진행 중인 풀·사용량 확인(미확인 요청 없음)이 모두 맞을 때만 사실을 채운다.
-                    let api_pool = pool.as_ref().map(|(id, _)| id.clone());
+                    let api_pool = gate.pool.as_ref().map(|(id, _)| id.clone());
                     let balance = match api {
                         ApiProvider::Anthropic => paid.balance,
                         ApiProvider::OpenAi => paid.openai_balance,
                     };
-                    let proactive = pool
+                    let proactive = gate
+                        .pool
                         .filter(|(_, view)| balance && usable && view.state == scheduler::GrantState::Active && view.unmetered == 0)
                         .map(|(pool, view)| Proactive { pool, pace: view.pace(now), remaining_usd: view.remaining });
-                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0 }
+                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0 }
                 } else {
                     let (buckets, enabled, pinned, paid_fallback) = account_view(gateway, accounts, pin, paid, now);
                     // 이 계정 플랜이 요청 모델을 내주지 않으면 이 요청에서는 배정하지 않는다(배정 제외와 같게 다룬다).
@@ -2168,7 +2339,32 @@ impl Bridge {
                 };
                 (candidate, gateway.port)
             })
-            .collect()
+            .collect();
+        // 허브가 내주는 API 키: gateway 프로세스 없이 후보로만 올린다(포트 0). 이 기기의 정책이 그 공급자의 API 사용을 허용할 때만 열린다.
+        // 기기 자신의 키가 있으면 `api_credit_pool`이 그것을 먼저 고른다. 허브의 월 상한·차단·잔액은 허브가 따로 판정한다.
+        let hub_rows = match (&state.hub_api, &state.hub_probe) {
+            (Some((seen, rows)), Some(probe)) if probe.url == seen.url && probe.device_id == seen.device_id => Some((rows.clone(), probe.state == "ok")),
+            _ => None,
+        };
+        if let Some((rows, reached)) = hub_rows {
+            for row in &rows {
+                let Some(api) = ApiProvider::of(&row.provider) else { continue };
+                if api_provider != Some(api) {
+                    continue;
+                }
+                let key = hub_api_key(row);
+                let enabled = match api {
+                    ApiProvider::Anthropic => paid.api && !missing_subscription,
+                    ApiProvider::OpenAi => paid.openai_api,
+                };
+                let healthy = reached && state.hub_api_unhealthy.get(&key).is_none_or(|until| *until <= now);
+                found.push((
+                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0 },
+                    0,
+                ));
+            }
+        }
+        found
     }
 
     fn stream(&self, client: &mut TcpStream, mut request: Request, reservation: &mut admission::BodyReservation) {
@@ -2339,7 +2535,17 @@ impl Bridge {
             // API 키 gateway의 omp 공급자는 요청 공급자와 다를 수 있다(`openai-codex` 요청 → `openai` 키). 그때만 본문을 다시 쓴다(모델 ID는 그대로).
             let api = if candidate.api_credit { aam_adapters::api_credit::ApiProvider::of(key_provider(&candidate.key)) } else { None };
             let rewritten = api.filter(|api| api.id() != provider).map(|api| rewrite_provider(&upstream_body, api.id(), &model));
-            let mut upstream = match forward(*port, &token, &request, rewritten.as_deref().unwrap_or(&upstream_body)) {
+            let payload = rewritten.as_deref().unwrap_or(&upstream_body);
+            // 허브 API 키는 이 기기에 gateway가 없다. 허브로 보낸다(`bridge_hub::relay_api`): 보내기 전 실패와 허브가 "보내지 않았다"고 보장한 거절만 `NotSent`다.
+            let sent = if is_hub_api_key(&candidate.key) {
+                match self.hub_api_target(&candidate.key) {
+                    Some((hub_client, account)) => hub::relay_api(&hub_client, &account, request.path.trim_start_matches('/'), &request, payload),
+                    None => Err(ForwardFailure::NotSent),
+                }
+            } else {
+                forward(*port, &token, &request, payload)
+            };
+            let mut upstream = match sent {
                 Ok(stream) => stream,
                 Err(failure) => {
                     self.mark_unhealthy(&candidate.key, now);
@@ -2361,26 +2567,7 @@ impl Bridge {
                 // 키 거절(401)이면 계정을 `auth-required`로 표시해 다른 요청이 쓰지 않게 하고, 조직 크레딧 잔액이 바닥났으면 다음 달까지 막는다
                 // (그 전에 사용자가 새 크레딧 금액·기간을 확인해 저장하면 `credit_confirmed`가 푼다).
                 // 어느 쪽이든 구독 계정으로 돌아가지 않고(구독이 회복됐으면 다음 요청 때 `choose`가 알아서 구독을 고른다) 다른 키만 본다.
-                let api = api.unwrap_or(aam_adapters::api_credit::ApiProvider::Anthropic);
-                let rejected = api_key::rejected(api, &head, body);
-                if rejected || api_key::credit_exhausted(api, &head, body) {
-                    // 거절된 키는 계정이 `auth-required`가 되어 gateway가 내려가므로 짧게만 막는다(같은 키를 다시 등록해도 오래 남지 않게).
-                    let until = if rejected { now + QUOTA_BLOCK_MS } else { api_key::next_period_start(now) };
-                    if rejected {
-                        if let Some(id) = self.api_account_id(&candidate.key) {
-                            api_key::mark_auth_required(&self.service, &id);
-                        }
-                    }
-                    self.state().blocks.push(Block {
-                        key: candidate.key.clone(),
-                        scope: None,
-                        until,
-                        observed_at: now_ms(),
-                        reason: if rejected { "API 키 거절".into() } else { CREDIT_EXHAUSTED_REASON.into() },
-                        quota: !rejected,
-                        estimate: rejected,
-                    });
-                    self.write_log_line(&format_block_line(now, &provider, &model, session.as_deref().map_or("-", tail), &account_key(identity_from_key(&candidate.key)), !rejected, None, until, rejected));
+                if self.block_rejected_api(&candidate.key, &head, body, &provider, &model, session.as_deref().map_or("-", tail), now) {
                     let mut bytes = head;
                     bytes.extend_from_slice(&peek);
                     let _ = upstream.take(PEEK_LIMIT as u64).read_to_end(&mut bytes);
@@ -2445,18 +2632,8 @@ impl Bridge {
             ));
             if candidate.api_credit {
                 // API 크레딧 응답은 그대로 넘기면서 마지막 종료 이벤트의 usage만 읽어 월 누적 추정액에 더한다(프롬프트는 보관하지 않는다).
-                let mut scanner = api_key::UsageScanner::new(api_key::UsageScanner::is_chunked(&head));
-                scanner.feed(&peek);
-                let usage = if client.write_all(&head).and_then(|_| client.write_all(&peek)).is_ok() {
-                    api_key::copy_metered(&mut upstream, client, scanner)
-                } else {
-                    None
-                };
-                finish(client);
-                // 오류 응답(4xx·5xx)은 과금되지 않았으므로 요청 수에도 넣지 않는다.
-                if api_key::succeeded(&head) {
-                    self.record_api_usage(&candidate.key, candidate.api_pool.as_deref(), &model, usage);
-                }
+                // 허브 API 키는 이 기기에 계정이 없어 기록이 일어나지 않는다(금액 정본은 허브다).
+                self.pass_api_stream(client, &mut upstream, &head, &peek, &candidate.key, candidate.api_pool.as_deref(), &model);
                 return;
             }
             if client.write_all(&head).and_then(|_| client.write_all(&peek)).is_ok() {
@@ -2504,6 +2681,94 @@ impl Bridge {
         }
     }
 
+    /// API 키 gateway가 키를 거절했거나(401) 조직 크레딧 잔액이 바닥났다고(400/429) 답했으면 그 키에 차단을 걸고 참을 돌려준다.
+    /// `stream`(이 기기의 키·허브 키)과 허브 중계(`handle_relay`)가 같은 규칙을 쓴다.
+    /// 거절된 키는 계정이 `auth-required`가 되어 gateway가 내려가므로 짧게만 막는다(같은 키를 다시 등록해도 오래 남지 않게).
+    /// 허브 키의 잔액 소진은 이 기기가 허브의 정책·잔액을 몰라 짧게만 막고 허브가 다시 판정하게 한다.
+    #[allow(clippy::too_many_arguments)]
+    fn block_rejected_api(&self, key: &str, head: &[u8], body: &[u8], provider: &str, model: &str, session: &str, now: i64) -> bool {
+        let api = aam_adapters::api_credit::ApiProvider::of(key_provider(key)).unwrap_or(aam_adapters::api_credit::ApiProvider::Anthropic);
+        let rejected = api_key::rejected(api, head, body);
+        if !rejected && !api_key::credit_exhausted(api, head, body) {
+            return false;
+        }
+        let until = if rejected || is_hub_api_key(key) { now + QUOTA_BLOCK_MS } else { api_key::next_period_start(now) };
+        if rejected {
+            if let Some(id) = self.api_account_id(key) {
+                api_key::mark_auth_required(&self.service, &id);
+            }
+        }
+        self.state().blocks.push(Block {
+            key: key.to_owned(),
+            scope: None,
+            until,
+            observed_at: now_ms(),
+            reason: if rejected { "API 키 거절".into() } else { CREDIT_EXHAUSTED_REASON.into() },
+            quota: !rejected,
+            estimate: rejected,
+        });
+        self.write_log_line(&format_block_line(now, provider, model, session, &account_key(identity_from_key(key)), !rejected, None, until, rejected));
+        true
+    }
+
+    /// 받아 둔 API 크레딧 응답(머리 `head`, 미리 읽은 `peek`)을 클라이언트에 그대로 넘기면서 마지막 종료 이벤트의 usage만 읽고,
+    /// 성공 응답이면 그 키 계정의 월 누적에 더한다(`record_api_usage`). 클라이언트가 떠나면 upstream 읽기를 멈춘다.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_api_stream(&self, client: &mut TcpStream, upstream: &mut TcpStream, head: &[u8], peek: &[u8], key: &str, pool: Option<&str>, model: &str) {
+        let mut scanner = api_key::UsageScanner::new(api_key::UsageScanner::is_chunked(head));
+        scanner.feed(peek);
+        let usage = if client.write_all(head).and_then(|_| client.write_all(peek)).is_ok() {
+            api_key::copy_metered(upstream, client, scanner)
+        } else {
+            None
+        };
+        finish(client);
+        // 오류 응답(4xx·5xx)은 과금되지 않았으므로 요청 수에도 넣지 않는다.
+        if api_key::succeeded(head) {
+            self.record_api_usage(key, pool, model, usage);
+        }
+    }
+
+    /// 지금 허브가 다른 기기에 중계해도 되는 API 키: 떠 있는 키 gateway 중 허브 정책이 그 공급자의 API 사용을 허용하고
+    /// 월 상한 아래인 것(`api_gate`). `hub.accounts`의 `apiAccounts`와 `/relay`가 같은 판정을 쓴다. 정책을 읽지 못하면 아무것도 내주지 않는다.
+    /// 이 허브 자신의 구독 gateway 장애(`missing_subscription`)는 보지 않는다: 그것은 이 기기의 요청을 API로 가리지 않으려는 규칙이다.
+    fn relayable_api(&self, now: i64) -> Vec<RelayApi> {
+        use aam_adapters::api_credit::ApiProvider;
+        // 서비스 DB 잠금과 브릿지 상태 잠금을 함께 잡지 않는다.
+        let view = self.service.lock().and_then(|store| {
+            let policy = policy(&store.connection)?;
+            let ledger = crate::store::api_ledger(&store.connection, &policy, now)?;
+            Ok((accounts(&store.connection)?, PaidPolicy::of(&policy, ledger)))
+        });
+        let Ok((accounts, paid)) = view else { return Vec::new() };
+        let openai_total = scheduler::api_total_used(&accounts, ApiProvider::OpenAi, paid.ledger.removed(ApiProvider::OpenAi), now);
+        let openai_unmetered = scheduler::api_unmetered(&accounts, ApiProvider::OpenAi, paid.ledger.openai_removed_unmetered, now);
+        let mut state = self.state();
+        let mut found = Vec::new();
+        for gateway in state.gateways.iter_mut().filter(|gateway| gateway.api_credit && gateway.hub.is_none()) {
+            let (Some(api), Some(id)) = (ApiProvider::of(&gateway.provider), gateway.native_account.clone()) else { continue };
+            if !gateway.running() {
+                continue;
+            }
+            let gate = api_gate(&paid, &accounts, Some(&id), api, false, openai_total, openai_unmetered, now);
+            if gate.usable {
+                found.push(RelayApi { id, provider: api, key: gateway.key(), identity: gateway.identity.clone(), port: gateway.port, pool: gate.pool.map(|(pool, _)| pool) });
+            }
+        }
+        found
+    }
+
+    /// 허브 API 키 후보(`gateway 키`)가 가리키는 허브 연결과 허브 쪽 계정 ID. 허브를 떠났거나 받아 둔 연결과 달라졌으면 `None`이다.
+    fn hub_api_target(&self, key: &str) -> Option<(HubClient, String)> {
+        let current = read_hub_client(&self.paths)?;
+        let state = self.state();
+        let (seen, accounts) = state.hub_api.as_ref()?;
+        if seen != &current {
+            return None;
+        }
+        accounts.iter().find(|account| hub_api_key(account) == key).map(|account| (current, account.id.clone()))
+    }
+
 
     /// 요청 요약 한 줄. 이메일·조직·프롬프트·토큰은 기록하지 않는다.
     fn write_log_line(&self, line: &str) {
@@ -2526,8 +2791,12 @@ impl Bridge {
     }
 
     fn mark_unhealthy(&self, key: &str, now: i64) {
-        if let Some(gateway) = self.state().gateways.iter_mut().find(|gateway| gateway.key() == key) {
+        let mut state = self.state();
+        if let Some(gateway) = state.gateways.iter_mut().find(|gateway| gateway.key() == key) {
             gateway.unhealthy_until = now + UNHEALTHY_MS;
+        } else if is_hub_api_key(key) {
+            state.hub_api_unhealthy.retain(|_, until| *until > now);
+            state.hub_api_unhealthy.insert(key.to_owned(), now + UNHEALTHY_MS);
         }
     }
 }
@@ -3871,11 +4140,14 @@ pub(crate) fn status_or_inactive(bridge: Option<&Arc<Bridge>>) -> Result<Status,
     Ok(bridge.map(|bridge| bridge.status()).unwrap_or_else(Status::inactive))
 }
 
-/// 기기 허브(`aam-hub`)가 등록된 기기에 내줄 수 있는 계정: 이 기기의 공식 CLI 로그인으로 access token을 내주는 계정뿐이다.
-/// API 키 계정은 넣지 않는다(키는 허브 밖으로 나가지 않는다). 브릿지가 꺼져 있거나 내부 listener가 없으면 빈 목록이다.
+/// 기기 허브(`aam-hub`)가 등록된 기기에 내줄 수 있는 계정. `accounts`는 이 기기의 공식 CLI 로그인으로 access token을 내주는 구독 계정뿐이다
+/// (예전 기기가 API 계정을 구독 계정으로 읽지 않게 API 키 계정은 여기에 넣지 않는다).
+/// `apiAccounts`는 허브가 요청을 대신 보내 줄 수 있는 API 키 계정이다(`relayable_api`: gateway가 떠 있고 허브 정책이 그 공급자의 API 사용을 허용하고
+/// 월 상한 아래). 행에는 계정 ID·공급자·비식별 별칭만 있고 키 값·지문·이메일은 없다(키는 허브 밖으로 나가지 않는다).
+/// 브릿지가 꺼져 있거나 내부 listener가 없으면 빈 목록이다.
 pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
     let Some(bridge) = bridge.filter(|bridge| bridge.enabled.load(Ordering::SeqCst) && bridge.native_listening.load(Ordering::SeqCst)) else {
-        return json!({"nativePort": 0, "accounts": []});
+        return json!({"nativePort": 0, "accounts": [], "apiAccounts": []});
     };
     let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .map(|(id, source)| json!({
@@ -3884,7 +4156,11 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         }))
         .collect();
     accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    json!({"nativePort": bridge.native_port(), "accounts": accounts})
+    let mut api_accounts: Vec<Value> = bridge.relayable_api(now_ms()).into_iter()
+        .map(|api| json!({"id": api.id, "provider": api.provider.id(), "accountKey": account_key(&api.identity)}))
+        .collect();
+    api_accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts})
 }
 
 fn supported_hub_provider(provider: &str) -> bool {
@@ -3896,11 +4172,12 @@ fn supported_hub_provider(provider: &str) -> bool {
 pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
     let host = hub::is_hub_host(paths);
     let Some(client) = read_hub_client(paths) else {
-        return json!({"role": "none", "host": host, "url": null, "deviceId": null, "joinedAt": null, "state": "inactive", "checkedAt": null, "failingSince": null, "accounts": []});
+        return json!({"role": "none", "host": host, "url": null, "deviceId": null, "joinedAt": null, "state": "inactive", "checkedAt": null, "failingSince": null, "accounts": [], "apiAccounts": 0});
     };
     let mut outcome = "inactive";
     let (mut checked_at, mut failing_since) = (None, None);
     let mut accounts = Vec::new();
+    let mut api_accounts = 0usize;
     let mut failover = failover::Prompt::None;
     if let Some(bridge) = bridge {
         let disabled = bridge.hub_disabled();
@@ -3916,6 +4193,7 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
             }
         }
         failover = state.failover.prompt(failing_since, state.shadowed, now_ms());
+        api_accounts = state.hub_api.as_ref().filter(|(seen, _)| seen == &client).map_or(0, |(_, rows)| rows.len());
         for account in known.into_iter().filter(|account| supported_hub_provider(&account.provider)) {
             let same = |gateway: &Gateway| gateway.provider == account.provider && gateway.identity == account.identity;
             let local = state.gateways.iter().any(|gateway| gateway.hub.is_none() && same(gateway));
@@ -3929,7 +4207,7 @@ pub(crate) fn hub_status(bridge: Option<&Arc<Bridge>>, paths: &Paths) -> Value {
     }
     json!({
         "role": "device", "host": host, "url": client.url, "deviceId": client.device_id, "joinedAt": client.joined_at,
-        "state": outcome, "checkedAt": checked_at, "failingSince": failing_since, "accounts": accounts,
+        "state": outcome, "checkedAt": checked_at, "failingSince": failing_since, "accounts": accounts, "apiAccounts": api_accounts,
         "failover": failover.as_str(),
     })
 }
@@ -5169,7 +5447,7 @@ mod tests {
     fn hub_account_list_tells_revoked_from_cloudflare_denial_from_outage_and_never_reads_a_malformed_list_as_empty() {
         let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
         let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", body)]);
-        let accounts = hub_accounts(&hub_client(&url)).ok().unwrap();
+        let accounts = hub_accounts(&hub_client(&url)).ok().unwrap().0;
         assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), auth: "unknown".into() }]);
         let request = served.join().unwrap().remove(0).to_ascii_lowercase();
         assert!(request.starts_with("get /hub/v1/accounts http/1.1\r\n"), "{request}");
@@ -5592,8 +5870,8 @@ mod tests {
     fn hub_account_auth_defaults_to_unknown_and_never_restarts_a_gateway() {
         let rows = |auth: &str| format!(r#"{{"accounts":[{{"id":"a1","provider":"anthropic","identityKey":"i1"{auth}}},{{"id":"a2","provider":"openai-codex","identityKey":"i2","auth":"ok"}},{{"id":"a3","provider":"anthropic","identityKey":"i3","auth":"expired"}},{{"id":"a4","provider":"anthropic","identityKey":"i4","auth":7}}]}}"#);
         let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", &rows("")), hub_reply("200 OK", true, "", &rows(r#","auth":"failing""#))]);
-        let first = hub_accounts(&hub_client(&url)).ok().unwrap();
-        let second = hub_accounts(&hub_client(&url)).ok().unwrap();
+        let first = hub_accounts(&hub_client(&url)).ok().unwrap().0;
+        let second = hub_accounts(&hub_client(&url)).ok().unwrap().0;
         served.join().unwrap();
         assert_eq!(first.iter().map(|account| account.auth.as_str()).collect::<Vec<_>>(), ["unknown", "ok", "unknown", "unknown"]);
         assert_eq!(second[0].auth, "failing");
@@ -7348,6 +7626,400 @@ mod tests {
         assert_eq!(state.unmetered_requests, 2);
         h.bridge.state().gateways.clear();
     }
+
+    // ───────────── 허브 API 키 중계(0.37.0) ─────────────
+
+    fn set_policy(h: &Harness, change: impl FnOnce(&mut aam_protocol::Policy)) {
+        let store = h.bridge.service.lock().unwrap();
+        let mut policy = crate::store::policy(&store.connection).unwrap();
+        change(&mut policy);
+        crate::store::set_metadata(&store.connection, "policy", &policy).unwrap();
+    }
+
+    const API_DONE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"start\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":1000000,\"output\":100000,\"cacheRead\":2000000,\"cacheWrite\":0,\"totalTokens\":3100000,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: [DONE]\n\n";
+
+    /// 허브 쪽: 키 계정 하나와 그 키의 gateway(응답 하나를 내는 가짜)를 둔다. 키 값은 `key`다.
+    fn hub_api_gateway(h: &Harness, id: &str, key: &str, response: &'static [u8]) -> Arc<std::sync::atomic::AtomicUsize> {
+        register_api(h, id, key);
+        scripted_gateway(h, Gateway {
+            provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, key), email: String::new(), org: String::new(),
+            native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        }, response)
+    }
+
+    fn relay_body() -> String {
+        json!({"modelId": format!("anthropic/{OPUS}"), "options": {"model": {"id": OPUS, "provider": "anthropic"}, "sessionId": "dev-session"}}).to_string()
+    }
+
+    /// 허브 서비스 `hub.accounts`: API 계정은 새 배열 `apiAccounts`에만 있고(예전 기기가 구독 계정으로 읽지 않는다), 정책이 꺼졌거나·상한을 넘었거나·gateway가 없으면 빠진다.
+    /// 켜져 있어도 키·지문·이메일은 없다.
+    #[test]
+    fn hub_accounts_list_api_keys_only_while_policy_cap_and_gateway_allow_and_never_carry_key_material() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(5));
+        let key = format!("sk-ant-api03-{}", "r".repeat(40));
+        let api_ids = |h: &Harness| -> Vec<String> {
+            hub_accounts_or_empty(Some(&h.bridge))["apiAccounts"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect()
+        };
+        // gateway가 없으면 없다. 정책이 켜져 있어도 마찬가지다.
+        register_api(&h, "api-r", &key);
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
+        assert!(api_ids(&h).is_empty());
+        hub_api_gateway_only(&h, "api-r", &key);
+        // 정책이 꺼져 있으면 없다.
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = false);
+        assert!(api_ids(&h).is_empty());
+        // 켜면 들어간다. 행에는 ID·공급자·비식별 별칭뿐이다.
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
+        let listing = hub_accounts_or_empty(Some(&h.bridge));
+        let identity = aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key);
+        assert_eq!(listing["apiAccounts"], json!([{"id": "api-r", "provider": "anthropic", "accountKey": account_key(&identity)}]));
+        let text = listing.to_string();
+        assert!(!text.contains(&key) && !text.contains(&identity) && !text.contains("identityKey") && !text.contains("email") && !text.contains("sk-ant"), "{text}");
+        // 구독 계정 배열에는 API 계정이 없다.
+        assert_eq!(listing["accounts"], json!([]));
+        // 월 상한을 넘으면 빠진다.
+        {
+            let mut store = h.bridge.service.lock().unwrap();
+            crate::store::record_api_credit(&mut store.connection, "api-r", None, Some(250.0), now_ms()).unwrap();
+        }
+        assert!(api_ids(&h).is_empty(), "월 상한을 넘은 키는 내주지 않아요");
+        // 허브 연결이 꺼지면(내부 listener 없음) 빈 목록이다.
+        h.bridge.enabled.store(false, Ordering::SeqCst);
+        assert_eq!(hub_accounts_or_empty(Some(&h.bridge)), json!({"nativePort": 0, "accounts": [], "apiAccounts": []}));
+        h.bridge.state().gateways.clear();
+    }
+
+    /// `scripted_gateway`는 응답을 바로 정하므로, 목록 시험에서 늦게 gateway만 붙이는 용도(응답은 쓰이지 않는다).
+    fn hub_api_gateway_only(h: &Harness, id: &str, key: &str) {
+        let _ = hub_api_gateway_with(h, id, key, API_DONE);
+    }
+    fn hub_api_gateway_with(h: &Harness, id: &str, key: &str, response: &'static [u8]) -> Arc<std::sync::atomic::AtomicUsize> {
+        scripted_gateway(h, Gateway {
+            provider: "anthropic".into(), identity: aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, key), email: String::new(), org: String::new(),
+            native_account: Some(id.into()), api_credit: true, native_port: 1, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        }, response)
+    }
+
+    /// `/relay`: 내부 토큰이 없으면 401, 목록 밖(정책 꺼짐·모르는 ID)은 gateway에 닿기 전에 409(`HUB_API_UNAVAILABLE`, `submitted:false`),
+    /// 성공하면 응답을 그대로 흘리고 사용액을 허브의 계정에 기록하며 로그에 키가 없다.
+    #[test]
+    fn relay_route_needs_the_internal_token_refuses_unlisted_keys_and_records_usage_on_success() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let key = format!("sk-ant-api03-{}", "s".repeat(40));
+        let served = hub_api_gateway(&h, "api-r", &key, API_DONE);
+        let body = relay_body();
+        // 토큰 없음·공개 토큰·공개 listener는 모두 거절. gateway에 닿지 않는다.
+        assert!(exchange(h.native, &format!("POST /relay/api-r/v1/pi/stream HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).starts_with("HTTP/1.1 401 "));
+        assert!(post(h.native, "/relay/api-r/v1/pi/stream", &h.public_token, &body).starts_with("HTTP/1.1 401 "));
+        assert!(post(h.public, "/relay/api-r/v1/pi/stream", &h.native_token, &body).starts_with("HTTP/1.1 404 ") || post(h.public, "/relay/api-r/v1/pi/stream", &h.native_token, &body).starts_with("HTTP/1.1 401 "));
+        // 정책이 꺼져 있으면 목록 밖이다.
+        let refused = post(h.native, "/relay/api-r/v1/pi/stream", &h.native_token, &body);
+        assert!(refused.starts_with("HTTP/1.1 409 ") && refused.contains("HUB_API_UNAVAILABLE") && refused.contains("\"submitted\":false"), "{refused}");
+        assert!(!refused.contains(&key));
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
+        // 목록에 없는 ID(구독 계정 ID처럼 보이는 것 포함)도 409.
+        for id in ["api-none", "n1"] {
+            let other = post(h.native, &format!("/relay/{id}/v1/pi/stream"), &h.native_token, &body);
+            assert!(other.starts_with("HTTP/1.1 409 ") && other.contains("\"submitted\":false"), "{id}: {other}");
+        }
+        assert_eq!(served.load(Ordering::SeqCst), 0, "거절한 요청이 gateway에 닿았어요");
+        // 성공: 응답을 그대로 흘린다.
+        let ok = post(h.native, "/relay/api-r/v1/pi/stream", &h.native_token, &body);
+        assert!(ok.starts_with("HTTP/1.1 200 ") && ok.contains("\"type\":\"done\"") && !ok.contains(&key), "{ok}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        wait_idle(&h.bridge);
+        // Opus 5.5: 1M input × $4 + 0.1M output × $20 + 2M cache read × $0.20 = $6.40
+        let state = crate::store::account(&h.bridge.service.lock().unwrap().connection, "api-r").unwrap().api_credit.unwrap();
+        assert!((state.used_usd - 6.40).abs() < 1e-9, "{}", state.used_usd);
+        assert_eq!(state.unmetered_requests, 0);
+        let log = fs::read_to_string(h.home.join("logs/bridge.log")).unwrap();
+        let line = log.lines().find(|line| line.contains("session=-")).unwrap_or_else(|| panic!("{log}"));
+        assert!(line.ends_with(" api-credit") && parse_usage_line(line).is_some(), "{line}");
+        assert!(!log.contains(&key) && !log.contains("sk-ant"));
+        // 그 키에 차단이 걸려 있으면 다시 409.
+        let identity = aam_adapters::api_credit::identity_key(aam_adapters::api_credit::ApiProvider::Anthropic, &key);
+        h.bridge.state().blocks.push(block(&format!("anthropic|{identity}"), None, now_ms() + 60_000, false, false));
+        let blocked = post(h.native, "/relay/api-r/v1/pi/stream", &h.native_token, &body);
+        assert!(blocked.starts_with("HTTP/1.1 409 ") && blocked.contains("\"submitted\":false"), "{blocked}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        wait_idle(&h.bridge);
+    }
+
+    /// 허브의 키가 거절되면(401) 허브 서비스가 그 키에 차단을 걸고 응답을 그대로 돌려준다. 이후 같은 키는 목록에서 빠지지 않아도 `/relay`가 409로 막는다.
+    #[test]
+    fn relay_route_blocks_a_rejected_key_and_passes_the_rejection_through() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let key = format!("sk-ant-api03-{}", "x".repeat(40));
+        const DENIED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 77\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+        let served = hub_api_gateway(&h, "api-x", &key, DENIED);
+        set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
+        let body = relay_body();
+        let denied = post(h.native, "/relay/api-x/v1/pi/stream", &h.native_token, &body);
+        assert!(denied.starts_with("HTTP/1.1 401 ") && denied.contains("invalid x-api-key"), "{denied}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        // 계정이 auth-required가 됐고 짧은 차단이 걸렸다. 같은 키로 다시 보내지 않는다.
+        assert_eq!(crate::store::account(&h.bridge.service.lock().unwrap().connection, "api-x").unwrap().auth_status, "auth-required");
+        let again = post(h.native, "/relay/api-x/v1/pi/stream", &h.native_token, &body);
+        assert!(again.starts_with("HTTP/1.1 409 ") && again.contains("\"submitted\":false"), "{again}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        wait_idle(&h.bridge);
+    }
+
+    // ───────────── 기기 쪽 ─────────────
+
+    fn hub_api_row(id: &str, provider: &str, account_key: &str) -> HubApiAccount {
+        HubApiAccount { id: id.into(), provider: provider.into(), account_key: account_key.into() }
+    }
+
+    /// 허브 응답의 `apiAccounts`: 없거나(예전 허브) 깨지면 빈 목록이고 구독 목록 해석에는 영향이 없다. 목록은 `sync_hub`가 두고, 허브가 기기를 거절하면 비운다.
+    #[test]
+    fn device_reads_api_accounts_from_the_hub_without_touching_the_subscription_list() {
+        let h = harness(Duration::from_secs(5));
+        let with_api = format!(r#"{{"accounts":[{HUB_ACCOUNT}],"apiAccounts":[{{"id":"api-1","provider":"anthropic","accountKey":"0123456789ab"}},{{"id":"api-2","provider":"openai","accountKey":"abcdefabcdef"}}]}}"#);
+        let old_hub = format!(r#"{{"accounts":[{HUB_ACCOUNT}]}}"#);
+        let broken = format!(r#"{{"accounts":[{HUB_ACCOUNT}],"apiAccounts":[{{"id":"api-1","provider":"gemini","accountKey":"0123456789ab"}}]}}"#);
+        let not_array = format!(r#"{{"accounts":[{HUB_ACCOUNT}],"apiAccounts":"x"}}"#);
+        let (url, served) = fake_hub(vec![
+            hub_reply("200 OK", true, "", &with_api),
+            hub_reply("503 Service Unavailable", true, "", "{}"),
+            hub_reply("200 OK", true, "", &old_hub),
+            hub_reply("200 OK", true, "", &broken),
+            hub_reply("200 OK", true, "", &not_array),
+            hub_reply("200 OK", true, "", &with_api),
+            hub_reply("401 Unauthorized", true, "", "{}"),
+        ]);
+        write_hub_client(&h.home, &url);
+        let state_rows = |h: &Harness| h.bridge.state().hub_api.as_ref().map(|(_, rows)| rows.clone());
+        let (origins, reached, _) = sync_hub_once(&h);
+        assert!(reached && origins.len() == 1, "구독 계정은 그대로 한 개");
+        assert_eq!(state_rows(&h), Some(vec![hub_api_row("api-1", "anthropic", "0123456789ab"), hub_api_row("api-2", "openai", "abcdefabcdef")]));
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["apiAccounts"], 2);
+        // 허브에 닿지 못하면 마지막 값을 유지한다.
+        let (_, reached, _) = sync_hub_once(&h);
+        assert!(!reached);
+        assert_eq!(state_rows(&h).map(|rows| rows.len()), Some(2));
+        // 예전 허브(0.36.x)·깨진 목록·배열이 아닌 값: API 계정 0개, 구독 목록은 그대로.
+        for _ in 0..3 {
+            let (origins, reached, _) = sync_hub_once(&h);
+            assert!(reached && origins.len() == 1);
+            assert_eq!(state_rows(&h), Some(vec![]));
+        }
+        // 다시 받았다가, 허브가 이 기기를 거절하면 비운다.
+        sync_hub_once(&h);
+        assert_eq!(state_rows(&h).map(|rows| rows.len()), Some(2));
+        let (_, reached, _) = sync_hub_once(&h);
+        assert!(!reached);
+        assert_eq!(state_rows(&h), None);
+        assert_eq!(hub_status(Some(&h.bridge), &h.bridge.paths)["apiAccounts"], 0);
+        served.join().unwrap();
+    }
+
+    /// 허브 API 키 후보: 이 기기의 정책이 그 공급자의 API 사용을 끄면 `enabled=false`, 켜면 true. gateway·포트·금액은 없다. 허브에 닿지 못하면 건강하지 않다.
+    #[test]
+    fn hub_api_candidates_follow_the_device_policy_and_reachability() {
+        let h = harness(Duration::from_secs(5));
+        let now = now_ms();
+        let client = hub_client("https://hub.example.com");
+        h.bridge.state().hub_api = Some((client.clone(), vec![hub_api_row("api-1", "anthropic", "0123456789ab"), hub_api_row("api-2", "openai", "abcdefabcdef")]));
+        h.bridge.state().hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: "ok", checked_at: now, failing_since: None });
+        let view = |provider: &str, policy: aam_protocol::Policy| -> Vec<(String, bool, bool, u16, bool)> {
+            let paid = PaidPolicy::of(&policy, scheduler::ApiLedger::default());
+            h.bridge.candidates(provider, "claude-opus-5-5", &[], &BTreeMap::new(), &paid, now).into_iter().map(|(candidate, port)| (candidate.key, candidate.enabled, candidate.healthy, port, candidate.api_credit)).collect()
+        };
+        let off = aam_protocol::Policy::default();
+        assert_eq!(view("anthropic", off.clone()), [("anthropic|hub-api:0123456789ab".to_owned(), false, true, 0, true)]);
+        let claude_on = aam_protocol::Policy { use_api_credit_after_limit: true, ..off.clone() };
+        assert_eq!(view("anthropic", claude_on.clone()), [("anthropic|hub-api:0123456789ab".to_owned(), true, true, 0, true)]);
+        // 요청 공급자 매핑은 기존 API 분기와 같다: Claude 요청에는 Claude 키만, Codex 요청에는 OpenAI 키만. 각자의 옵트인을 따른다.
+        assert_eq!(view("openai-codex", claude_on), [("openai|hub-api:abcdefabcdef".to_owned(), false, true, 0, true)]);
+        let openai_on = aam_protocol::Policy { use_openai_api_after_limit: true, ..off };
+        assert_eq!(view("openai-codex", openai_on), [("openai|hub-api:abcdefabcdef".to_owned(), true, true, 0, true)]);
+        // 허브에 닿지 못하는 동안은 건강하지 않다. 받아 둔 목록은 그대로다.
+        h.bridge.state().hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: "unreachable", checked_at: now, failing_since: Some(now) });
+        assert!(!view("anthropic", aam_protocol::Policy { use_api_credit_after_limit: true, ..Default::default() })[0].2);
+        // 다른 허브에서 받아 둔 목록·조회 기록은 쓰지 않는다.
+        h.bridge.state().hub_probe = Some(HubProbe { url: "https://other.example.com".into(), device_id: client.device_id.clone(), state: "ok", checked_at: now, failing_since: None });
+        assert!(view("anthropic", aam_protocol::Policy { use_api_credit_after_limit: true, ..Default::default() }).is_empty());
+    }
+
+    /// 이 기기 자신의 API 키가 허브 키보다 먼저다. 기기 키가 막히거나 이미 시도했을 때만 허브 키로 넘어간다.
+    #[test]
+    fn a_local_api_key_is_chosen_before_a_hub_api_key() {
+        let now = 1_000_000_000_000;
+        let hub = api_key_candidate("anthropic|hub-api:0123456789ab", Some(FRESH));
+        let local = Candidate { api_used: 150.0, ..api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH)) };
+        // 허브 키를 앞에 두고, 기기 키가 더 많이 썼어도 기기 키가 먼저다.
+        let pool = [spent("sub", now), hub, local];
+        let pick = |blocks: &[Block], tried: &[String]| choose(&pool, "anthropic", OPUS, None, true, &HashMap::new(), blocks, tried, 0.0, now).map(|index| pool[index].key.clone());
+        assert_eq!(pick(&[], &[]).as_deref(), Some("anthropic|apikey:aaaaaaaaaaaa"));
+        // 기기 키가 막히면 허브 키.
+        let blocked_local = [block("anthropic|apikey:aaaaaaaaaaaa", None, now + 60_000, false, false)];
+        assert_eq!(pick(&blocked_local, &[]).as_deref(), Some("anthropic|hub-api:0123456789ab"));
+        // 기기 키를 이미 시도했으면(거절 뒤 재선택) 허브 키.
+        assert_eq!(pick(&[], &["anthropic|apikey:aaaaaaaaaaaa".to_owned()]).as_deref(), Some("anthropic|hub-api:0123456789ab"));
+        // 허브 키만 있으면 허브 키. 둘 다 시도했으면 없다.
+        assert_eq!(pick(&[], &["anthropic|apikey:aaaaaaaaaaaa".to_owned(), "anthropic|hub-api:0123456789ab".to_owned()]), None);
+        assert!(is_hub_api_key("anthropic|hub-api:0123456789ab") && !is_hub_api_key("anthropic|apikey:aaaaaaaaaaaa"));
+    }
+
+    /// 실제 `stream()` 경로로 허브 API 키 후보를 시험하는 도구. 구독은 소진, 이 기기의 API 정책은 켬, 허브에서 받은 API 키 계정이 `rows`.
+    fn hub_stream_setup(h: &Harness, url: &str, rows: &[(&str, &str)]) {
+        let now = now_ms();
+        let subscription = Account {
+            id: "sub-1".into(), tool: "claude".into(), provider: "anthropic".into(), enabled: true, auth_status: "authenticated".into(),
+            email: Some("sub@example.test".into()), identity_key: Some("anthropic|email:sub@example.test|workspace:o".into()),
+            buckets: vec![bucket("7d", None, 100.0, DAY, now)],
+            ..Account::default()
+        };
+        crate::store::save_account(&h.bridge.service.lock().unwrap().connection, &subscription).unwrap();
+        scripted_gateway(h, Gateway {
+            provider: "anthropic".into(), identity: "email:sub@example.test|org:o".into(), email: "sub@example.test".into(), org: "o".into(),
+            native_account: None, api_credit: false, native_port: 0, hub: None, port: free_port(), child: None, spawned_at: 0, unhealthy_until: 0, models: None,
+        }, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {\"type\":\"done\"}\n\n");
+        set_policy(h, |policy| policy.use_api_credit_after_limit = true);
+        write_hub_client(&h.home, url);
+        let client = hub_client(url);
+        let mut state = h.bridge.state();
+        state.hub_api = Some((client.clone(), rows.iter().map(|(id, account_key)| hub_api_row(id, "anthropic", account_key)).collect()));
+        state.hub_probe = Some(HubProbe { url: client.url, device_id: client.device_id, state: "ok", checked_at: now, failing_since: None });
+    }
+
+    fn stream_through_hub(h: &Harness) -> String {
+        let body = json!({"modelId": OPUS, "options": {"model": {"id": OPUS, "provider": "anthropic"}, "sessionId": "hub-api-session"}}).to_string();
+        exchange(h.public, &format!("POST /v1/pi/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Ojak-Admission: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", h.public_token, body.len()))
+    }
+
+    fn sse_reply(marked: bool, body: &str) -> String {
+        let marker = if marked { "x-ojak-hub: 1\r\n" } else { "" };
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{marker}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    const HUB_DONE: &str = "data: {\"type\":\"start\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"from-hub\"}],\"usage\":{\"input\":10,\"output\":5}}}\n\ndata: [DONE]\n\n";
+
+    /// 구독이 소진되면 허브의 API 키로 간다: 본문은 허브의 `/hub/v1/api/<id>/<경로>`로 한 번 나가고(기기 키·서비스 토큰 헤더), 스트림은 loopback 어댑터를 거쳐
+    /// 그대로 돌아온다. 이 기기에는 계정 행이 없어 금액을 기록하지 않지만 bridge.log에는 `api-credit` 줄이 남고, 키 값은 어디에도 없다.
+    #[test]
+    fn exhausted_subscription_streams_through_the_hub_api_key_without_recording_cost_locally() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let (url, served) = fake_hub(vec![sse_reply(true, HUB_DONE)]);
+        hub_stream_setup(&h, &url, &[("api-h1", "0123456789ab")]);
+        let response = stream_through_hub(&h);
+        assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("from-hub") && response.contains("[DONE]"), "{response}");
+        wait_idle(&h.bridge);
+        let requests = served.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let lower = requests[0].to_ascii_lowercase();
+        assert!(requests[0].starts_with("POST /hub/v1/api/api-h1/v1/pi/stream HTTP/1.1\r\n"), "{}", requests[0]);
+        for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n", "content-type: application/json\r\n"] {
+            assert!(lower.contains(header), "{header}: {lower}");
+        }
+        assert!(!lower.contains(&h.public_token) && !lower.contains(&h.native_token), "기기 내부 토큰이 허브로 나갔어요");
+        // gateway 본문(공급자 접두사가 붙은 modelId)이 그대로 간다.
+        assert!(requests[0].contains(&format!("\"modelId\":\"anthropic/{OPUS}\"")), "{}", requests[0]);
+        let log = fs::read_to_string(h.home.join("logs/bridge.log")).unwrap();
+        let alias = account_key("hub-api:0123456789ab");
+        let line = log.lines().find(|line| line.contains("session=-session")).unwrap_or_else(|| panic!("{log}"));
+        assert!(line.ends_with(&format!("-> {alias} api-credit")), "{line}");
+        assert!(h.bridge.state().hub_api_unhealthy.is_empty());
+    }
+
+    /// 재시도 규칙 (a): 요청 바이트를 보내기 전 실패(허브 연결 실패)면 다음 후보로 넘어간다. 후보가 모두 없어지면 "실행 결과 불명"이 아니라 보내지 않았다는 응답이다.
+    #[test]
+    fn a_hub_connection_failure_before_sending_moves_on_to_the_next_candidate() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let closed = free_port();
+        hub_stream_setup(&h, &format!("http://127.0.0.1:{closed}"), &[("api-h1", "0123456789ab"), ("api-h2", "abcdefabcdef")]);
+        let response = stream_through_hub(&h);
+        assert!(response.starts_with("HTTP/1.1 409 ") && response.contains("BRIDGE_API_UNAVAILABLE") && !response.contains("BRIDGE_EXECUTION_UNKNOWN"), "{response}");
+        // 두 후보를 모두 시도했다(첫 후보가 실패해 둘째로 넘어갔다).
+        assert_eq!(h.bridge.state().hub_api_unhealthy.len(), 2);
+        wait_idle(&h.bridge);
+    }
+
+    /// 재시도 규칙 (b): 허브가 표시 헤더와 `submitted:false`로 "공급자에 보내지 않았다"고 보장한 거절이면 다음 후보로 넘어간다.
+    #[test]
+    fn a_hub_refusal_marked_not_submitted_moves_on_to_the_next_candidate() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let refusal = hub_reply("409 Conflict", true, "", r#"{"code":"HUB_API_UNAVAILABLE","error":{"code":"HUB_API_UNAVAILABLE","message":"x","submitted":false}}"#);
+        let (url, served) = fake_hub(vec![refusal, sse_reply(true, HUB_DONE)]);
+        hub_stream_setup(&h, &url, &[("api-h1", "0123456789ab"), ("api-h2", "abcdefabcdef")]);
+        let response = stream_through_hub(&h);
+        assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("from-hub"), "{response}");
+        wait_idle(&h.bridge);
+        let requests = served.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let paths: Vec<&str> = requests.iter().map(|request| request.lines().next().unwrap()).collect();
+        assert_ne!(paths[0], paths[1], "둘째 요청은 다른 허브 계정으로 간다");
+        assert_eq!(h.bridge.state().hub_api_unhealthy.len(), 1, "거절된 후보만 잠깐 뺀다");
+    }
+
+    /// 재시도 규칙 (c): 요청을 보낸 뒤 표시 없는 503(Cloudflare 오류)을 받으면 "실행 결과 불명"으로 끝내고 다른 후보를 부르지 않는다.
+    #[test]
+    fn an_unmarked_503_after_sending_ends_as_execution_unknown_without_trying_another_candidate() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let (url, served) = fake_hub(vec![hub_reply("503 Service Unavailable", false, "", "<html>cloudflare</html>")]);
+        hub_stream_setup(&h, &url, &[("api-h1", "0123456789ab"), ("api-h2", "abcdefabcdef")]);
+        let response = stream_through_hub(&h);
+        assert!(response.starts_with("HTTP/1.1 502 ") && response.contains("BRIDGE_EXECUTION_UNKNOWN") && response.contains("\"submitted\":true"), "{response}");
+        assert!(!response.contains("cloudflare"));
+        wait_idle(&h.bridge);
+        assert_eq!(served.join().unwrap().len(), 1, "다른 후보로 다시 보내면 안 돼요");
+    }
+
+    /// 재시도 규칙 (d): 응답 머리를 받기 전에 허브가 연결을 끊어도(요청은 나갔다) 실행 결과 불명이고 다른 후보를 부르지 않는다.
+    /// 허브가 만든 오류라도 `submitted:false` 보장이 없으면(서비스에 쓴 뒤의 오류, `HUB_*` 코드) 재시도하지 않는다.
+    /// 표시 있는 오류 본문이 공급자의 것(HUB_ 코드 없음)이면 그대로 돌려주되 역시 다른 후보로 다시 보내지 않는다.
+    #[test]
+    fn a_hub_hangup_before_the_response_head_or_a_marked_error_without_the_guarantee_is_never_replayed() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (reply, unknown) in [
+            (String::new(), true),
+            (hub_reply("502 Bad Gateway", true, "", r#"{"error":{"code":"HUB_UPSTREAM_UNKNOWN","submitted":true}}"#), true),
+            (hub_reply("503 Service Unavailable", true, "", r#"{"error":{"code":"HUB_SERVICE_UNAVAILABLE","message":"x"}}"#), true),
+            (hub_reply("529 Overloaded", true, "", r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#), false),
+        ] {
+            let h = harness(Duration::from_secs(10));
+            let (url, served) = fake_hub(vec![reply.clone()]);
+            hub_stream_setup(&h, &url, &[("api-h1", "0123456789ab"), ("api-h2", "abcdefabcdef")]);
+            let response = stream_through_hub(&h);
+            if unknown {
+                assert!(response.starts_with("HTTP/1.1 502 ") && response.contains("BRIDGE_EXECUTION_UNKNOWN"), "{reply:?}: {response}");
+            } else {
+                assert!(response.contains("overloaded_error"), "{reply:?}: {response}");
+            }
+            wait_idle(&h.bridge);
+            assert_eq!(served.join().unwrap().len(), 1, "다른 후보로 다시 보내면 안 돼요: {reply:?}");
+        }
+    }
+
+    /// 허브 API 응답에도 기존 규칙(키 거절·잔액 소진 → 차단)을 적용한다. 기기에는 계정이 없어 `auth-required` 표시는 건너뛰고, 잔액 소진 차단은 30분만 건다.
+    #[test]
+    fn a_rejected_or_exhausted_hub_key_is_blocked_on_the_device_for_a_short_time() {
+        let _env = AUTH_ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = harness(Duration::from_secs(10));
+        let credit = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
+        let reply = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-ojak-hub: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{credit}", credit.len());
+        let (url, served) = fake_hub(vec![reply]);
+        hub_stream_setup(&h, &url, &[("api-h1", "0123456789ab")]);
+        let before = now_ms();
+        let response = stream_through_hub(&h);
+        // 다른 후보가 없으면 구독도 소진이라 "쓸 수 있는 경로 없음"이다(기존 기기 키와 같은 흐름).
+        assert!(response.starts_with("HTTP/1.1 409 ") && response.contains("BRIDGE_API_UNAVAILABLE"), "{response}");
+        wait_idle(&h.bridge);
+        served.join().unwrap();
+        let blocks = h.bridge.state().blocks.clone();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].key, "anthropic|hub-api:0123456789ab");
+        assert!(blocks[0].quota && blocks[0].until >= before + QUOTA_BLOCK_MS && blocks[0].until < before + QUOTA_BLOCK_MS + 60_000, "{}", blocks[0].until);
+    }
+
 
 }
 
