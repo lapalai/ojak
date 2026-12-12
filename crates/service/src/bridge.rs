@@ -579,8 +579,11 @@ impl RelayHead {
 }
 
 /// 활성 Claude 프로필이 연결 실패로 gateway 목록에서 빠졌다면 과금 전환으로 장애를 숨기지 않는다.
+/// 단 허브가 이 기기에 Claude 구독을 내주고 있으면, 이 기기에서 로그인이 확인되지 않은 프로필은 세지 않는다.
+/// 그 프로필은 구독 경로가 아니라(허브가 대신한다) 남은 설정일 뿐이고, 세면 허브 기기의 API 전환이 영영 막힌다(0.37.1).
 fn missing_claude_gateway(accounts: &[Account], gateways: &[Gateway]) -> bool {
-    accounts.iter().filter(|account| account.tool == "claude" && account.enabled).any(|account| {
+    let hub_claude = gateways.iter().any(|gateway| !gateway.api_credit && gateway.provider == "anthropic" && gateway.hub.is_some());
+    accounts.iter().filter(|account| account.tool == "claude" && account.enabled && !(hub_claude && account.auth_status != "authenticated")).any(|account| {
         !gateways.iter().any(|gateway| !gateway.api_credit && gateway.provider == "anthropic"
             && (gateway.native_account.as_deref() == Some(account.id.as_str())
                 || (account.email.as_deref().is_some_and(|email| email.eq_ignore_ascii_case(&gateway.email))
@@ -5646,6 +5649,18 @@ mod tests {
         let pool = [candidate(&gateway.key(), buckets)];
         assert_eq!(choose(&pool, "anthropic", "claude-sonnet-5-5", Some("s"), true, &HashMap::new(), &[], &[], 10.0, 1), Some(0));
         assert!(!missing_claude_gateway(&[], std::slice::from_ref(&gateway)));
+    }
+
+    /// 허브가 Claude를 내주는 기기에 한 번도 로그인하지 않은(로그인 필요) 프로필이 켜져 있어도 API 전환을 막지 않는다(실제로 난 문제).
+    /// 허브가 없으면 예전대로 막고, 로그인이 확인된 프로필의 gateway가 빠진 것은 허브가 있어도 막는다(장애를 과금으로 숨기지 않음).
+    #[test]
+    fn a_never_logged_in_profile_does_not_block_api_fallback_while_the_hub_serves_claude() {
+        let stale = Account { id: "stale".into(), tool: "claude".into(), provider: "anthropic".into(), enabled: true, auth_status: "auth-required".into(), ..Account::default() };
+        let live = Account { id: "live".into(), auth_status: "authenticated".into(), ..stale.clone() };
+        let hub = hub_gateway("https://hub.example.com", "acc-9", 5000);
+        assert!(missing_claude_gateway(std::slice::from_ref(&stale), &[]), "허브가 없으면 예전 규칙 그대로");
+        assert!(!missing_claude_gateway(std::slice::from_ref(&stale), std::slice::from_ref(&hub)));
+        assert!(missing_claude_gateway(&[stale, live], std::slice::from_ref(&hub)), "로그인된 프로필의 연결 장애는 허브가 있어도 막아요");
     }
 
     const HUB_ACCOUNT: &str = r#"{"id":"acc-9","provider":"anthropic","identityKey":"email:acc-9@example.test|org:o","accountKey":"000000000000"}"#;
