@@ -557,17 +557,24 @@ struct RelayApi {
     pool: Option<String>,
 }
 
-/// 중계 본문(gateway 본문)에서 읽는 모델 ID와 대화 요청 여부. 읽지 못하면 모델 없음(미확인 요청으로 기록된다).
+/// 중계 본문(gateway 본문)에서 읽는 모델 ID와 대화 요청 여부. 읽지 못하면 모델 없음(허브가 보내지 않는다).
 struct RelayHead {
     model: Option<String>,
     turn: bool,
 }
 impl RelayHead {
-    fn read(body: &[u8]) -> Self {
+    /// 모델은 gateway가 실제로 실행하는 필드 그대로 읽는다(omp `pi-native-server.ts` `parseRequest`: `modelId` → 문자열 `model` → `model.id`).
+    /// 요금 검사와 금액 기록이 실행 모델과 어긋나지 않게, 공급자 접두사가 이 키의 공급자가 아니거나 `options.model.id`가 실행 모델과 다르면 모델 없음으로 본다.
+    fn read(body: &[u8], provider: &str) -> Self {
         let Ok(value) = serde_json::from_slice::<Value>(body) else { return Self { model: None, turn: false } };
-        let from_options = value.pointer("/options/model/id").and_then(Value::as_str);
-        let qualified = value.get("modelId").and_then(Value::as_str).and_then(|id| id.split_once('/')).map(|(_, id)| id);
-        Self { model: from_options.or(qualified).filter(|id| !id.is_empty()).map(str::to_owned), turn: value.pointer("/options/model").is_some() }
+        let text = |pointer: &str| value.pointer(pointer).and_then(Value::as_str).filter(|id| !id.is_empty());
+        let executed = text("/modelId").or_else(|| text("/model")).or_else(|| text("/model/id"));
+        let id = executed.and_then(|executed| match executed.split_once('/') {
+            Some((prefix, id)) => (prefix == provider && !id.is_empty()).then_some(id),
+            None => Some(executed),
+        });
+        let consistent = |id: &str| text("/options/model/id").is_none_or(|declared| declared == id);
+        Self { model: id.filter(|id| consistent(id)).map(str::to_owned), turn: value.pointer("/options/model").is_some() }
     }
 }
 
@@ -2220,7 +2227,7 @@ impl Bridge {
             Err(message) => return refuse(client, 400, "HUB_API_BAD_REQUEST", &message),
         };
         let body = std::mem::take(&mut request.body);
-        let head_info = RelayHead::read(&body);
+        let head_info = RelayHead::read(&body, api.provider.id());
         let model = head_info.model.clone().unwrap_or_default();
         // 허브가 정본이다: 기기의 검사를 믿지 않고, 요금을 모르는 모델(빈 값 포함)은 금액을 셀 수 없으니 보내지 않는다(`api_credit_pool`과 같은 규칙).
         // 허브와 기기의 요금표 버전이 다를 때도 여기서 막힌다.
@@ -7759,7 +7766,11 @@ mod tests {
         let served = hub_api_gateway(&h, "api-u", &key, API_DONE);
         set_policy(&h, |policy| policy.use_api_credit_after_limit = true);
         let unknown = json!({"modelId": "anthropic/claude-unreleased-9", "options": {"model": {"id": "claude-unreleased-9", "provider": "anthropic"}}}).to_string();
-        for body in [unknown, json!({"options": {}}).to_string(), "not json".to_owned()] {
+        // gateway는 `modelId`를 실행한다. 등록 모델을 `options`에만 적어 검사를 통과시키려는 요청, 다른 공급자의 모델도 보내지 않는다.
+        let disguised = json!({"modelId": "anthropic/claude-unreleased-9", "options": {"model": {"id": OPUS, "provider": "anthropic"}}}).to_string();
+        let mismatched = json!({"modelId": format!("anthropic/{OPUS}"), "options": {"model": {"id": "claude-haiku-5-5", "provider": "anthropic"}}}).to_string();
+        let foreign = json!({"modelId": format!("openai/{OPUS}")}).to_string();
+        for body in [unknown, disguised, mismatched, foreign, json!({"options": {}}).to_string(), "not json".to_owned()] {
             let refused = post(h.native, "/relay/api-u/v1/pi/stream", &h.native_token, &body);
             assert!(refused.starts_with("HTTP/1.1 409 ") && refused.contains("HUB_API_UNPRICED") && refused.contains("\"submitted\":false"), "{refused}");
         }
