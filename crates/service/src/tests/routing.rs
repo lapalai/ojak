@@ -532,7 +532,7 @@ fn cross_tool_parent_requires_one_verified_identity_binding() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn child_wrapper_cannot_claim_an_unrelated_live_process() {
     let fixture = Fixture::new();

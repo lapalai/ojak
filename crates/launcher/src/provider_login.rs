@@ -139,8 +139,8 @@ pub fn run(paths: &Paths, request: Request) -> i32 {
 }
 
 fn execute(ctx: &mut Ctx, request: &Request) -> R<Done> {
-    if !cfg!(any(target_os = "macos", windows)) {
-        return Err(fail("PLATFORM_UNSUPPORTED", "앱의 공식 로그인은 macOS와 Windows에서만 지원해요.", false));
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        return Err(fail("PLATFORM_UNSUPPORTED", "앱의 공식 로그인은 macOS·Linux·Windows에서만 지원해요.", false));
     }
     if let Some(id) = &request.account {
         if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
@@ -505,7 +505,12 @@ fn open_browser(url: &str) -> bool {
         use std::os::windows::process::CommandExt;
         Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    // 헤드리스 서버에는 열 브라우저가 없을 수 있다. `xdg-open`이 없거나 실패하면 false이고, 호출한 쪽이 주소를 보여 준다.
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = url;
         false

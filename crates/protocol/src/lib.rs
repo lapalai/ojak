@@ -9,6 +9,8 @@ pub mod hub;
 pub mod winutil;
 pub use ipc::{connect, peer_is_self, LocalListener, LocalStream};
 pub use process::{process_alive, process_identity};
+#[cfg(target_os = "linux")]
+pub use process::linux as proc_linux;
 #[cfg(windows)]
 pub use winutil::{job_name, process_parent, spawn_in_job, ProcessJob};
 
@@ -65,7 +67,7 @@ pub fn pin_provider(name: &str) -> &str {
     }
 }
 
-/// 원래 omp 실행 파일. `OMP_NATIVE_BIN`이 있으면 그 경로다. 없으면 기본 설치 위치(macOS `~/.local/bin/omp`,
+/// 원래 omp 실행 파일. `OMP_NATIVE_BIN`이 있으면 그 경로다. 없으면 기본 설치 위치(macOS·Linux `~/.local/bin/omp`,
 /// Windows `%LOCALAPPDATA%\\omp\\omp.exe`)를 쓰고, 거기 파일이 없을 때만 `PATH`와 흔한 설치 폴더에서 찾는다.
 /// 어디에도 없으면 기본 위치를 돌려줘 호출자가 그 경로로 "없음"을 보고하게 한다. 상대 경로는 돌려주지 않는다.
 pub fn native_omp() -> Option<PathBuf> {
@@ -118,9 +120,18 @@ impl Paths {
                             .join("AI Account Manager")
                     })
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             {
                 PathBuf::from(user_home).join("Library/Application Support/AI Account Manager")
+            }
+            // Linux: XDG 규칙. `XDG_DATA_HOME`이 절대 경로일 때만 쓰고, 아니면 `~/.local/share`다.
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            {
+                std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .filter(|dir| dir.is_absolute())
+                    .unwrap_or_else(|| PathBuf::from(user_home).join(".local/share"))
+                    .join("AI Account Manager")
             }
         });
         let suffix = home.to_string_lossy().bytes().fold(14695981039346656037u64, |h, b| {

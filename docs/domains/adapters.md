@@ -4,12 +4,12 @@
 공식 CLI(Claude Code, Codex, omp)를 다루는 라이브러리. 바이너리 탐지, 계정 identity·quota 조회, 등록·로그인·실행 계획, 설정 가져오기 미리보기, 인증 우회 안전 검사, takeover용 세션 소유자 찾기, omp 세션 읽기 전용 관측.
 
 ## 진입점 (`src/lib.rs`)
-`scan`(`:742`), `verify`(`:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `inspect_cli`(`:632`). 그 밖에 `observed::discover_sessions`(`observed.rs:141`), `takeover::session_owner`(`takeover.rs:162`), `settings::preview_settings`(`settings.rs:239`). 이 밖의 공개 함수(`native_access_staged`, `omp_inventory`, `same_login`, `relogin_plan`, `copy_conversation`, `share_extensions` 등)와 위치는 아래 트리에 있다.
+`scan`(`:742`), `verify`(`:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `inspect_cli`(`:632`). 그 밖에 `observed::discover_sessions`(`observed.rs:141`), `takeover::session_owner`(`crates/adapters/src/takeover.rs:162`), `settings::preview_settings`(`settings.rs:239`). 이 밖의 공개 함수(`native_access_staged`, `omp_inventory`, `same_login`, `relogin_plan`, `copy_conversation`, `share_extensions` 등)와 위치는 아래 트리에 있다.
 
-## 바이너리 경로 (`src/process.rs`)
+## 바이너리 경로 (`crates/adapters/src/process.rs`)
 - `discover()`: `integration.json`의 `nativeBinaries`는 `version == 2`일 때만 믿고, 아니면 PATH를 찾는다. 반환값은 **진입 경로**(예: `~/.local/bin/claude` symlink).
 - `executable()`: 쓸 때마다 canonicalize한다. 그래서 `claude install` 같은 공식 자체 업데이트를 재연결 없이 따라간다.
-- 재귀 방지: 이름이 `aam`/`aam-*`, 경로에 `shims`, `AAM_`·`aam run`을 담은 `#!` 스크립트는 거부 (`process.rs:61-89`).
+- 재귀 방지: 이름이 `aam`/`aam-*`, 경로에 `shims`, `AAM_`·`aam run`을 담은 `#!` 스크립트는 거부 (`crates/adapters/src/process.rs:61-89`).
 - Windows의 `bin/<tool>.cmd`는 `"<aam.exe>" --shim <tool> %*` 한 줄 배치이고, 배치 본문의 `aam.exe" --shim ` 흔적으로 거부한다. 이전 버전의 `bin/<tool>.exe`(launcher 복사본)도 다른 AAM_HOME이라도 상위 `integration.json`의 앱 owner와 `shims` 목록으로 확인되면 `SHIM_RECURSION`으로 거부한다. 명령 이름·bin 폴더만으로 원본을 거부하지 않으며, manifest는 링크를 따라가지 않고 64 KiB로 제한해 읽는다.
 - 계정의 `binary_path`도 진입 경로를 저장한다. `scan`의 `refresh_bound`가 현재 탐지 경로로 갱신한다.
 - `version()`: 성공한 `--version` 응답만 진입 경로·canonical 경로·파일 메타데이터 기준으로 캐시한다. 원본 교체·symlink 대상 변경 시 다시 확인하며, 실패는 캐시하지 않는다. 확인 중 파일이 바뀌면 그 결과도 캐시에 넣지 않는다.
@@ -70,7 +70,7 @@
 ## Claude API 크레딧 키 (`src/api_credit.rs`, 0.18.0)
 - 공용 부품이다(service·launcher가 같이 쓴다). `API_TOOL = "api"`가 키 계정의 `Account.tool`, `KEYCHAIN_SERVICE = "ai.aam.api-key"`다.
 - `validate_key_format`은 빈 값·공백·제어 문자·비ASCII 입력과 별도 인증 경로인 OAuth(`sk-ant-oat…`)·Admin(`sk-ant-admin…`) 키만 거절한다(`API_KEY_FORMAT`). 일반 키의 접두사·길이·구두점 조합을 추측하지 않는다. 등록 유효성은 서비스의 실제 `/v1/models` 응답으로 확인한다. `identity_key(key)` = `apikey:<sha256 앞 12 hex>`이며 키를 가리킬 때는 이 값만 쓴다.
-- 키 저장소(`store_key`·`load_key`·`delete_key`): macOS는 Keychain generic password(service `ai.aam.api-key`, account = Ojak 계정 ID). 키는 argv 대신 `/usr/bin/security -i`의 stdin으로 전달하고 저장 후 다시 읽어 확인한다. 잠김·거부는 `NATIVE_KEYCHAIN_LOCKED`다.
+- 키 저장소(`store_key`·`load_key`·`delete_key`): **Linux는 지원하지 않는다**(0.38.0 결정: 키링·0600 파일 저장 모두 없음. `PLATFORM_UNSUPPORTED`, "Linux에서는 이 기기에 API 키를 저장하지 않아요. 기기 허브(aam hub join)의 API 키를 쓰세요"). macOS는 Keychain generic password(service `ai.aam.api-key`, account = Ojak 계정 ID). 키는 argv 대신 `/usr/bin/security -i`의 stdin으로 전달하고 저장 후 다시 읽어 확인한다. 잠김·거부는 `NATIVE_KEYCHAIN_LOCKED`다.
 - Windows(0.19.0)는 Credential Manager generic credential(target `ai.aam.api-key:<account_id>`, `CRED_PERSIST_LOCAL_MACHINE` 사용자 credential)을 사용한다. 평문 파일·argv 없이 native API를 호출하며 2560바이트 한계를 검사한다. 저장 후 재확인하며 기존 키를 읽지 못하면 덮어쓰지 않는다. 없으면 읽기는 `Ok(None)`·삭제는 성공, 나머지 오류는 `NATIVE_CREDENTIAL_STORE_FAILED`다. 그 밖의 OS는 `PLATFORM_UNSUPPORTED`다.
 - Windows 실기기에서 로그인된 사용자 컨텍스트로 저장·덮어쓰기·재읽기·삭제·키 간 격리·길이 경계를 확인했다. 공개키 SSH 세션은 Credential Manager 사용 시 Win32 `1312`(로그온 세션 없음)가 발생했다. 이를 인증 실패나 키 없음으로 취급하거나 평문 저장으로 우회하지 않는다. 실제 API 키의 과금 호출은 별도 검증 대상이다.
 - 단가: `priced(model)`·`cost_usd(model, Usage)`가 모델별 공개 단가표(`rates`)로 USD를 추정한다. 모르는 모델은 `None`이라 fallback 대상에서 빠진다. cache write는 TTL을 몰라 더 비싼 1h 단가로 보수적으로 잡고, haiku-5-5는 프롬프트 100k 토큰 초과 구간 단가가 다르다. `period_start(now_ms)`는 UTC 달력월 시작이다(실제 크레딧 청구 주기와 다를 수 있는 근사).
@@ -83,7 +83,7 @@
 |---|---|---|
 | Module | ✅ | `crates/adapters/Cargo.toml:2` 패키지 `aam-adapters`, 버전은 `version.workspace`(워크스페이스 버전 0.17.0, `Cargo.toml:7`). 암묵 lib 타깃 `crates/adapters/src/lib.rs`이며 `lib.rs:1-19`가 모듈을 선언하고 공개 항목을 재노출한다. |
 | Function | ⚡ | 재노출된 공개 함수 26개는 모두 `Result<_, ApiError>` 등 타입 있는 시그니처이고, `///` rustdoc은 18개에만 있다. 없는 8개: `verify`(`lib.rs:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `native_access`(`access.rs:32`), `preview_settings`(`settings.rs:239`), `prepare_settings_import`(`:332`), `apply_settings_import`(`:336`). |
-| Example | 🚧 | README·`crates/adapters/tests/`·doctest 없음, `crates/adapters/examples/`에 추적되는 파일 없음. 사용 예는 크레이트 안 `#[test]` 87개(`src/*.rs`의 `mod tests` 등)뿐이다. |
+| Example | 🚧 | README·doctest 없음, `tests/`·`examples/` 폴더 없음. 사용 예는 크레이트 안 `#[test]` 87개(`src/*.rs`의 `mod tests` 등)뿐이다. |
 
 ```text
 aam-adapters v0.17.0 (crates/adapters/src/lib.rs)
@@ -154,3 +154,8 @@ aam-adapters v0.17.0 (crates/adapters/src/lib.rs)
 - [ ] Function: `SettingChange`를 lib.rs:16-19에서 재노출하거나 `pub(crate)`로 낮추고, `claude_session_owner`(takeover.rs:58)를 비공개 fn으로 내린다.
 - [ ] Example: 단위 테스트 추가 대상은 `build_launch_plan` 검사 순서·코드, `validate_label` 경계(빈 값, 120 vs 121바이트, 제어 문자), 임시 `.claude` 폴더를 쓴 `configured_model` 우선순위다.
 - [ ] Example (선택): `build_launch_plan`/`verify`에 Account + LaunchIntent → LaunchPlan 흐름을 보이는 rustdoc 예제나 `examples/launch_plan.rs`를 둔다.
+
+## Linux (0.38.0)
+- 프로세스 관측(`observed_linux.rs`): `/proc`만 읽는다. 같은 사용자 소유 `/proc/<pid>`의 `stat`(부모·tty·starttime)·`status`(`Uid:`)·`exe`·`cwd`·`fd`/`fdinfo`(쓰기 모드로 연 `.jsonl`)를 보고 argv·환경 변수·메모리는 보지 않는다. 시작 시각 변환은 `/proc/stat`의 `btime`(초)을 쓰므로 ±1초 오차가 있다.
+- Claude 인증: `~/.claude/.credentials.json`(프로필의 `.credentials.json`, 0600, 심볼릭 링크 거부)만 읽는다. 키체인 분기(macOS)는 없다.
+- 조직 관리 설정 위치: Claude `/etc/claude-code`(`managed-settings.json`, `managed-settings.d/`), Codex `/etc/codex/{managed_config,requirements}.toml`. 공식 CLI를 찾는 PATH에는 `~/.local/bin`·`~/.bun/bin`·`~/.cargo/bin`·`/usr/local/bin`·`/usr/bin`·`/bin`과 nvm 디렉터리가 들어간다.

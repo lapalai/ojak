@@ -4,7 +4,7 @@
 // and network are never touched. Run: node --test scripts/install-sh.test.mjs
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -108,6 +108,21 @@ echo "\${FAKE_MACOS:-14.5}"
 echo "sudo $*" >> "$FAKE_STATE/calls.log"
 exec "$@"
 `,
+  // Linux-only tools. The Linux installer never calls the macOS ones above.
+  sha256sum: `#!/bin/sh
+exec /usr/bin/shasum -a 256 "$@"
+`,
+  id: `#!/bin/sh
+case "$1" in -u) echo "\${FAKE_UID:-1000}" ;; -un) echo tester ;; esac
+`,
+  getconf: `#!/bin/sh
+[ "\${FAKE_GLIBC:-2.35}" = none ] && exit 1
+echo "glibc \${FAKE_GLIBC:-2.35}"
+`,
+  loginctl: `#!/bin/sh
+echo "loginctl $*" >> "$FAKE_STATE/calls.log"
+echo "Linger=\${FAKE_LINGER:-yes}"
+`,
 };
 
 const CHECK_OK = {
@@ -162,6 +177,8 @@ async function sandbox(t) {
     `CODESIGN=${sb.fake}/codesign`, `LIPO=${sb.fake}/lipo`, 'XATTR=/usr/bin/xattr', 'PLUTIL=/usr/bin/plutil',
     `UNAME=${sb.fake}/uname`, `SYSCTL=${sb.fake}/sysctl`, `SW_VERS=${sb.fake}/sw_vers`, `SUDO=${sb.fake}/sudo`,
     `SYSTEM_APPS=${sb.sysApps}`,
+    `SHA256SUM=${sb.fake}/sha256sum`, 'TAR=/usr/bin/tar', 'LN=/bin/ln', 'CHMOD=/bin/chmod', 'READLINK=/usr/bin/readlink',
+    `IDCMD=${sb.fake}/id`, `GETCONF=${sb.fake}/getconf`, `LOGINCTL=${sb.fake}/loginctl`,
   ].join('\n');
   const start = installer.indexOf('# --- external tools');
   const end = installer.indexOf('# --- end external tools ---');
@@ -263,9 +280,9 @@ test('unsupported architecture and old macOS are refused before any network or f
   let result = sb.run([], { FAKE_UNAME_M: 'x86_64', FAKE_SYSCTL_ARM64: '0' });
   assert.equal(result.status, 1);
   assert.match(result.out, /Apple silicon \(arm64\)/);
-  result = sb.run([], { FAKE_UNAME_S: 'Linux' });
+  result = sb.run([], { FAKE_UNAME_S: 'FreeBSD' });
   assert.equal(result.status, 1);
-  assert.match(result.out, /macOS only/);
+  assert.match(result.out, /macOS and Linux only/);
   result = sb.run([], { FAKE_MACOS: '12.7' });
   assert.equal(result.status, 1);
   assert.match(result.out, /macOS 13/);
@@ -788,6 +805,362 @@ test('secrets are not echoed: the installer never prints the environment or toke
   const sb = await sandbox(t);
   await publish(sb, '0.5.8');
   const result = sb.run([], { GITHUB_TOKEN: 'ghp_secretvalue', ANTHROPIC_API_KEY: 'sk-secretvalue' });
+  assert.equal(result.status, 0, result.out);
+  assert.ok(!/ghp_secretvalue|sk-secretvalue/.test(result.out));
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Linux (headless). The same install.sh runs for real; uname/id/getconf/loginctl/sha256sum and the network are
+// fixtures, and HOME, AAM_HOME and ~/.local live under a temp directory. These scenarios run on macOS and Linux hosts.
+// ---------------------------------------------------------------------------------------------------------
+const LX_ARCH = 'x86_64';
+const lxTarball = (version, arch = LX_ARCH) => `ojak-${version}-linux-${arch}.tar.gz`;
+const pretty = (value) => `${JSON.stringify(value, null, 2)}\n`;
+
+/** Build a tarball like scripts/linux-tarball.sh does: one top-level directory with aam and aam-service. */
+async function lxBuildTarball(dir, version, { arch = LX_ARCH, extra = [], badVersion = false } = {}) {
+  const top = `ojak-${version}-linux-${arch}`;
+  const stage = join(dir, `stage-${version}-${arch}`);
+  await mkdir(join(stage, top), { recursive: true });
+  await writeFile(join(stage, top, 'aam'), AAM_SCRIPT(badVersion ? '9.9.9' : version, arch));
+  await writeFile(join(stage, top, 'aam-service'), `#!/bin/sh\ncase "$1" in --version) echo "aam-service ${badVersion ? '9.9.9' : version}" ;; esac\n`);
+  for (const name of ['aam', 'aam-service']) await chmod(join(stage, top, name), 0o755);
+  for (const name of extra) await writeFile(join(stage, top, name), 'x');
+  const out = join(dir, lxTarball(version, arch));
+  const result = spawnSync('/usr/bin/tar', ['-czf', out, '-C', stage, top]);
+  assert.equal(result.status, 0, String(result.stderr));
+  return out;
+}
+
+async function lxPublish(sb, version, options = {}) {
+  const { latest = true, wrongHash = false, assetUrlRepo = REPO, withTarball = true, ...tarOptions } = options;
+  const tag = `v${version}`;
+  const assetDir = join(sb.fix, 'assets', tag);
+  await mkdir(assetDir, { recursive: true });
+  const built = await lxBuildTarball(assetDir, version, tarOptions);
+  const bytes = await readFile(built);
+  const name = lxTarball(version, tarOptions.arch);
+  const hash = wrongHash ? '0'.repeat(64) : createHash('sha256').update(bytes).digest('hex');
+  await writeFile(join(assetDir, 'SHA256SUMS'), `${hash}  ${name}\n`);
+  const base = `https://github.com/${assetUrlRepo}/releases/download/${tag}`;
+  const assets = [{ name: 'SHA256SUMS', browser_download_url: `${base}/SHA256SUMS` }];
+  if (withTarball) assets.push({ name, browser_download_url: `${base}/${name}` });
+  const json = JSON.stringify({ tag_name: tag, draft: false, prerelease: false, assets }, null, 2);
+  await writeFile(join(sb.fix, `tag-${tag}.json`), json);
+  if (latest) await writeFile(join(sb.fix, 'latest.json'), json);
+  return { tag, name, path: built, assetDir };
+}
+
+async function lxSandbox(t) {
+  const sb = await sandbox(t);
+  sb.lib = join(sb.home, '.local', 'lib', 'ojak');
+  sb.bin = join(sb.home, '.local', 'bin');
+  await writeFile(join(sb.state, 'check.json'), pretty(CHECK_OK));
+  await writeFile(join(sb.state, 'sessions.json'), pretty({ sessions: [] }));
+  sb.lxCheck = (patch) => writeFile(join(sb.state, 'check.json'), pretty({ ...CHECK_OK, ...patch }));
+  sb.lxSessions = (states) => writeFile(join(sb.state, 'sessions.json'), pretty({ sessions: states.map((state) => ({ state })) }));
+  sb.lx = (args = [], env = {}) => sb.run(args, { FAKE_UNAME_S: 'Linux', FAKE_UNAME_M: 'x86_64', ...env });
+  sb.link = (name) => readlink(join(sb.bin, name)).catch(() => null);
+  return sb;
+}
+
+/** An already-installed Linux Ojak: versioned dir plus links, with its fake service. */
+async function lxInstallOld(sb, version, { running = true } = {}) {
+  const dir = join(sb.lib, version);
+  const built = await lxBuildTarball(sb.fix, version);
+  await mkdir(dir, { recursive: true });
+  const unpack = spawnSync('/usr/bin/tar', ['-xzf', built, '-C', dir, '--strip-components=1']);
+  assert.equal(unpack.status, 0);
+  await mkdir(sb.bin, { recursive: true });
+  await symlink(join(dir, 'aam'), join(sb.bin, 'aam'));
+  await symlink(join(dir, 'aam-service'), join(sb.bin, 'aam-service'));
+  if (running) await sb.flag('service_running');
+  await mkdir(sb.aamHome, { recursive: true });
+  await writeFile(join(sb.aamHome, 'service-install.json'), '{}');
+  return dir;
+}
+
+test('linux: unsupported machines are refused before any network or file change', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  let result = sb.lx([], { FAKE_UNAME_M: 'armv7l' });
+  assert.equal(result.status, 1);
+  assert.match(result.out, /x86_64 and aarch64/);
+  result = sb.lx([], { FAKE_UID: '0' });
+  assert.equal(result.status, 1);
+  assert.match(result.out, /not root/);
+  result = sb.lx([], { FAKE_GLIBC: '2.31' });
+  assert.equal(result.status, 1);
+  assert.match(result.out, /glibc 2\.35 or newer/);
+  result = sb.lx([], { FAKE_GLIBC: 'none' });
+  assert.equal(result.status, 1);
+  assert.match(result.out, /musl/);
+  for (const flag of ['--system', '--clear-quarantine']) {
+    result = sb.lx([flag]);
+    assert.equal(result.status, 2, result.out);
+  }
+  assert.deepEqual(await sb.calls(), []);
+  await assert.rejects(stat(join(sb.home, '.local')));
+});
+
+test('linux: fresh install from the release unpacks into ~/.local/lib/ojak, links, runs setup and verifies', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  const result = sb.lx([], { FAKE_LINGER: 'yes' });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(resultLine(result.out), 'ready');
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.38.0', 'aam'));
+  assert.equal(await sb.link('aam-service'), join(sb.lib, '0.38.0', 'aam-service'));
+  const calls = await sb.calls();
+  assert.ok(has(calls, 'aam setup'));
+  assert.ok(has(calls, 'aam setup --check'));
+  assert.ok(!has(calls, 'sudo'));
+  assert.ok(!has(calls, 'enable-linger'));
+  assert.ok(!/enable-linger/.test(result.out));
+  assert.deepEqual(await readdir(sb.lib), ['0.38.0']);
+  assert.equal(await sb.running(), true);
+});
+
+test('linux: aarch64 machines pick the aarch64 tarball and only that', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0', { arch: 'aarch64' });
+  const ok = sb.lx([], { FAKE_UNAME_M: 'aarch64' });
+  assert.equal(ok.status, 0, ok.out);
+  const other = await lxSandbox(t);
+  await lxPublish(other, '0.38.0');
+  const wrong = other.lx([], { FAKE_UNAME_M: 'aarch64' });
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.out, /ojak-0\.38\.0-linux-aarch64\.tar\.gz/);
+});
+
+test('linux: lingering advice is printed (never executed) when linger is off', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  const result = sb.lx([], { FAKE_LINGER: 'no' });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /loginctl enable-linger tester/);
+  assert.ok(!has(await sb.calls(), 'enable-linger'));
+});
+
+test('linux: a checksum mismatch, a foreign asset URL and a missing asset install nothing', opts, async (t) => {
+  for (const [label, options, pattern] of [
+    ['hash', { wrongHash: true }, /SHA256 mismatch/],
+    ['url', { assetUrlRepo: 'evil/ojak' }, /Refusing a tarball URL/],
+    ['missing', { withTarball: false }, /missing ojak-0\.38\.0-linux-x86_64\.tar\.gz/],
+  ]) {
+    const sb = await lxSandbox(t);
+    await lxPublish(sb, '0.38.0', options);
+    const result = sb.lx();
+    assert.equal(result.status, 1, `${label}: ${result.out}`);
+    assert.match(result.out, pattern, label);
+    assert.equal(await sb.link('aam'), null, label);
+    assert.ok(!has(await sb.calls(), 'aam setup'), label);
+  }
+});
+
+test('linux: a tarball with extra entries or the wrong binary version is refused', opts, async (t) => {
+  let sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0', { extra: ['evil'] });
+  let result = sb.lx();
+  assert.equal(result.status, 1);
+  assert.match(result.out, /Unexpected entry/);
+  assert.equal(await sb.link('aam'), null);
+  sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0', { badVersion: true });
+  result = sb.lx();
+  assert.equal(result.status, 1);
+  assert.match(result.out, /reported version '9\.9\.9'/);
+  assert.equal(await sb.link('aam'), null);
+});
+
+test('linux: OJAK_LOCAL_TARBALL installs a local file without any network', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  const local = await lxBuildTarball(sb.root, '0.38.0');
+  const result = sb.lx([], { OJAK_LOCAL_TARBALL: local });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(resultLine(result.out), 'ready');
+  assert.ok(!(await sb.calls()).some((line) => line.startsWith('curl')));
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.38.0', 'aam'));
+  // A tarball for another machine is refused.
+  const wrong = await lxBuildTarball(sb.root, '0.38.1', { arch: 'aarch64' });
+  const refused = sb.lx([], { OJAK_LOCAL_TARBALL: wrong });
+  assert.equal(refused.status, 1);
+  assert.match(refused.out, /must be named ojak-X\.Y\.Z-linux-x86_64\.tar\.gz/);
+  // A SHA256SUMS next to the local file is enforced.
+  const other = await lxSandbox(t);
+  await writeFile(join(sb.root, 'SHA256SUMS'), `${'0'.repeat(64)}  ${lxTarball('0.38.0')}\n`);
+  const bad = other.lx([], { OJAK_LOCAL_TARBALL: local });
+  assert.equal(bad.status, 1);
+  assert.match(bad.out, /SHA256 mismatch/);
+});
+
+test('linux: --dry-run and --uninstall --dry-run change nothing', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  const dry = sb.lx(['--dry-run']);
+  assert.equal(dry.status, 0, dry.out);
+  assert.equal(resultLine(dry.out), 'dry-run');
+  assert.match(dry.out, /systemd --user unit/);
+  await assert.rejects(stat(join(sb.home, '.local')));
+  await lxInstallOld(sb, '0.37.1');
+  await sb.clearCalls();
+  const preview = sb.lx(['--uninstall', '--dry-run']);
+  assert.equal(preview.status, 0, preview.out);
+  assert.deepEqual(await sb.calls(), ['0.37.1 aam deactivate --dry-run']);
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.37.1', 'aam'));
+});
+
+test('linux: update stops the idle service, switches links, runs setup and drops the old version', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxInstallOld(sb, '0.37.1');
+  await lxPublish(sb, '0.38.0');
+  const result = sb.lx();
+  assert.equal(result.status, 0, result.out);
+  assert.equal(resultLine(result.out), 'ready');
+  const calls = await sb.calls();
+  assert.ok(at(calls, '0.37.1 aam service stop') >= 0);
+  assert.ok(at(calls, '0.37.1 aam service stop') < at(calls, '0.38.0 aam setup'));
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.38.0', 'aam'));
+  assert.deepEqual((await readdir(sb.lib)).sort(), ['0.38.0']);
+});
+
+test('linux: a busy or uncertain service refuses the update with exit 3 and changes nothing', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxInstallOld(sb, '0.37.1');
+  await lxPublish(sb, '0.38.0');
+  await sb.lxSessions(['ACTIVE']);
+  let result = sb.lx();
+  assert.equal(result.status, 3, result.out);
+  assert.equal(resultLine(result.out), 'refused-busy');
+  await sb.lxSessions([]);
+  await sb.flag('status_broken');
+  result = sb.lx();
+  assert.equal(result.status, 3, result.out);
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.37.1', 'aam'));
+  assert.deepEqual((await readdir(sb.lib)).sort(), ['0.37.1']);
+  assert.ok(!has(await sb.calls(), 'service stop'));
+});
+
+test('linux: downgrades are refused and the same version only re-verifies', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxInstallOld(sb, '0.39.0');
+  await lxPublish(sb, '0.38.0');
+  let result = sb.lx(['--version', '0.38.0']);
+  assert.equal(result.status, 1);
+  assert.match(result.out, /Downgrades/);
+  const same = await lxSandbox(t);
+  await lxInstallOld(same, '0.38.0');
+  await lxPublish(same, '0.38.0');
+  result = same.lx();
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /already installed/);
+  assert.ok(!(await same.calls()).some((line) => line.startsWith('curl https://github.com')));
+});
+
+test('linux: a failed setup after a service stop restores the previous links and service', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxInstallOld(sb, '0.37.1');
+  await lxPublish(sb, '0.38.0');
+  await sb.flag('setup_fail');
+  const result = sb.lx();
+  assert.equal(result.status, 1, result.out);
+  assert.equal(resultLine(result.out), 'rolled-back');
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.37.1', 'aam'));
+  assert.deepEqual((await readdir(sb.lib)).sort(), ['0.37.1']);
+  assert.ok(has(await sb.calls(), '0.37.1 aam service install'));
+});
+
+test('linux: a failed setup on a fresh install keeps the files and reports not-ready', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.flag('setup_fail');
+  const result = sb.lx();
+  assert.equal(result.status, 4, result.out);
+  assert.equal(resultLine(result.out), 'installed-not-ready');
+  assert.equal(await sb.link('aam'), join(sb.lib, '0.38.0', 'aam'));
+});
+
+test('linux: not-ready checks, failed account checks and blocking notices are reported; no local account only hints at the hub', opts, async (t) => {
+  let sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.lxCheck({ ready: false });
+  let result = sb.lx();
+  assert.equal(result.status, 4, result.out);
+  sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.lxCheck({ tools: [{ tool: 'claude', account: true, connected: true, verified: false }] });
+  result = sb.lx();
+  assert.equal(result.status, 4, result.out);
+  sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.lxCheck({ notices: [{ code: 'service-missing', message: 'no unit' }] });
+  result = sb.lx();
+  assert.equal(result.status, 4, result.out);
+  assert.match(result.out, /notice service-missing/);
+  sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  // Hub-only servers have no local account on purpose: ready stays authoritative and the installer only points at the hub.
+  await sb.lxCheck({ tools: [] });
+  result = sb.lx();
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /aam hub join/);
+});
+
+test('linux: --with-omp reports the omp result and fails when the bridge is not connected', opts, async (t) => {
+  let sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.lxCheck({ omp: OMP_OK });
+  let result = sb.lx(['--with-omp']);
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /broker=true bridge=true observer=true/);
+  assert.ok(has(await sb.calls(), 'aam setup --with-omp'));
+  sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await sb.lxCheck({ omp: { ...OMP_OK, bridge: false } });
+  result = sb.lx(['--with-omp']);
+  assert.equal(result.status, 5, result.out);
+  assert.equal(resultLine(result.out), 'installed-omp-failed');
+});
+
+test('linux: a foreign ~/.local/bin/aam is never replaced', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  await mkdir(sb.bin, { recursive: true });
+  await writeFile(join(sb.bin, 'aam'), '#!/bin/sh\necho mine\n');
+  await chmod(join(sb.bin, 'aam'), 0o755);
+  const result = sb.lx();
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.out, /not an Ojak install link/);
+  assert.equal(await readFile(join(sb.bin, 'aam'), 'utf8'), '#!/bin/sh\necho mine\n');
+});
+
+test('linux: --uninstall deactivates, removes only its own links and the versioned tree', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxInstallOld(sb, '0.38.0');
+  const result = sb.lx(['--uninstall']);
+  assert.equal(result.status, 0, result.out);
+  assert.ok(has(await sb.calls(), '0.38.0 aam deactivate'));
+  assert.equal(await sb.link('aam'), null);
+  assert.equal(await sb.link('aam-service'), null);
+  await assert.rejects(stat(sb.lib));
+  assert.match(result.out, /were kept/);
+});
+
+test('linux: --skip-* runs only the named steps and never claims readiness', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  const result = sb.lx(['--skip-shell', '--skip-integration']);
+  assert.equal(result.status, 0, result.out);
+  assert.equal(resultLine(result.out), 'installed-setup-skipped');
+  const calls = await sb.calls();
+  assert.ok(has(calls, 'aam service install'));
+  assert.ok(!has(calls, 'aam shell install'));
+});
+
+test('linux: secrets are not echoed', opts, async (t) => {
+  const sb = await lxSandbox(t);
+  await lxPublish(sb, '0.38.0');
+  const result = sb.lx([], { GITHUB_TOKEN: 'ghp_secretvalue', ANTHROPIC_API_KEY: 'sk-secretvalue' });
   assert.equal(result.status, 0, result.out);
   assert.ok(!/ghp_secretvalue|sk-secretvalue/.test(result.out));
 });

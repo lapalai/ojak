@@ -31,7 +31,24 @@ mod sys {
                         && uid == libc::geteuid()
                 };
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                return unsafe {
+                    libc::getsockopt(
+                        self.inner.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        (&mut cred as *mut libc::ucred).cast(),
+                        &mut len,
+                    ) == 0
+                        && len as usize == std::mem::size_of::<libc::ucred>()
+                        && cred.uid == libc::geteuid()
+                };
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let _ = self;
                 false

@@ -168,6 +168,24 @@ The script resolves a public release, checks the arm64 DMG against `SHA256SUMS`,
 
 To set up the service and terminal integration without the desktop setup flow, use `aam setup`. Automatic shell PATH setup is for zsh; follow the setup diagnostics for other shells.
 
+## Linux (headless server)
+
+Linux support (0.38.0) is for servers: the `aam` CLI, `aam-service`, the `claude`/`codex` shims and the omp bridge. There is **no desktop app** and Ojak does not store API keys on Linux (use the device hub's API keys). Supported: Ubuntu 22.04+ and Debian 12+, x86_64 and aarch64.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lapalai/ojak/main/install.sh -o install.sh
+sh install.sh --dry-run
+sh install.sh
+```
+
+The script picks `ojak-<version>-linux-<x86_64|aarch64>.tar.gz` from the public release, checks it against `SHA256SUMS`, unpacks it to `~/.local/lib/ojak/<version>/`, links `~/.local/bin/aam` and `aam-service`, runs `aam setup`, and registers the `systemd --user` unit `aam-service.service`. No `sudo` is used. Offline: `OJAK_LOCAL_TARBALL=/path/ojak-<version>-linux-<arch>.tar.gz sh install.sh`.
+
+- Data lives in `${XDG_DATA_HOME:-~/.local/share}/AI Account Manager`. Check the service with `aam service status` or `systemctl --user status aam-service`.
+- To keep the service running after you log out, enable lingering yourself: `loginctl enable-linger $USER`. Ojak only tells you; it never changes this.
+- The terminal PATH block goes into the login file bash reads (`~/.bash_profile`, `~/.bash_login` or `~/.profile`), or `~/.zshrc` for zsh. Open a new login shell to apply it.
+- Join the device hub with `aam hub join` (invite string) or `aam hub request --url <hub>` (approval code from an already joined device).
+- Remove with `sh install.sh --uninstall`; accounts, profiles and logs are kept.
+
 ## Windows terminal installation
 
 Read [install.ps1](../install.ps1), then save it in a new working directory using ordinary-user PowerShell:

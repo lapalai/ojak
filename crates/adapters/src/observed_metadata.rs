@@ -147,7 +147,7 @@ fn stop_reason(value: &Option<String>) -> Option<String> {
         .filter(|value| matches!(*value, "stop" | "length" | "toolUse" | "error" | "aborted"))
         .map(str::to_owned)
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn birth_ms(identity: &ProcessIdentity) -> Option<i64> {
     let (seconds, micros) = identity.started_at.split_once(':')?;
     seconds
@@ -155,6 +155,11 @@ fn birth_ms(identity: &ProcessIdentity) -> Option<i64> {
         .ok()?
         .checked_mul(1000)?
         .checked_add(micros.parse::<i64>().ok()? / 1000)
+}
+/// Linux: `started_at`은 부팅 뒤 clock tick이다. 부팅 시각(`btime`, 초 단위)을 더해 epoch 밀리초로 바꾼다.
+#[cfg(target_os = "linux")]
+fn birth_ms(identity: &ProcessIdentity) -> Option<i64> {
+    aam_protocol::proc_linux::start_time_ms(identity.started_at.parse().ok()?)
 }
 #[cfg(windows)]
 fn birth_ms(identity: &ProcessIdentity) -> Option<i64> {
@@ -863,8 +868,10 @@ mod tests {
     fn bridge_value(writer: &WriterFile, now: i64) -> (ProcessIdentity, serde_json::Value) {
         let identity = ProcessIdentity {
             pid: 765,
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
             started_at: format!("{}:000000", now / 1000 - 2),
+            #[cfg(target_os = "linux")]
+            started_at: (((now / 1000 - 2 - aam_protocol::proc_linux::boot_time_secs().unwrap()) * aam_protocol::proc_linux::ticks_per_second()) as u64).to_string(),
             #[cfg(windows)]
             started_at: ((now - 2000 + 11_644_473_600_000) * 10_000).to_string(),
             boot_id: "fixture-boot".into(),

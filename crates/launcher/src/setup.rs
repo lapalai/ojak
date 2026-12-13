@@ -346,9 +346,9 @@ pub fn setup_check(paths: &Paths) -> SetupStatus {
 #[cfg(unix)]
 fn verify_command(paths: &Paths, tool: &str) -> Result<(), VerifyFailure> {
     use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "linux") { "/bin/bash".into() } else { "/bin/zsh".into() });
     let bin = paths.home.join("bin");
-    if !matches!(shell.as_str(), "/bin/zsh" | "/bin/bash" | "/bin/sh") {
+    if !matches!(shell.as_str(), "/bin/zsh" | "/bin/bash" | "/bin/sh" | "/usr/bin/zsh" | "/usr/bin/bash" | "/usr/bin/sh") {
         return Err(unsupported_shell_failure(&shell, &bin));
     }
     // Do not let this process's already-injected PATH manufacture a successful new-shell check.

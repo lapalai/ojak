@@ -40,13 +40,26 @@ const MAX_MANIFEST_CHECKS: usize = 5;
 const TAG_PREFIX: &str = "omp-v";
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 const BINARY_LIMIT: u64 = 1024 * 1024 * 1024;
-const PLATFORMS: [(&str, &str); 2] = [("darwin-arm64", "omp-v2-darwin-arm64"), ("win32-x64", "omp-v2-windows-x64.exe")];
+const PLATFORMS: [(&str, &str); 4] = [
+    ("darwin-arm64", "omp-v2-darwin-arm64"),
+    ("win32-x64", "omp-v2-windows-x64.exe"),
+    ("linux-x64", "omp-v2-linux-x64"),
+    ("linux-arm64", "omp-v2-linux-arm64"),
+];
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const HOST_PLATFORM: Option<&str> = Some("darwin-arm64");
 #[cfg(all(windows, target_arch = "x86_64"))]
 const HOST_PLATFORM: Option<&str> = Some("win32-x64");
-#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"))))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HOST_PLATFORM: Option<&str> = Some("linux-x64");
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const HOST_PLATFORM: Option<&str> = Some("linux-arm64");
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
 const HOST_PLATFORM: Option<&str> = None;
 
 fn error(code: &str, message: impl Into<String>) -> ApiError {
@@ -216,7 +229,13 @@ fn parse_manifest(bytes: &[u8], tag_version: &str, release_assets: &Value, platf
     let platforms = platforms.unwrap();
     let published = release_assets["assets"].as_array().cloned().unwrap_or_default();
     for (key, name) in PLATFORMS {
-        let entry = platforms.get(key).and_then(Value::as_object).ok_or_else(|| invalid("호환 manifest에 플랫폼 항목이 없어요."))?;
+        // Linux 항목은 0.38.0에서 더해졌다. 그 전에 공개된 릴리스(macOS·Windows만)도 해당 기기에서는 계속 유효하다.
+        // 요청한 플랫폼이거나 항목이 있으면 아래에서 똑같이 엄격하게 검사하고, 요청하지 않은 Linux 항목이 없을 때만 건너뛴다.
+        let entry = match platforms.get(key).and_then(Value::as_object) {
+            Some(entry) => entry,
+            None if key != platform && key.starts_with("linux-") => continue,
+            None => return Err(invalid("호환 manifest에 플랫폼 항목이 없어요.")),
+        };
         let size = entry.get("size").and_then(Value::as_u64).filter(|size| *size > 0 && *size <= BINARY_LIMIT);
         let digest = entry.get("sha256").and_then(Value::as_str).filter(|text| text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         if entry.get("asset").and_then(Value::as_str) != Some(name) || size.is_none() || digest.is_none() {
@@ -764,15 +783,22 @@ mod tests {
             let entry = |name: &str| serde_json::json!({ "asset": name, "size": self.binary.len(), "sha256": digest });
             let mut manifest = serde_json::json!({
                 "schemaVersion": 2, "admissionProtocol": 1, "version": self.version, "minimumOjakService": self.minimum,
-                "platforms": { "darwin-arm64": entry(DARWIN), "win32-x64": entry("omp-v2-windows-x64.exe") },
+                "platforms": { "darwin-arm64": entry(DARWIN), "win32-x64": entry("omp-v2-windows-x64.exe"), "linux-x64": entry("omp-v2-linux-x64"), "linux-arm64": entry("omp-v2-linux-arm64") },
             });
             let base = self.base(port);
             let mut assets = vec![
                 serde_json::json!({ "name": MANIFEST, "size": 0, "browser_download_url": format!("{base}{MANIFEST}") }),
                 serde_json::json!({ "name": DARWIN, "size": self.binary.len(), "browser_download_url": format!("{base}{DARWIN}") }),
                 serde_json::json!({ "name": "omp-v2-windows-x64.exe", "size": self.binary.len(), "browser_download_url": format!("{base}omp-v2-windows-x64.exe") }),
+                serde_json::json!({ "name": "omp-v2-linux-x64", "size": self.binary.len(), "browser_download_url": format!("{base}omp-v2-linux-x64") }),
+                serde_json::json!({ "name": "omp-v2-linux-arm64", "size": self.binary.len(), "browser_download_url": format!("{base}omp-v2-linux-arm64") }),
             ];
             match self.tamper {
+                // 0.38.0 이전에 공개된 릴리스: Linux 항목·asset이 없다.
+                Some("pre-linux") => {
+                    manifest["platforms"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("linux-"));
+                    assets.retain(|asset| !asset["name"].as_str().unwrap().contains("linux"));
+                }
                 Some("schema1") => manifest["schemaVersion"] = 1.into(),
                 Some("minimum") => manifest["minimumOjakService"] = "latest".into(),
                 Some("size") => assets[1]["size"] = (self.binary.len() + 1).into(),
@@ -807,7 +833,9 @@ mod tests {
             HashMap::from([
                 (path(MANIFEST), (200, vec![], manifest)),
                 (path(DARWIN), (200, vec![], served.clone())),
-                (path("omp-v2-windows-x64.exe"), (200, vec![], served)),
+                (path("omp-v2-windows-x64.exe"), (200, vec![], served.clone())),
+                (path("omp-v2-linux-x64"), (200, vec![], served.clone())),
+                (path("omp-v2-linux-arm64"), (200, vec![], served)),
             ])
         }
         fn routes(&self, port: u16) -> Routes {
@@ -1161,6 +1189,21 @@ mod tests {
         assert_eq!(latest["tag_name"], APP_TAG);
         assert!(latest["assets"].as_array().unwrap().iter().all(|asset| !asset["name"].as_str().unwrap().starts_with("omp-")));
         assert_eq!(run(request(&server.source(), &target, true, false, Some("0.22.2"))).unwrap().outcome, Outcome::WouldUpdate);
+    }
+
+    #[test]
+    fn linux_hosts_get_their_own_asset_and_older_releases_without_linux_entries_still_serve_the_other_hosts() {
+        let server = Release::new().serve();
+        let linux = plan(&server.source(), "linux-x64").unwrap();
+        assert!(linux.url.ends_with("/omp-v2-linux-x64"), "{}", linux.url);
+        assert!(plan(&server.source(), "linux-arm64").unwrap().url.ends_with("/omp-v2-linux-arm64"));
+        // 0.38.0 이전에 공개된 릴리스(Linux 항목 없음): Mac·Windows는 그대로 받고, Linux는 이 릴리스를 건너뛴다.
+        let mut older = Release::new();
+        older.tamper = Some("pre-linux");
+        let server = older.serve();
+        assert_eq!(plan(&server.source(), "darwin-arm64").unwrap().version, NEW_VERSION);
+        assert_eq!(plan(&server.source(), "win32-x64").unwrap().version, NEW_VERSION);
+        assert_eq!(plan(&server.source(), "linux-x64").unwrap_err().code, "OMP_UPDATE_RELEASE_INVALID");
     }
 
     #[test]

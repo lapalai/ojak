@@ -429,7 +429,7 @@ fn concurrent_replay_creates_one_reservation_and_one_capability() {
     assert_eq!(fixture.service.snapshot().unwrap().sessions.len(), 1);
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn starting_request(grant: &LeaseGrant, now: i64) -> Starting {
     Starting {
         session_id: grant.session.id.clone(),
@@ -445,7 +445,7 @@ fn starting_request(grant: &LeaseGrant, now: i64) -> Starting {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn starting_and_prepared_expiry_share_a_fence() {
     let fixture = Fixture::new();
@@ -502,7 +502,7 @@ fn starting_and_prepared_expiry_share_a_fence() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn expired_grant_never_receives_start_permission_and_unknown_spawn_keeps_slot() {
     let fixture = Fixture::new();
@@ -1007,7 +1007,7 @@ fn snapshot_reports_the_service_version() {
 }
 
 /// 자손 기록이 없는 ORPHANED 세션은 같은 부팅에서는 유지하고, 기록된 identity가 모두 이전 부팅이면 반환한다.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn orphan_without_descendant_records_is_released_only_after_reboot() {
     use std::os::unix::process::CommandExt;
@@ -1167,7 +1167,7 @@ fn windows_lost_launcher_releases_only_after_every_job_process_exits() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_fast_child_report_preserves_identity_until_confirmed_release() {
     use std::os::unix::process::CommandExt;
@@ -1251,7 +1251,7 @@ fn a_fast_child_report_preserves_identity_until_confirmed_release() {
         .is_ok());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn background_exit_evidence_survives_restart_and_waits_for_the_entire_group() {
     use std::{
@@ -1387,7 +1387,7 @@ while [ ! -e "$1" ] && [ "$n" -lt 500 ]; do n=$((n + 1)); /bin/sleep 0.02; done
         .is_ok());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fresh_exhaustion_after_acquire_prevents_spawn() {
     let fixture = Fixture::new();
@@ -1616,7 +1616,7 @@ fn deny_all_blocks_manual_resume_and_child_launches_without_touching_existing_se
         .is_ok());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn starting_rechecks_canonical_project_after_directory_is_replaced_with_symlink() {
     let fixture = Fixture::new();

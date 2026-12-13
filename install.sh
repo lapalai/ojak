@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ojak installer for macOS Apple silicon (arm64).
+# Ojak installer for macOS Apple silicon (arm64) and headless Linux (x86_64/aarch64, glibc 2.35+).
 # POSIX sh. Repo token: change only OJAK_REPO below.
 # shellcheck shell=sh
 set -eu
@@ -21,6 +21,15 @@ SYSCTL=/usr/sbin/sysctl
 SW_VERS=/usr/bin/sw_vers
 SUDO=/usr/bin/sudo
 SYSTEM_APPS=/Applications
+# Linux (headless) tools. The macOS path never touches them.
+SHA256SUM=/usr/bin/sha256sum
+TAR=/usr/bin/tar
+LN=/bin/ln
+CHMOD=/bin/chmod
+READLINK=/usr/bin/readlink
+IDCMD=/usr/bin/id
+GETCONF=/usr/bin/getconf
+LOGINCTL=/usr/bin/loginctl
 # --- end external tools ---
 
 SYSTEM=0
@@ -82,6 +91,15 @@ Updating an existing install:
     reopen it after the update.
   * Re-running with the same version only re-checks and re-runs setup.
 
+Linux (headless; Ubuntu 22.04+/Debian 12+, x86_64 or aarch64, run as your normal user):
+  Downloads ojak-<version>-linux-<arch>.tar.gz (aam + aam-service, no desktop app), checks it
+  against SHA256SUMS, unpacks it into ~/.local/lib/ojak/<version>/, links ~/.local/bin/aam and
+  ~/.local/bin/aam-service to it, and runs `aam setup`, which registers the systemd --user unit
+  aam-service.service. It never runs sudo or `loginctl enable-linger`; if lingering is off it
+  prints the command. --system and --clear-quarantine are macOS-only.
+  OJAK_LOCAL_TARBALL=/path/ojak-<version>-linux-<arch>.tar.gz installs that local file instead
+  of downloading (a SHA256SUMS file next to it is checked when present).
+
 After installing, the installer runs `aam setup` (or the explicit --skip-* steps) and
 then `aam setup --check`. It reports success only when `ready` is true and
 `serviceVersionMismatch` is false. With --with-omp, the omp broker, bridge and observer
@@ -142,8 +160,693 @@ if [ "$SKIP_SERVICE" -eq 1 ] || [ "$SKIP_INTEGRATION" -eq 1 ] || [ "$SKIP_SHELL"
   SKIPPING=1
 fi
 
+# --- Linux (headless, glibc 2.35+: Ubuntu 22.04+ / Debian 12+, x86_64 and aarch64) ---
+# The release tarball ojak-<version>-linux-<arch>.tar.gz holds only `aam` and `aam-service`. It is unpacked
+# into ~/.local/lib/ojak/<version>/ and linked from ~/.local/bin. `aam setup` registers the systemd --user
+# unit. OJAK_LOCAL_TARBALL=/path/ojak-<version>-linux-<arch>.tar.gz installs a local file without any network.
+lx_json_top() {
+  # aam prints pretty JSON (2-space indent). $1 file, $2 top-level key: print its scalar value without quotes.
+  awk -v k="\"$2\"" 'index($0, "  " k ": ") == 1 { v = substr($0, length(k) + 5); sub(/,[[:space:]]*$/, "", v); gsub(/^"|"$/, "", v); print v; exit }' "$1"
+}
+
+lx_json_section() {
+  # $1 file, $2 object key, $3 inner key (4-space indent).
+  awk -v sec="  \"$2\": {" -v key="    \"$3\": " '
+    $0 == sec { on = 1; next }
+    on && /^  }/ { exit }
+    on && index($0, key) == 1 { v = substr($0, length(key) + 1); sub(/,[[:space:]]*$/, "", v); gsub(/^"|"$/, "", v); print v; exit }
+  ' "$1"
+}
+
+lx_tools() {
+  # tab-separated: tool account connected verified(true|false|unchecked)
+  awk '
+    function val(line, key,    v) { v = line; sub(/^[[:space:]]*"[^"]*":[[:space:]]*/, "", v); sub(/,[[:space:]]*$/, "", v); gsub(/^"|"$/, "", v); return v }
+    /^  "tools": \[\],?[[:space:]]*$/ { next }
+    /^  "tools": \[/ { on = 1; next }
+    on && /^  \]/ { on = 0 }
+    on && /^    \{/ { tool = ""; account = ""; connected = ""; verified = "unchecked" }
+    on && /^      "tool": / { tool = val($0) }
+    on && /^      "account": / { account = val($0) }
+    on && /^      "connected": / { connected = val($0) }
+    on && /^      "verified": / { v = val($0); if (v == "true" || v == "false") verified = v }
+    on && /^    \}/ { printf "%s\t%s\t%s\t%s\n", tool, account, connected, verified }
+  ' "$1"
+}
+
+lx_notices() {
+  # tab-separated: code message
+  awk '
+    function val(line, v) { v = line; sub(/^[[:space:]]*"[^"]*":[[:space:]]*/, "", v); sub(/,[[:space:]]*$/, "", v); gsub(/^"|"$/, "", v); return v }
+    /^  "notices": \[\],?[[:space:]]*$/ { next }
+    /^  "notices": \[/ { on = 1; next }
+    on && /^  \]/ { on = 0 }
+    on && /^    \{/ { code = ""; message = "" }
+    on && /^      "code": / { code = val($0) }
+    on && /^      "message": / { message = val($0) }
+    on && /^    \}/ { printf "%s\t%s\n", code, message }
+  ' "$1"
+}
+
+lx_cleanup() {
+  if [ -n "$workdir" ] && [ -d "$workdir" ]; then
+    /bin/rm -rf "$workdir"
+  fi
+  if [ -n "$install_lock" ]; then
+    /bin/rmdir "$install_lock" 2>/dev/null || true
+  fi
+  if [ -n "$staging" ] && [ -d "$staging" ]; then
+    /bin/rm -rf "$staging"
+  fi
+}
+
+lx_link() {
+  # Atomic replace of a symlink: build it beside the target, then rename over it.
+  lx_target=$1
+  lx_name=$2
+  "$LN" -s "$lx_target" "$lx_bin/.$lx_name.new.$$" && /bin/mv -f "$lx_bin/.$lx_name.new.$$" "$lx_bin/$lx_name"
+}
+
+lx_probe_sessions() {
+  probe_state=none
+  probe_note=""
+  [ -n "$old_aam" ] || return 0
+  probe_out="$workdir/probe.json"
+  probe_err="$workdir/probe.err"
+  if "$old_aam" status --json >"$probe_out" 2>"$probe_err"; then
+    if ! grep -q '^  "sessions": ' "$probe_out"; then
+      probe_state=uncertain
+      probe_note="The service answered but its session list could not be read."
+      return 0
+    fi
+    probe_busy=$(awk '
+      /^  "sessions": \[\],?[[:space:]]*$/ { exit }
+      /^  "sessions": \[/ { on = 1; next }
+      on && /^  \]/ { exit }
+      on && /"state": "(PREPARED|STARTING|ACTIVE|SUSPECT|ORPHANED)"/ { n++ }
+      END { print n + 0 }
+    ' "$probe_out")
+    if [ "$probe_busy" -gt 0 ]; then
+      probe_state=busy
+      probe_note="$probe_busy managed session(s) are active or not confirmed finished."
+    else
+      probe_state=idle
+    fi
+  elif grep -q 'DAEMON_UNAVAILABLE' "$probe_err"; then
+    probe_state=none
+  else
+    probe_state=uncertain
+    probe_note="The service did not answer cleanly, so active sessions cannot be ruled out."
+  fi
+}
+
+lx_refuse_busy() {
+  die 3 "Not replacing Ojak: $probe_note" \
+    "End those Claude Code/Codex/omp sessions yourself (nothing was force-quit), then re-run install.sh. Nothing was changed." \
+    "OJAK_INSTALL_RESULT=refused-busy"
+}
+
+lx_asset_url() {
+  # $1 asset name in $api: print its browser_download_url. Works when GitHub splits name and URL over lines.
+  awk -v want="$1" '
+    function field(line, key,    rest) {
+      rest = line
+      key = "\"" key "\""
+      if (index(rest, key) == 0) return ""
+      rest = substr(rest, index(rest, key))
+      if (sub(/^"[^"]+"[[:space:]]*:[[:space:]]*"/, "", rest) != 1) return ""
+      sub(/".*/, "", rest)
+      return rest
+    }
+    function consider(line,    n, u) {
+      n = field(line, "name")
+      if (n != "") name = n
+      u = field(line, "browser_download_url")
+      if (u == "" || name == "") return
+      if (name == want && found == "") found = u
+      name = ""
+    }
+    {
+      line = $0
+      gsub(/"name"/, "\n\"name\"", line)
+      gsub(/"browser_download_url"/, "\n\"browser_download_url\"", line)
+      count = split(line, parts, "\n")
+      for (i = 1; i <= count; i++) consider(parts[i])
+    }
+    END { if (found != "") print found }
+  ' "$api"
+}
+
+lx_sha256() {
+  "$SHA256SUM" "$1" | awk '{ print $1 }'
+}
+
+linux_main() {
+  if [ "$SYSTEM" -eq 1 ] || [ "$CLEAR_QUARANTINE" -eq 1 ]; then
+    die 2 "--system and --clear-quarantine are macOS options. On Linux Ojak installs per user under ~/.local."
+  fi
+  if [ "$("$IDCMD" -u)" = "0" ]; then
+    die 1 "Run install.sh as your normal user, not root: Ojak installs under ~/.local and runs as a systemd --user service. Nothing was installed."
+  fi
+  lx_machine=$("$UNAME" -m)
+  case "$lx_machine" in
+    x86_64) lx_arch=x86_64 ;;
+    aarch64) lx_arch=aarch64 ;;
+    *) die 1 "Ojak for Linux supports x86_64 and aarch64 (this machine reports '$lx_machine'). Nothing was installed." ;;
+  esac
+  if [ -x "$GETCONF" ]; then
+    lx_glibc=$("$GETCONF" GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }' || true)
+    case "$lx_glibc" in
+      [0-9]*.[0-9]*)
+        if version_lt_mm "$lx_glibc" 2.35; then
+          die 1 "Ojak for Linux needs glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+); this system has glibc ${lx_glibc}. Nothing was installed."
+        fi
+        ;;
+      *) die 1 "Ojak for Linux needs glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+). This system does not report glibc (musl/Alpine is not supported). Nothing was installed." ;;
+    esac
+  fi
+
+  lx_lib="$HOME/.local/lib/ojak"
+  lx_bin="$HOME/.local/bin"
+  lx_aam_home=${AAM_HOME:-"${XDG_DATA_HOME:-$HOME/.local/share}/AI Account Manager"}
+  old_aam=""
+  if [ -x "$lx_bin/aam" ]; then
+    old_aam="$lx_bin/aam"
+  fi
+  # Only links this installer made are replaced. A real file or a link into some other tree belongs to the user.
+  for lx_name in aam aam-service; do
+    if [ -e "$lx_bin/$lx_name" ] || [ -L "$lx_bin/$lx_name" ]; then
+      lx_pointed=$("$READLINK" "$lx_bin/$lx_name" 2>/dev/null || true)
+      case "$lx_pointed" in
+        "$lx_lib"/*) ;;
+        *) die 1 "$lx_bin/$lx_name already exists and is not an Ojak install link (it does not point into $lx_lib). Move it away or remove it, then re-run. Nothing was changed." ;;
+      esac
+    fi
+  done
+
+  if [ "$UNINSTALL" -eq 1 ]; then
+    if [ -z "$old_aam" ]; then
+      echo "No Ojak was found at $lx_bin/aam." >&2
+      exit 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+      "$old_aam" deactivate --dry-run
+      echo "Dry run: would then remove $lx_bin/aam, $lx_bin/aam-service and $lx_lib. Nothing was changed."
+      echo "OJAK_INSTALL_RESULT=dry-run"
+      exit 0
+    fi
+    "$old_aam" deactivate
+    for lx_name in aam aam-service; do
+      lx_pointed=$("$READLINK" "$lx_bin/$lx_name" 2>/dev/null || true)
+      case "$lx_pointed" in
+        "$lx_lib"/*) /bin/rm -f "$lx_bin/$lx_name"; echo "Removed $lx_bin/$lx_name" ;;
+        '') ;;
+        *) echo "Left $lx_bin/$lx_name in place (it does not point into $lx_lib)." >&2 ;;
+      esac
+    done
+    /bin/rm -rf "$lx_lib"
+    echo "Removed $lx_lib"
+    echo "Ojak is deactivated. Accounts, profiles, and logs under ${lx_aam_home} were kept."
+    exit 0
+  fi
+
+  workdir=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/ojak-install.XXXXXX")
+  trap lx_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  lx_local=${OJAK_LOCAL_TARBALL:-}
+  release_hint=""
+  release_prefix=""
+  sums_url=""
+  tarball_url=""
+  if [ -n "$lx_local" ]; then
+    [ -f "$lx_local" ] || die 1 "OJAK_LOCAL_TARBALL is not a file: $lx_local"
+    tarball_name=$(basename "$lx_local")
+    release_version=$(printf '%s\n' "$tarball_name" | sed -n "s/^ojak-\\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\)-linux-${lx_arch}\\.tar\\.gz\$/\\1/p")
+    [ -n "$release_version" ] || die 1 "OJAK_LOCAL_TARBALL must be named ojak-X.Y.Z-linux-${lx_arch}.tar.gz for this machine (got $tarball_name)."
+    if [ -n "$REQ_VERSION" ] && [ "$REQ_VERSION" != "$release_version" ]; then
+      die 1 "Asked for ${REQ_VERSION} but OJAK_LOCAL_TARBALL is ${release_version}. Nothing was installed."
+    fi
+    tag="v${release_version}"
+    tarball="$lx_local"
+  else
+    api="$workdir/release.json"
+    if [ -n "$REQ_VERSION" ]; then
+      api_url="https://api.github.com/repos/${OJAK_REPO}/releases/tags/v${REQ_VERSION}"
+      release_hint="https://github.com/${OJAK_REPO}/releases/tag/v${REQ_VERSION}"
+    else
+      api_url="https://api.github.com/repos/${OJAK_REPO}/releases/latest"
+      release_hint="https://github.com/${OJAK_REPO}/releases/latest"
+    fi
+    if ! "$CURL" -fsSL --proto '=https' --tlsv1.2 -A "ojak-install" -H "Accept: application/vnd.github+json" "$api_url" -o "$api"; then
+      echo "Could not read the GitHub release (${REQ_VERSION:-latest}) for ${OJAK_REPO}." >&2
+      echo "If no such public release exists, there is nothing to install (source builds are not supported by this installer). Otherwise open ${release_hint} and retry. Nothing was installed." >&2
+      exit 1
+    fi
+    tag=$(awk '
+      {
+        if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          t = substr($0, RSTART, RLENGTH)
+          sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", t)
+          sub(/"$/, "", t)
+          print t
+          exit
+        }
+      }
+    ' "$api")
+    case "$tag" in
+      v[0-9]*.[0-9]*.[0-9]*) ;;
+      *) die 1 "The release has no usable version tag (got '${tag}'). Nothing was installed." ;;
+    esac
+    release_version=${tag#v}
+    if ! printf '%s\n' "$release_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+      die 1 "Refusing release tag '${tag}': only plain X.Y.Z releases are installed. Nothing was installed."
+    fi
+    if [ -n "$REQ_VERSION" ] && [ "$release_version" != "$REQ_VERSION" ]; then
+      die 1 "Asked for ${REQ_VERSION} but GitHub returned ${release_version}. Nothing was installed."
+    fi
+    if grep -Eq '"(draft|prerelease)"[[:space:]]*:[[:space:]]*true' "$api"; then
+      die 1 "Release ${tag} is a draft or pre-release. Only published stable releases are installed. Nothing was installed."
+    fi
+    tarball_name="ojak-${release_version}-linux-${lx_arch}.tar.gz"
+    tarball_url=$(lx_asset_url "$tarball_name")
+    sums_url=$(lx_asset_url SHA256SUMS)
+    if [ -z "$tarball_url" ] || [ -z "$sums_url" ]; then
+      echo "Release ${tag} is missing ${tarball_name} or SHA256SUMS." >&2
+      echo "Open ${release_hint} and confirm both files are attached. Nothing was installed." >&2
+      exit 1
+    fi
+    release_prefix="https://github.com/${OJAK_REPO}/releases/download/${tag}/"
+    case "$tarball_url" in
+      "${release_prefix}${tarball_name}") ;;
+      *) die 1 "Refusing a tarball URL that is not an ${OJAK_REPO} ${tag} release asset. Expected ${release_prefix}${tarball_name}. Nothing was installed." ;;
+    esac
+    case "$sums_url" in
+      "${release_prefix}SHA256SUMS") ;;
+      *) die 1 "Refusing a SHA256SUMS URL that is not an ${OJAK_REPO} ${tag} release asset. Expected ${release_prefix}SHA256SUMS. Nothing was installed." ;;
+    esac
+    tarball="$workdir/$tarball_name"
+  fi
+
+  lx_dest="$lx_lib/$release_version"
+  installed_version=""
+  if [ -n "$old_aam" ]; then
+    installed_version=$("$old_aam" --version 2>/dev/null | awk '{ print $2 }' || true)
+  fi
+  mode=new
+  if [ -n "$old_aam" ]; then
+    mode=update
+    if [ -z "$installed_version" ]; then
+      mode=replace
+    elif [ "$installed_version" = "$release_version" ]; then
+      mode=same
+    elif version_lt "$release_version" "$installed_version"; then
+      die 1 "Ojak $installed_version is installed and $release_version is older. Downgrades are not done automatically because the local database may not open in an older version." \
+        "Pick a newer --version, or run install.sh --uninstall first. Nothing was changed."
+    fi
+  fi
+  if [ "$mode" != "new" ] && [ "$mode" != "same" ]; then
+    lx_probe_sessions
+    if { [ "$probe_state" = "busy" ] || [ "$probe_state" = "uncertain" ]; } && [ "$DRY_RUN" -eq 0 ]; then
+      lx_refuse_busy
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "Ojak install plan (dry run, nothing was changed):"
+    if [ -n "$lx_local" ]; then
+      echo "  tarball:       ${lx_local} (local file, no download)"
+    else
+      echo "  release:       ${tag} (resolved once from ${release_hint##*/})"
+      echo "  asset:         ${tarball_name} + SHA256SUMS (${release_prefix})"
+    fi
+    echo "  destination:   ${lx_dest} (links: ${lx_bin}/aam, ${lx_bin}/aam-service)"
+    case "$mode" in
+      new) echo "  existing:      none (new install)" ;;
+      same) echo "  existing:      ${installed_version} (same version: no replacement, setup is re-run and verified)" ;;
+      *) echo "  existing:      ${installed_version:-unknown version} (replaced after the new files verify; the previous version stays until the new service is up)" ;;
+    esac
+    if [ "$mode" = "update" ] || [ "$mode" = "replace" ]; then
+      case "$probe_state" in
+        busy|uncertain) echo "  sessions:      BLOCKED - $probe_note A real run would stop with exit 3." ;;
+        idle) echo "  sessions:      none active (service: aam service stop -> replace -> aam setup)" ;;
+        *) echo "  sessions:      service not running" ;;
+      esac
+    fi
+    if [ "$SKIPPING" -eq 1 ]; then
+      echo "  setup:         explicit steps only; NOT verified ready"
+    elif [ "$WITH_OMP" -eq 1 ]; then
+      echo "  setup:         aam setup --with-omp (registers the systemd --user unit), then aam setup --check"
+    else
+      echo "  setup:         aam setup (registers the systemd --user unit), then aam setup --check (omp not connected)"
+    fi
+    echo "  not done:      no source build, no Claude Code/Codex/omp install, no sudo, no loginctl enable-linger"
+    echo "OJAK_INSTALL_RESULT=dry-run"
+    exit 0
+  fi
+
+  /bin/mkdir -p "$lx_lib" "$lx_bin" || die 1 "Could not create $lx_lib and $lx_bin."
+  if ! /bin/mkdir "$lx_lib/.install-lock" 2>/dev/null; then
+    die 3 "Another installation or an interrupted run owns $lx_lib/.install-lock. Confirm that installer has ended before removing it." "OJAK_INSTALL_RESULT=refused-uncertain"
+  fi
+  install_lock="$lx_lib/.install-lock"
+  staging="$lx_dest.installing"
+  /bin/rm -rf "$staging"
+
+  lx_new=0
+  if [ "$mode" = "same" ] && [ -x "$lx_dest/aam" ] && [ "$("$lx_dest/aam" --version 2>/dev/null | awk '{ print $2 }')" = "$release_version" ] \
+    && [ "$("$READLINK" "$lx_bin/aam" 2>/dev/null || true)" = "$lx_dest/aam" ]; then
+    echo "Ojak ${release_version} is already installed in ${lx_dest} and verifies. Skipping the download."
+  else
+    if [ "$mode" = "same" ]; then
+      echo "Ojak ${release_version} is installed but does not verify; replacing it from the release."
+    fi
+    if [ -z "$lx_local" ]; then
+      if ! "$CURL" -fsSL --proto '=https' --tlsv1.2 -A "ojak-install" -L "$sums_url" -o "$workdir/SHA256SUMS"; then
+        die 1 "Could not download SHA256SUMS. Check ${release_hint} and retry. Nothing was installed."
+      fi
+      if ! "$CURL" -fsSL --proto '=https' --tlsv1.2 -A "ojak-install" -L "$tarball_url" -o "$tarball"; then
+        die 1 "Could not download ${tarball_name}. Check ${release_hint} and retry. Nothing was installed."
+      fi
+      lx_sums="$workdir/SHA256SUMS"
+    else
+      lx_sums="$(dirname "$lx_local")/SHA256SUMS"
+    fi
+    # SHA256SUMS is the integrity check install.sh can do everywhere. The release also publishes <tarball>.sig
+    # (minisign, the updater key) for manual verification; stock Linux has no minisign, so it is not checked here.
+    if [ -f "$lx_sums" ]; then
+      expected=$(awk -v name="$tarball_name" '$2 == name { print $1; exit }' "$lx_sums")
+      actual=$(lx_sha256 "$tarball")
+      if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+        die 1 "SHA256SUMS has no valid SHA-256 line for ${tarball_name}. The release is incomplete. Nothing was installed."
+      fi
+      if ! printf '%s\n' "$actual" | grep -Eq '^[0-9a-f]{64}$' || [ "$expected" != "$actual" ]; then
+        die 1 "SHA256 mismatch for ${tarball_name}. The download was not installed." "Expected: ${expected}" "Actual:   ${actual}"
+      fi
+    else
+      echo "No SHA256SUMS next to the local tarball: checksum not verified." >&2
+    fi
+
+    lx_names=$("$TAR" -tzf "$tarball") || die 1 "${tarball_name} is not a readable tar.gz. Nothing was installed."
+    lx_top="ojak-${release_version}-linux-${lx_arch}"
+    for lx_entry in $lx_names; do
+      case "$lx_entry" in
+        "$lx_top"|"$lx_top"/|"$lx_top/aam"|"$lx_top/aam-service") ;;
+        *) die 1 "Unexpected entry '$lx_entry' in ${tarball_name} (expected only ${lx_top}/aam and ${lx_top}/aam-service). Nothing was installed." ;;
+      esac
+    done
+    /bin/mkdir -p "$staging"
+    "$TAR" -xzf "$tarball" -C "$staging" --strip-components=1 || die 1 "Could not unpack ${tarball_name}. Nothing was installed."
+    "$CHMOD" 755 "$staging/aam" "$staging/aam-service" 2>/dev/null || true
+    if [ ! -x "$staging/aam" ] || [ ! -x "$staging/aam-service" ]; then
+      die 1 "The tarball is missing aam or aam-service. Nothing was installed."
+    fi
+    lx_run=$("$staging/aam" --version 2>/dev/null | awk '{ print $2 }' || true)
+    if [ "$lx_run" != "$release_version" ]; then
+      die 1 "The unpacked aam did not run or reported version '${lx_run}' (expected ${release_version}). Nothing was installed."
+    fi
+    lx_svc=$("$staging/aam-service" --version 2>/dev/null | awk '{ print $2 }' || true)
+    if [ "$lx_svc" != "$release_version" ]; then
+      die 1 "The unpacked aam-service did not run or reported version '${lx_svc}' (expected ${release_version}). Nothing was installed."
+    fi
+    lx_new=1
+  fi
+
+  # --- stop the old service with the guarded CLI, then switch the links ---
+  stopped=0
+  lx_prev_aam=$("$READLINK" "$lx_bin/aam" 2>/dev/null || true)
+  lx_prev_svc=$("$READLINK" "$lx_bin/aam-service" 2>/dev/null || true)
+  if [ "$lx_new" -eq 1 ]; then
+    if [ -n "$old_aam" ] && [ "$SKIP_SERVICE" -eq 0 ]; then
+      lx_probe_sessions
+      if [ "$probe_state" = "busy" ] || [ "$probe_state" = "uncertain" ]; then
+        lx_refuse_busy
+      fi
+      if [ "$probe_state" = "idle" ]; then
+        stop_out="$workdir/stop.out"
+        if "$old_aam" service stop >"$stop_out" 2>&1; then
+          stopped=1
+        else
+          cat "$stop_out" >&2
+          if grep -q 'SESSION_BUSY' "$stop_out"; then
+            probe_note="A managed session is active or not confirmed finished."
+            lx_refuse_busy
+          fi
+          die 3 "The service could not be stopped safely, so Ojak was not replaced (nothing changed)." \
+            "Check: \"$old_aam\" service status. If the service is stopped, start it with: \"$old_aam\" service install, then re-run install.sh." \
+            "OJAK_INSTALL_RESULT=refused-uncertain"
+        fi
+      fi
+    elif [ -n "$old_aam" ] && [ "$SKIP_SERVICE" -eq 1 ]; then
+      die 3 "Replacing an existing install requires the guarded service stop. Remove --skip-service, or leave Ojak unchanged." "OJAK_INSTALL_RESULT=refused-uncertain"
+    fi
+    trap '' INT TERM HUP
+    if [ -d "$lx_dest" ]; then
+      /bin/rm -rf "$lx_dest.previous"
+      /bin/mv "$lx_dest" "$lx_dest.previous"
+    fi
+    /bin/mv "$staging" "$lx_dest" || die 1 "Could not move the new files into place. The installed Ojak was not touched."
+  fi
+  lx_rollback() {
+    # $1 reason. Put the previous links and service back.
+    echo "Replacement failed: $1" >&2
+    if [ -d "$lx_dest.previous" ]; then
+      /bin/rm -rf "$lx_dest"
+      /bin/mv "$lx_dest.previous" "$lx_dest"
+    elif [ "$lx_new" -eq 1 ]; then
+      /bin/rm -rf "$lx_dest"
+    fi
+    if [ -n "$lx_prev_aam" ]; then lx_link "$lx_prev_aam" aam || true; fi
+    if [ -n "$lx_prev_svc" ]; then lx_link "$lx_prev_svc" aam-service || true; fi
+    if [ "$stopped" -eq 1 ]; then
+      if "$lx_bin/aam" service install >/dev/null 2>&1; then
+        echo "Restarted the previous service; new assignments are open again." >&2
+      else
+        trap - INT TERM HUP
+        die 6 "The service is STOPPED and new assignments stay blocked. Start it with: \"$lx_bin/aam\" service install" "OJAK_INSTALL_RESULT=rollback-failed"
+      fi
+    fi
+    trap - INT TERM HUP
+    die 1 "The previous state was kept. Nothing new is installed." "OJAK_INSTALL_RESULT=rolled-back"
+  }
+  if ! lx_link "$lx_dest/aam" aam || ! lx_link "$lx_dest/aam-service" aam-service; then
+    lx_rollback "could not link aam and aam-service into $lx_bin"
+  fi
+  trap - INT TERM HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  aam="$lx_bin/aam"
+  echo "Ojak ${release_version} is installed in ${lx_dest} (${mode}); ${lx_bin}/aam and ${lx_bin}/aam-service point to it."
+
+  # --- setup ---
+  results_dir="$workdir/results"
+  /bin/mkdir -p "$results_dir"
+  setup_error=""
+  run_aam() {
+    if ! "$aam" "$@"; then
+      echo "aam $* failed. Re-run after fixing the cause: \"$aam\" $*" >&2
+      return 1
+    fi
+  }
+  if [ "$SKIPPING" -eq 1 ]; then
+    if [ "$SKIP_SERVICE" -eq 0 ]; then
+      run_aam service install || setup_error="aam service install failed"
+    fi
+    if [ -z "$setup_error" ] && [ "$SKIP_INTEGRATION" -eq 0 ]; then
+      run_aam integration install || setup_error="aam integration install failed"
+    fi
+    if [ -z "$setup_error" ] && [ "$SKIP_SHELL" -eq 0 ]; then
+      run_aam shell install || setup_error="aam shell install failed"
+    fi
+  else
+    if [ "$WITH_OMP" -eq 1 ]; then
+      setup_args="setup --with-omp"
+    else
+      setup_args="setup"
+    fi
+    # shellcheck disable=SC2086
+    if ! "$aam" $setup_args >"$results_dir/setup.json" 2>"$results_dir/setup.err"; then
+      cat "$results_dir/setup.err" >&2
+      setup_error="aam $setup_args failed"
+    fi
+  fi
+  if [ -n "$setup_error" ] && [ "$stopped" -eq 1 ] && [ "$lx_new" -eq 1 ]; then
+    lx_rollback "$setup_error"
+  fi
+
+  # --- verify ---
+  problems=""
+  add_problem() {
+    problems="${problems}
+  - $1"
+  }
+  if [ -n "$setup_error" ]; then
+    add_problem "$setup_error (installed files are in place; setup did not finish)."
+  fi
+  check_json="$results_dir/check.json"
+  ready_value=""
+  mismatch_value=""
+  if "$aam" setup --check >"$check_json" 2>"$results_dir/check.err"; then
+    ready_value=$(lx_json_top "$check_json" ready)
+    mismatch_value=$(lx_json_top "$check_json" serviceVersionMismatch)
+    case "$ready_value" in
+      true|false) ;;
+      *) ready_value=""; add_problem "aam setup --check did not return a readable ready flag, so readiness could not be verified." ;;
+    esac
+  else
+    cat "$results_dir/check.err" >&2
+    add_problem "aam setup --check failed, so readiness could not be verified."
+  fi
+
+  tools_summary=""
+  accounts_found=0
+  notices_summary=""
+  if [ -n "$ready_value" ]; then
+    if [ "$ready_value" != "true" ]; then
+      add_problem "setup --check reported ready=${ready_value}."
+    fi
+    if [ "$mismatch_value" != "false" ]; then
+      add_problem "serviceVersionMismatch is '${mismatch_value:-missing}': the running service is not ${release_version}. When no managed session is active run: \"$aam\" service restart"
+    fi
+    lx_tools "$check_json" >"$results_dir/tools.tsv"
+    lx_tab=$(printf '\t')
+    while IFS="$lx_tab" read -r t_name t_account t_connected t_verified; do
+      [ -n "$t_name" ] || continue
+      tools_summary="${tools_summary}
+    ${t_name}: account=${t_account} connected=${t_connected} command-verified=${t_verified}"
+      [ "$t_account" = "true" ] && accounts_found=1
+      if [ "$t_account" = "true" ] && { [ "$t_connected" != "true" ] || [ "$t_verified" != "true" ]; }; then
+        add_problem "A configured CLI account did not pass connection and command verification."
+      fi
+    done <"$results_dir/tools.tsv"
+    lx_notices "$check_json" >"$results_dir/notices.tsv"
+    while IFS="$lx_tab" read -r n_code n_msg; do
+      [ -n "$n_code" ] || continue
+      case "$n_code" in
+        service-missing|service-version-mismatch|missing-shim|command-mismatch|shell-error|shell-timeout|unsupported-shell|path-shadow)
+          add_problem "notice ${n_code}: ${n_msg}" ;;
+        *) notices_summary="${notices_summary}
+    ${n_code}: ${n_msg}" ;;
+      esac
+    done <"$results_dir/notices.tsv"
+  fi
+
+  omp_failed=0
+  omp_summary="not requested"
+  omp_present=""
+  grep -q '^  "omp": {' "$check_json" 2>/dev/null && omp_present=1
+  if [ "$WITH_OMP" -eq 1 ]; then
+    omp_summary=""
+    if [ -z "$omp_present" ]; then
+      omp_failed=1
+      omp_summary="no omp result was reported (omp is not detected on this machine; Ojak does not install omp, so install and sign in to omp first, then re-run with --with-omp)"
+    else
+      ob=$(lx_json_section "$check_json" omp broker)
+      og=$(lx_json_section "$check_json" omp bridge)
+      oo=$(lx_json_section "$check_json" omp observer)
+      oe=$(lx_json_section "$check_json" omp error)
+      omp_summary="broker=${ob} bridge=${og} observer=${oo}"
+      if [ "$ob" != "true" ] || [ "$og" != "true" ] || [ "$oo" != "true" ]; then
+        omp_failed=1
+      fi
+      if [ -n "$oe" ] && [ "$oe" != "null" ]; then
+        omp_failed=1
+        omp_summary="${omp_summary} error=${oe}"
+      fi
+    fi
+  elif [ -n "$omp_present" ]; then
+    omp_summary="detected on this machine but NOT connected (not requested; re-run with --with-omp to opt in)"
+  fi
+
+  echo
+  echo "Ojak ${release_version} in ${lx_dest}"
+  if [ -n "$tools_summary" ]; then
+    echo "  tools:${tools_summary}"
+  fi
+  echo "  ready=${ready_value:-unknown} serviceVersionMismatch=${mismatch_value:-unknown}"
+  echo "  omp: ${omp_summary}"
+  if [ -n "$notices_summary" ]; then
+    echo "  other notices:${notices_summary}"
+  fi
+
+  # Keep the user's service alive across logout/reboot only when they opted in: print advice, never run it.
+  lx_user=$("$IDCMD" -un)
+  lx_linger=$("$LOGINCTL" show-user "$lx_user" -p Linger 2>/dev/null || true)
+  if [ "$lx_linger" != "Linger=yes" ]; then
+    echo
+    echo "systemd --user stops your services when you log out unless lingering is on. To keep the Ojak service running after logout, run once:"
+    echo "  loginctl enable-linger ${lx_user}"
+    echo "(install.sh does not run this for you.)"
+  fi
+  case ":$PATH:" in
+    *":$lx_bin:"*) ;;
+    *) echo; echo "${lx_bin} is not on your PATH. Add it (for example in ~/.profile) or run: ${lx_bin}/aam --help" ;;
+  esac
+  if [ "$accounts_found" -eq 0 ] && [ "$SKIPPING" -eq 0 ] && [ -n "$ready_value" ]; then
+    echo
+    echo "No local Claude Code/Codex account was found. On a Linux server, use a hub's accounts instead: aam hub join <hub> (see aam hub --help)."
+  fi
+
+  # Remove versions that are neither current nor the one just replaced.
+  if [ -z "$problems" ] && [ "$omp_failed" -eq 0 ]; then
+    for lx_old in "$lx_lib"/*; do
+      [ -d "$lx_old" ] || continue
+      [ "$lx_old" = "$lx_dest" ] && continue
+      /bin/rm -rf "$lx_old"
+    done
+  fi
+
+  if [ "$SKIPPING" -eq 1 ] && [ -z "$setup_error" ]; then
+    echo
+    echo "Installed. Setup was NOT fully run because you passed --skip-* options, so readiness is not verified."
+    echo "OJAK_INSTALL_RESULT=installed-setup-skipped"
+    exit 0
+  fi
+  if [ -n "$problems" ]; then
+    echo
+    echo "Installed, setup incomplete. Ojak files are in place but this is NOT ready:${problems}"
+    echo "Re-running install.sh is safe once the cause is fixed. Existing logins and settings were not changed."
+    echo "OJAK_INSTALL_RESULT=installed-not-ready"
+    exit 4
+  fi
+  if [ "$omp_failed" -eq 1 ]; then
+    echo
+    echo "Installed and ready, but the requested omp connection is NOT complete: ${omp_summary}"
+    echo "Check with: \"$aam\" omp-broker status; \"$aam\" omp-bridge status; \"$aam\" omp-observer status"
+    echo "OJAK_INSTALL_RESULT=installed-omp-failed"
+    exit 5
+  fi
+  cat <<EOT
+
+Ojak is installed and verified (ready=true, no service version mismatch).
+Ojak is an unofficial multi-account usage view and per-account CLI launcher.
+It is not affiliated with Anthropic, OpenAI, Google, or xAI.
+Use only your own accounts. Do not share accounts.
+OJAK_INSTALL_RESULT=ready
+EOT
+  exit 0
+}
+
+version_lt_mm() {
+  # major.minor only (glibc versions)
+  _a_major=${1%%.*}; _a_minor=${1#*.}
+  _b_major=${2%%.*}; _b_minor=${2#*.}
+  [ "$_a_major" -lt "$_b_major" ] || { [ "$_a_major" -eq "$_b_major" ] && [ "$_a_minor" -lt "$_b_minor" ]; }
+}
+
+version_lt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | /usr/bin/sort -t. -k1,1n -k2,2n -k3,3n | sed -n 1p)" = "$1" ]
+}
+
+case "$("$UNAME" -s)" in
+  Linux) linux_main ;;
+esac
+# --- end Linux ---
+
 if [ "$("$UNAME" -s)" != "Darwin" ]; then
-  die 1 "Ojak installs on macOS only."
+  die 1 "Ojak installs on macOS and Linux only."
 fi
 arch=$("$UNAME" -m)
 if [ "$arch" != "arm64" ]; then

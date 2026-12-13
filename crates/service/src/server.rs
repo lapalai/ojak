@@ -102,10 +102,10 @@ impl Drop for ConnectionSlot {
 }
 
 pub fn run(paths: Paths) -> Result<(), ApiError> {
-    if !cfg!(any(target_os = "macos", windows)) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Err(ApiError::new(
             "PLATFORM_UNSUPPORTED",
-            "이 서비스 배포는 macOS와 Windows만 지원합니다.",
+            "이 서비스 배포는 macOS·Linux·Windows만 지원합니다.",
         ));
     }
     private_directory(&paths.home)?;
@@ -116,10 +116,12 @@ pub fn run(paths: Paths) -> Result<(), ApiError> {
             ApiError::new("UNSAFE_SERVICE_PATH", "로컬 socket 상위 경로가 없습니다.")
         })?;
         private_directory(socket_parent)?;
-        if paths.socket.as_os_str().len() >= 104 {
+        // sockaddr_un.sun_path: macOS 104바이트, Linux 108바이트(끝의 NUL 포함).
+        let limit = if cfg!(target_os = "linux") { 108 } else { 104 };
+        if paths.socket.as_os_str().len() >= limit {
             return Err(ApiError::new(
                 "SOCKET_PATH_TOO_LONG",
-                "로컬 socket 경로가 macOS 제한을 초과합니다.",
+                "로컬 socket 경로가 운영체제 제한을 초과합니다. AAM_HOME을 짧은 경로로 지정해 주세요.",
             ));
         }
     }

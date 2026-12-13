@@ -66,11 +66,44 @@ fn read_config(path: &Path) -> Result<Option<ConfigFile>, ApiError> {
     }))
 }
 
+/// 앱이 PATH 블록을 넣는 셸 시작 파일. macOS는 zsh(`.zshrc`)다.
+/// Linux는 로그인 셸이 zsh면 `.zshrc`다. bash(기본)는 `.bashrc`가 아니라 **로그인 파일**(`.bash_profile` → `.bash_login` → `.profile` 중
+/// bash가 실제로 읽는 첫 파일, 없으면 `.profile`)이다. Ubuntu·Debian의 기본 `.profile`은 `.bashrc`를 먼저 읽은 뒤 `~/.local/bin`을
+/// PATH 맨 앞에 붙이므로, `.bashrc`에 넣으면 공식 CLI가 shim을 가린다. 로그인 파일 끝에 넣으면 shim이 맨 앞에 남는다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Rc {
+    Zsh,
+    Bash,
+}
+
+fn rc_kind() -> Rc {
+    #[cfg(target_os = "linux")]
+    if !std::env::var("SHELL").is_ok_and(|shell| shell.ends_with("/zsh")) {
+        return Rc::Bash;
+    }
+    Rc::Zsh
+}
+
+/// 블록을 넣을 파일 이름. bash는 홈에서 실제로 있는 로그인 파일을 고른다.
+fn rc_name(kind: Rc, directory: &Path) -> &'static str {
+    match kind {
+        Rc::Zsh => ".zshrc",
+        Rc::Bash => [".bash_profile", ".bash_login", ".profile"]
+            .into_iter()
+            .find(|name| fs::symlink_metadata(directory.join(name)).is_ok())
+            .unwrap_or(".profile"),
+    }
+}
+
 fn zshrc() -> Result<PathBuf, ApiError> {
-    let directory = std::env::var_os("ZDOTDIR")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .ok_or_else(|| error("HOME_MISSING", "HOME 또는 ZDOTDIR가 필요해요."))?;
+    let kind = rc_kind();
+    let directory = match kind {
+        Rc::Zsh => std::env::var_os("ZDOTDIR").or_else(|| std::env::var_os("HOME")),
+        Rc::Bash => std::env::var_os("HOME"),
+    }
+    .map(PathBuf::from)
+    .ok_or_else(|| error("HOME_MISSING", "HOME 또는 ZDOTDIR가 필요해요."))?;
     if !directory.is_absolute() {
         return Err(error(
             "INVALID_SHELL_PATH",
@@ -79,8 +112,9 @@ fn zshrc() -> Result<PathBuf, ApiError> {
     }
     // 상위 디렉터리 링크는 실제 경로로 고정하고 .zshrc 링크 자체는 거부합니다.
     let directory = fs::canonicalize(directory).map_err(io_error)?;
-    check_parent(&directory.join(".zshrc"))?;
-    Ok(directory.join(".zshrc"))
+    let name = rc_name(kind, &directory);
+    check_parent(&directory.join(name))?;
+    Ok(directory.join(name))
 }
 
 fn check_parent(path: &Path) -> Result<(), ApiError> {
@@ -89,7 +123,7 @@ fn check_parent(path: &Path) -> Result<(), ApiError> {
         .ok_or_else(|| error("INVALID_SHELL_PATH", "셸 설정 경로가 올바르지 않아요."))?;
     let metadata = fs::symlink_metadata(parent).map_err(io_error)?;
     if !path.is_absolute()
-        || path.file_name().is_none_or(|name| name != ".zshrc")
+        || path.file_name().is_none_or(|name| ![".zshrc", ".bash_profile", ".bash_login", ".profile"].iter().any(|allowed| name == *allowed))
         || !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -236,7 +270,7 @@ pub fn shell_install(paths: &Paths) -> Result<String, ApiError> {
             .map(|file| file.bytes.as_slice())
             .unwrap_or_default();
         block_range(bytes, &record.block)?;
-        return Ok("zsh 연결이 이미 설치되어 있습니다. 기존 설정을 변경하지 않았습니다.".into());
+        return Ok("셸 연결이 이미 설치되어 있습니다. 기존 설정을 변경하지 않았습니다.".into());
     }
     let integration: Integration =
         read_owned(&paths.home.join("integration.json"))?.ok_or_else(|| {
@@ -287,7 +321,10 @@ pub fn shell_install(paths: &Paths) -> Result<String, ApiError> {
         newline
     };
     let quoted = shell_quote(&bin);
-    let block = format!("{prefix}{BEGIN}{newline}if [[ -d {quoted} && \"${{path[1]-}}\" != {quoted} ]]; then{newline}  path=({quoted} \"${{path[@]}}\"){newline}  export PATH{newline}fi{newline}{END}{newline}");
+    let block = match rc_kind() {
+        Rc::Zsh => format!("{prefix}{BEGIN}{newline}if [[ -d {quoted} && \"${{path[1]-}}\" != {quoted} ]]; then{newline}  path=({quoted} \"${{path[@]}}\"){newline}  export PATH{newline}fi{newline}{END}{newline}"),
+        Rc::Bash => format!("{prefix}{BEGIN}{newline}if [ -d {quoted} ] && [ \"${{PATH%%:*}}\" != {quoted} ]; then{newline}  export PATH={quoted}:\"$PATH\"{newline}fi{newline}{END}{newline}"),
+    };
     // 원본 전체는 공개 설정 파일이 아닌 앱 전용 디렉터리에 0600으로 보관합니다.
     let mut backup = OpenOptions::new()
         .write(true)
@@ -319,7 +356,8 @@ pub fn shell_install(paths: &Paths) -> Result<String, ApiError> {
         let _ = fs::remove_file(backup_path(paths));
         return Err(e);
     }
-    Ok("zsh의 앱 전용 PATH 블록을 설치했습니다. 새 터미널을 열어 적용하세요. 제거: aam shell uninstall".into())
+    let file = target.file_name().and_then(|name| name.to_str()).unwrap_or("셸 시작 파일");
+    Ok(format!("{file}에 앱 전용 PATH 블록을 설치했습니다. 새 터미널(새 로그인)을 열어 적용하세요. 제거: aam shell uninstall"))
 }
 
 pub fn shell_uninstall(paths: &Paths) -> Result<String, ApiError> {
@@ -357,5 +395,27 @@ pub fn shell_uninstall(paths: &Paths) -> Result<String, ApiError> {
     }
     fs::remove_file(record_path).map_err(io_error)?;
     fs::remove_file(backup_path(paths)).map_err(io_error)?;
-    Ok("앱의 zsh PATH 블록만 제거했습니다. 나머지 설정과 alias는 보존했습니다. 새 터미널을 열어 적용하세요.".into())
+    Ok("앱의 셸 PATH 블록만 제거했습니다. 나머지 설정과 alias는 보존했습니다. 새 터미널을 열어 적용하세요.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_block_goes_into_the_login_file_bash_actually_reads() {
+        let dir = std::env::temp_dir().join(format!("aam-rc-{}", aam_protocol::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        // 아무 파일도 없으면 새로 만들 `.profile`이다(Debian·Ubuntu 기본).
+        assert_eq!(rc_name(Rc::Bash, &dir), ".profile");
+        fs::write(dir.join(".profile"), b"").unwrap();
+        assert_eq!(rc_name(Rc::Bash, &dir), ".profile");
+        // bash는 `.bash_profile`이 있으면 `.profile`을 읽지 않는다.
+        fs::write(dir.join(".bash_login"), b"").unwrap();
+        assert_eq!(rc_name(Rc::Bash, &dir), ".bash_login");
+        fs::write(dir.join(".bash_profile"), b"").unwrap();
+        assert_eq!(rc_name(Rc::Bash, &dir), ".bash_profile");
+        assert_eq!(rc_name(Rc::Zsh, &dir), ".zshrc");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::{self, OpenOptions}, io::{Read, Write}, net::TcpStream, path::{Path, PathBuf}, time::Duration};
 #[cfg(unix)]
-use std::{os::unix::fs::PermissionsExt, process::{Command, Stdio}, time::Instant};
+use std::{os::unix::fs::PermissionsExt, time::Instant};
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 #[cfg(windows)]
 #[path = "omp_broker_windows.rs"]
 mod windows;
@@ -15,7 +17,7 @@ fn broker_port() -> u16 {
 fn broker_url() -> String { format!("http://127.0.0.1:{}", broker_port()) }
 const CONFIG_BEGIN: &str = "# >>> ai-account-manager omp broker >>>";
 const CONFIG_END: &str = "# <<< ai-account-manager omp broker <<<";
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 const AGENT_LABEL: &str = "ai.aam.omp-broker";
 
 /// broker는 기본 프로필의 기존 인증 저장소를 그대로 서빙한다.
@@ -287,7 +289,7 @@ pub fn status(paths: &Paths) -> Result<Status, ApiError> {
     let token = token_path()?;
     let snapshot = if block.is_some() { authenticated_snapshot().ok() } else { None };
     #[cfg(unix)]
-    let supervised = { let _ = paths; launchctl(&["print".into(), agent_target()]).unwrap_or(false) };
+    let supervised = { let _ = paths; agent_loaded().unwrap_or(false) };
     #[cfg(windows)]
     let supervised = windows::supervised(paths);
     Ok(Status {
@@ -305,17 +307,23 @@ pub fn status(paths: &Paths) -> Result<Status, ApiError> {
 }
 
 /// 재부팅·종료 후에도 기존 OMP 실행이 끊기지 않도록 LaunchAgent로 broker를 감독한다.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn agent_plist_path() -> Result<PathBuf, ApiError> {
     Ok(home()?.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist")))
 }
 
-#[cfg(unix)]
+/// Linux: broker를 감독하는 `systemd --user` 유닛 경로.
+#[cfg(target_os = "linux")]
+fn agent_plist_path() -> Result<PathBuf, ApiError> {
+    Ok(crate::install::systemd_unit_dir()?.join("aam-omp-broker.service"))
+}
+
+#[cfg(target_os = "macos")]
 fn xml_escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn launchctl(args: &[String]) -> Result<bool, ApiError> {
     let status = Command::new("/bin/launchctl")
         .args(args)
@@ -326,8 +334,26 @@ fn launchctl(args: &[String]) -> Result<bool, ApiError> {
     Ok(status.success())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn agent_target() -> String { format!("gui/{}/{AGENT_LABEL}", unsafe { libc::geteuid() }) }
+
+/// broker 감독 작업이 등록돼 있는지(macOS: launchd, Linux: systemd 사용자 유닛이 활성).
+#[cfg(target_os = "macos")]
+fn agent_loaded() -> Result<bool, ApiError> { launchctl(&["print".into(), agent_target()]) }
+#[cfg(target_os = "linux")]
+fn agent_loaded() -> Result<bool, ApiError> { crate::install::systemd_user(&["is-active", "--quiet", "aam-omp-broker.service"]) }
+
+/// 감독 작업을 등록하고 시작한다. 이미 등록돼 있으면 성공이다.
+#[cfg(target_os = "macos")]
+fn agent_bootstrap(plist_path: &Path) -> Result<bool, ApiError> {
+    Ok(launchctl(&["bootstrap".into(), format!("gui/{}", unsafe { libc::geteuid() }), plist_path.to_string_lossy().into_owned()])? || agent_loaded()?)
+}
+#[cfg(target_os = "linux")]
+fn agent_bootstrap(_plist_path: &Path) -> Result<bool, ApiError> {
+    Ok(crate::install::systemd_user(&["daemon-reload"])?
+        && crate::install::systemd_user(&["enable", "aam-omp-broker.service"])?
+        && crate::install::systemd_user(&["start", "aam-omp-broker.service"])?)
+}
 
 fn require_executable(path: &Path) -> Result<PathBuf, ApiError> {
     if !path.is_absolute() {
@@ -344,7 +370,43 @@ fn require_executable(path: &Path) -> Result<PathBuf, ApiError> {
     Ok(path.to_path_buf())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn agent_plist(paths: &Paths) -> Result<String, ApiError> {
+    let omp = require_executable(&native_omp())?;
+    Ok(linux_unit(&omp, &home()?, paths))
+}
+
+/// Linux broker 유닛 내용. 값은 따옴표로 감싸고 `%`·`$`를 이스케이프한다.
+#[cfg(target_os = "linux")]
+fn linux_unit(omp: &Path, home: &Path, paths: &Paths) -> String {
+    let quote = |value: &str, command_line: bool| {
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '%' => out.push_str("%%"),
+                '$' if command_line => out.push_str("$$"),
+                '\n' | '\r' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
+    };
+    // 기본 묶음이면 인자를 붙이지 않는다(macOS 유닛과 같은 규칙).
+    let ports = paths.omp_ports();
+    let bind = if ports.is_default() { String::new() } else { format!(" {}", quote(&format!("--bind=127.0.0.1:{}", ports.broker), true)) };
+    format!(
+        "[Unit]\nDescription=Ojak omp auth broker\n\n[Service]\nType=simple\nExecStart={} \"auth-broker\" \"serve\"{}\nRestart=always\nRestartSec=2\nEnvironment={}\nEnvironment={}\n\n[Install]\nWantedBy=default.target\n",
+        quote(&omp.to_string_lossy(), true),
+        bind,
+        quote(&format!("HOME={}", home.display()), false),
+        quote(&format!("AAM_HOME={}", paths.home.display()), false),
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn agent_plist(paths: &Paths) -> Result<String, ApiError> {
     let omp = require_executable(&native_omp())?;
     // 기본 묶음이면 인자를 붙이지 않는다. 이전 판이 만든 plist와 내용이 같아야 앱 소유로 인정해 그대로 둔다.
@@ -377,13 +439,20 @@ fn agent_disposition(installed: Option<&str>, generated: Option<&str>, recorded_
 }
 
 /// LaunchAgent를 내리고 등록이 사라질 때까지 기다린다. bootout은 비동기라 기다려야 다음 bootstrap이 성공한다.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn boot_out_agent() {
     let _ = launchctl(&["bootout".into(), agent_target()]);
     for _ in 0..50 {
         if !launchctl(&["print".into(), agent_target()]).unwrap_or(false) { break; }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Linux: 유닛을 멈추고 등록을 해제한다. `stop`은 끝날 때까지 기다린다.
+#[cfg(target_os = "linux")]
+fn boot_out_agent() {
+    let _ = crate::install::systemd_user(&["stop", "aam-omp-broker.service"]);
+    let _ = crate::install::systemd_user(&["disable", "aam-omp-broker.service"]);
 }
 
 /// 기존 로그인을 유지한 채 broker를 준비한다. 계정 복사·재로그인은 하지 않는다.
@@ -415,12 +484,10 @@ fn ensure_broker(paths: &Paths) -> Result<(), ApiError> {
         let bytes = serde_json::to_vec(&receipt).map_err(|_| ApiError::new("BROKER_STATE_FAILED", "broker LaunchAgent 소유 기록을 만들지 못했습니다."))?;
         fs::write(agent_receipt_path(paths), bytes).map_err(|_| ApiError::new("BROKER_STATE_FAILED", "broker LaunchAgent 소유 기록을 쓰지 못했습니다."))?;
     }
-    if !launchctl(&["print".into(), agent_target()])? {
+    if !agent_loaded()? {
         let mut bootstrapped = false;
         for _ in 0..30 {
-            if launchctl(&["bootstrap".into(), format!("gui/{}", unsafe { libc::geteuid() }), plist_path.to_string_lossy().into_owned()])?
-                || launchctl(&["print".into(), agent_target()])?
-            {
+            if agent_bootstrap(&plist_path)? {
                 bootstrapped = true;
                 break;
             }
@@ -448,7 +515,7 @@ fn ensure_broker(paths: &Paths) -> Result<(), ApiError> {
     }
     // 이번 호출이 새로 만든 agent만 정리한다. 기존 agent는 보존한다.
     if created {
-        let _ = launchctl(&["bootout".into(), agent_target()]);
+        boot_out_agent();
         let _ = fs::remove_file(&plist_path);
         let _ = fs::remove_file(agent_receipt_path(paths));
     }
@@ -664,6 +731,21 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_unit_tests {
+    use super::*;
+
+    #[test]
+    fn broker_unit_runs_the_native_omp_broker_with_a_quoted_fixed_environment() {
+        let dir = PathBuf::from("/home/a/.local/share/AI Account Manager");
+        let paths = Paths { home: dir.clone(), socket: dir.join("run/x.sock"), database: dir.join("state.sqlite3"), profiles: dir.join("profiles") };
+        let text = linux_unit(Path::new("/home/a/.local/bin/omp"), Path::new("/home/a"), &paths);
+        assert!(text.contains("ExecStart=\"/home/a/.local/bin/omp\" \"auth-broker\" \"serve\"\n"), "{text}");
+        assert!(text.contains("Environment=\"HOME=/home/a\"\n") && text.contains("Environment=\"AAM_HOME=/home/a/.local/share/AI Account Manager\"\n"));
+        assert!(text.contains("Restart=always") && text.contains("WantedBy=default.target"));
+    }
 }
 
 #[cfg(all(test, unix))]

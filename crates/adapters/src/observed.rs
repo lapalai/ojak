@@ -1,10 +1,10 @@
-#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
 use aam_protocol::{Account, Notice, ObservedSession, Paths, ProcessIdentity};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 
 const MAX_ANCESTORS: usize = 64;
@@ -156,7 +156,7 @@ pub fn discover_sessions(paths: &Paths, accounts: &[Account]) -> ObservedScan {
 }
 
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn root_index(
         item: &Record,
         records: &BTreeMap<u32, Record>,
@@ -195,7 +195,7 @@ pub fn discover_sessions(paths: &Paths, accounts: &[Account]) -> ObservedScan {
         None
     }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn enrich(
         result: &mut ObservedScan,
         records: &BTreeMap<u32, Record>,
@@ -679,7 +679,11 @@ mod native {
 #[path = "observed_windows.rs"]
 mod native;
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+#[path = "observed_linux.rs"]
+mod native;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod native {
     use super::*;
     pub(super) fn scan(
@@ -834,11 +838,11 @@ mod tests {
 
 /// 프로세스가 쓰기 모드로 연 `.jsonl` 파일. 관측할 수 없는 OS에서는 비어 있다(매핑하지 않는다).
 pub fn open_jsonl_writers(pid: u32) -> Vec<PathBuf> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         native::open_jsonl_writers(pid)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = pid;
         Vec::new()
