@@ -147,6 +147,7 @@ aam_protocol (crates/protocol, 워크스페이스 버전 0.17.0)
 - `process.rs`의 `linux` 모듈(`aam_protocol::proc_linux`)이 `/proc` 조회를 모은다: `read_stat`(상태·부모·그룹·tty·starttime), `boot_id`, `children_of`·`group_members`(전체 `/proc` 스캔), `uids_of`, `executable_of`(`/proc/<pid>/exe`), `cwd_of`, `start_time_ms`(`/proc/stat` btime + `CLK_TCK`). `ProcessIdentity.started_at`은 부팅 뒤 clock tick(문자열), `boot_id`는 커널의 부팅 UUID다. PID 재사용은 starttime이 달라 구분된다.
 - 소켓 상대 확인(`peer_is_self`)은 Linux에서 `SO_PEERCRED`의 uid가 실효 uid와 같을 때만 참이다(macOS는 `getpeereid`).
 
+### 이슈
 - [medium] Function: lib.rs pub fn/struct/enum/const 59개 중 42개는 rustdoc을 갖지 않는다. IPC 계약(read_frame/write_frame lib.rs:679-701, call lib.rs:702, MAX_FRAME/PROTOCOL_VERSION lib.rs:27-28)과 이 계약이 내는 오류 코드(DAEMON_UNAVAILABLE/DAEMON_UNTRUSTED/IPC_ERROR/PROTOCOL_MISMATCH, lib.rs:712-760)가 문서화돼 있지 않다.
 - [low] Function: NATIVE_DEFAULT_MODEL 설명은 일반 `//` 주석(lib.rs:29)이라 rustdoc에 보이지 않는다.
 - [medium] Example: 프레임 코덱(길이 0/초과 거부 lib.rs:683,695), call()의 id/version 불일치(lib.rs:747), Paths::discover socket 도출(lib.rs:74-111)을 직접 검증하는 테스트는 아직 crate에 추가되지 않았다. 간접 검증은 launcher 테스트의 `LocalListener` 가짜 서버(crates/launcher/src/lib.rs:1827) 한 곳이다.
