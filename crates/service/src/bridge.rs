@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// 기본 브릿지 포트. 브릿지가 아직 없을 때의 상태 표시에만 쓴다. 실제 포트는 `ports()`다.
@@ -988,6 +988,8 @@ struct State {
     /// omp 교체 뒤 gateway를 다시 띄우는 동안 새 모델 요청을 닫아 둔 마감. 0이면 닫아 둔 것이 없다.
     /// 이 시각이 지나면 gateway 상태와 상관없이 연다. 닫기·풀기는 이 값과 함께 상태 잠금 안에서만 한다.
     fenced_until: i64,
+    /// 떠 있는 gateway가 쓰는 omp 실행 파일(`follow_omp_replacement`). `None`이면 아직 보지 않았다.
+    omp_stamp: Option<OmpStamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1485,6 +1487,26 @@ impl Bridge {
         }
     }
 
+    /// 원본 omp는 `omp update`로 Ojak 밖에서 바뀐다. 떠 있는 gateway는 옛 파일로 계속 돌아 새 모델 목록을 받지 못한다
+    /// (예: Codex는 클라이언트 버전에 따라 목록을 주므로 옛 omp는 gpt-6.3-astra를 모른다). 실행 파일이 바뀐 것을 보면
+    /// `aam omp-bridge update-omp`와 같은 안전한 재시작(`restart_gateways`)을 한다. 진행 중인 모델 요청이 있으면 거절되므로 다음 tick에 다시 본다.
+    fn follow_omp_replacement(&self) {
+        let Some(current) = omp_stamp() else { return };
+        let restart = {
+            let mut state = self.state();
+            let running = state.gateways.iter_mut().any(Gateway::running);
+            let (restart, record) = omp_restart_due(state.omp_stamp.as_ref(), &current, running, SystemTime::now());
+            if record {
+                state.omp_stamp = Some(current.clone());
+            }
+            restart
+        };
+        // `restart_gateways`는 상태 잠금을 직접 잡으므로 잠금 밖에서 부른다.
+        if restart && self.restart_gateways().is_ok() {
+            self.state().omp_stamp = Some(current);
+        }
+    }
+
     fn tick(self: &Arc<Self>) {
         self.release_fence(now_ms());
         // broker 감독은 브릿지가 꺼져 있어도 돈다. 첫 연결은 broker가 떠야 브릿지 설정까지 진행되기 때문이다.
@@ -1517,6 +1539,9 @@ impl Bridge {
                 self.state().error = Some(format!("Ojak 내부 인증 토큰을 만들지 못했어요: {error}"));
                 return;
             }
+        }
+        if !hub_only {
+            self.follow_omp_replacement();
         }
         if !self.native_listening.load(Ordering::SeqCst) {
             // 내부 인증 broker는 loopback의 OS 할당 포트를 쓴다. gateway는 이 포트를 URL에 받는다.
@@ -3153,6 +3178,36 @@ fn retain_gateways(gateways: &mut Vec<Gateway>, desired: &BTreeMap<(String, Stri
 /// 일시 오류(CLI 바쁨·timeout 등)만 유지하고, 명시 disable·인증 거절·identity·override 충돌은 차단을 유지한다.
 fn keep_gateway_on_failure(code: &str, binding_changed: bool, has_gateway: bool) -> bool {
     has_gateway && !binding_changed && native::transient_failure(code)
+}
+
+/// omp 실행 파일의 정체: 링크를 따라간 경로·크기·수정 시각. 원본 `omp update`가 파일을 바꾸면 달라진다.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OmpStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn omp_stamp() -> Option<OmpStamp> {
+    let path = fs::canonicalize(native_omp()?).ok()?;
+    let meta = fs::metadata(&path).ok()?;
+    Some(OmpStamp { path, len: meta.len(), modified: meta.modified().ok() })
+}
+
+/// 이 기기에서 omp 교체를 보고 할 일: (gateway를 다시 띄울지, 지금 값을 기록할지).
+/// 처음 보면 기록만 한다. 바뀌었는데 떠 있는 gateway가 없으면 다시 띄울 것도 없으니 기록만 한다.
+/// 쓰는 중인 파일로 띄우지 않게, 새 파일이 마지막으로 바뀐 지 `OMP_SETTLE`이 지나야 다시 띄운다.
+fn omp_restart_due(seen: Option<&OmpStamp>, current: &OmpStamp, running: bool, now: SystemTime) -> (bool, bool) {
+    const OMP_SETTLE: Duration = Duration::from_secs(5);
+    match seen {
+        None => (false, true),
+        Some(seen) if seen == current => (false, false),
+        Some(_) if !running => (false, true),
+        Some(_) => {
+            let settled = current.modified.is_none_or(|modified| now.duration_since(modified).is_ok_and(|age| age >= OMP_SETTLE));
+            (settled, false)
+        }
+    }
 }
 
 fn spawn_gateway(paths: &Paths, gateway: &Gateway, providers: &BTreeSet<String>) -> Result<(Child, GatewayJob), String> {
@@ -5649,6 +5704,20 @@ mod tests {
         let pool = [candidate(&gateway.key(), buckets)];
         assert_eq!(choose(&pool, "anthropic", "claude-sonnet-5-5", Some("s"), true, &HashMap::new(), &[], &[], 10.0, 1), Some(0));
         assert!(!missing_claude_gateway(&[], std::slice::from_ref(&gateway)));
+    }
+
+    /// 원본 `omp update`로 실행 파일이 바뀌면 떠 있는 gateway를 다시 띄운다(옛 omp가 새 모델 목록을 못 받아 실제로 난 문제).
+    /// 처음 본 값과 gateway가 없을 때는 기록만 하고, 쓰는 중일 수 있는 방금 바뀐 파일로는 띄우지 않는다.
+    #[test]
+    fn a_replaced_omp_binary_restarts_running_gateways_once_the_file_settles() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let stamp = |len: u64, age: u64| OmpStamp { path: "/bin/omp".into(), len, modified: Some(now - Duration::from_secs(age)) };
+        let old = stamp(1, 3600);
+        assert_eq!(omp_restart_due(None, &old, true, now), (false, true), "처음 보면 기록만");
+        assert_eq!(omp_restart_due(Some(&old), &old, true, now), (false, false));
+        assert_eq!(omp_restart_due(Some(&old), &stamp(2, 60), true, now), (true, false), "바뀌었고 gateway가 떠 있으면 다시 띄운다");
+        assert_eq!(omp_restart_due(Some(&old), &stamp(2, 1), true, now), (false, false), "방금 바뀐 파일은 기다린다");
+        assert_eq!(omp_restart_due(Some(&old), &stamp(2, 60), false, now), (false, true), "떠 있는 gateway가 없으면 기록만");
     }
 
     /// 허브가 Claude를 내주는 기기에 한 번도 로그인하지 않은(로그인 필요) 프로필이 켜져 있어도 API 전환을 막지 않는다(실제로 난 문제).
