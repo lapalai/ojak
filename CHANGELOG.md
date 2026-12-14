@@ -2,6 +2,11 @@
 
 규칙은 `docs/release-policy.md`를 따른다.
 
+## 0.38.1 (2026-12-14)
+
+- 원본 omp를 `omp update`로 올려도 Ojak이 띄워 둔 계정 연결(gateway)은 옛 omp로 계속 돌던 문제를 고쳤습니다. 옛 omp는 새 모델 목록을 받지 못해(예: Codex는 클라이언트 버전에 따라 목록을 주므로 옛 omp는 `gpt-6.3-astra`를 모름), omp 화면에는 보이는 모델이 `BRIDGE_ADMISSION_STOPPED`로 거절됐습니다. 이제 서비스가 omp 실행 파일(경로·크기·수정 시각)이 바뀐 것을 보면 `aam omp-bridge update-omp`와 같은 안전한 재시작을 합니다. 진행 중인 모델 요청이 있으면 끝날 때까지 기다리고, 방금 바뀐 파일(5초 이내)로는 띄우지 않습니다.
+- 검증: Mac에서 Rust 워크스페이스 테스트가 통과했습니다. 실제로 `try-ubuntu`와 이 Mac에서 omp를 19.6.0으로 올린 뒤 옛 gateway 때문에 6.3이 거절된 것을 보고 고쳤습니다. Windows·Linux에서 교체 감지는 실기로 확인하지 않았습니다.
+
 ## 0.38.0 (2026-12-13)
 
 - **Linux 서버(Ubuntu 22.04+ / Debian 12+, x86_64·aarch64)에서 헤드리스로 동작합니다.** `aam`·`aam-service`·claude/codex shim·omp 브릿지가 돌고, `aam hub join`/`aam hub request`로 기기 허브에 붙어 허브의 구독 계정과 허브 API 키(0.37.0 중계)를 omp에서 쓸 수 있습니다. 데스크톱 앱은 Linux에 없습니다(이번 범위 밖).

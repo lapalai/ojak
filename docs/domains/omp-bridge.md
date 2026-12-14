@@ -52,6 +52,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 
 ### 작업 보존과 실행 전 대기 (0.12.0)
 - **원본 omp에서도 동작한다(0.31.0).** 확장은 첫 세션에서 호스트가 작업 보존 API(`ctx.persistSession`)를 주는지 보고 둘 중 하나로 동작한다. `aam omp-bridge connect`와 확장 갱신은 omp 버전을 검사하지 않는다(`OMP_ADMISSION_CLIENT_REQUIRED`와 manifest의 `admissionContract` 사전 점검을 없앴다).
+  - **원본 omp 교체 따라가기(0.38.1).** 원본은 `omp update`로 Ojak 밖에서 바뀌므로, `Bridge::tick`이 매번 `follow_omp_replacement`로 `native_omp()`의 정체(`OmpStamp`: 정규 경로·크기·수정 시각)를 본다. 처음 본 값은 기록만 하고, 바뀌었고 떠 있는 gateway가 있으며 파일이 5초 이상 그대로면 `restart_gateways`(진행 중인 모델 요청이 있으면 `BRIDGE_BUSY`로 거절되어 다음 tick에 다시 시도)로 다시 띄운다. 판정은 `omp_restart_due`.
   - **Ojak 수정본(`-ojak.N`)**: 아래의 작업 보존(`ojak.admission.v1` 기록·stable-storage fence·재시작 뒤 자동 재개·`/ojak-resume`·`before_subagent_admission`)이 모두 동작한다.
   - **원본 omp**: 실행 전 대기와 명시적 미전송 응답 뒤 재대기는 같다. 대화 기록에 표식을 남기지 않으므로 omp를 재시작하면 대기 중이던 입력은 자동으로 이어지지 않고, 15분 대기 한도에 닿으면 같은 메시지를 다시 보내야 한다(`/ojak-resume`은 재개할 것이 없다고 답한다). 하위 agent 생성 전 대기 hook은 원본에 없어 불리지 않는다.
   - **원본에서의 재전송 차단**: 수정본은 `BRIDGE_EXECUTION_UNKNOWN` 오류 코드로 재시도·모델 fallback을 막는다. 원본 omp는 이 코드를 모르고 오류 분류 번호·HTTP 상태로 정하므로, 결과를 모르는 요청의 오류에서 HTTP 상태를 지우고 원본의 "취소됨" 분류(`@oh-my-pi/pi-ai/error`의 `create(Flag.Abort)`)를 붙인다. 원본 19.4.0에서 응답 도중 끊김·HTTP 502·출력 전 529 오류 이벤트를 `retry.modelFallback` 켬/끔 양쪽으로 재현해 주 대화 POST가 1회임을 확인했다(분류를 붙이지 않으면 529는 11회 재전송, fallback 켬에서는 다른 모델로 1회 더 나갔다). 원본의 분류 규칙이 바뀌면 이 보장은 다시 확인해야 한다.
