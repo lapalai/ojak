@@ -756,10 +756,10 @@ fn run_once(
     chain: &mut Option<handoff::Chain>,
 ) -> Result<RunStep, ApiError> {
     let session_persisted = !arguments::is_ephemeral(&native_args);
-    if !cfg!(any(target_os = "macos", windows)) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Err(ApiError::new(
             "UNSUPPORTED_PLATFORM",
-            "검증된 native 관리 실행은 현재 macOS와 Windows만 지원합니다.",
+            "검증된 native 관리 실행은 현재 macOS·Linux·Windows만 지원합니다.",
         ));
     }
     // 물려받은 부모 세션이 이 프로세스의 조상이 아니면(부모 관리 세션 안에서 띄운 터미널 앱·tmux 등이
@@ -1437,10 +1437,10 @@ pub fn account_login(
     label: &str,
     settings_digest: Option<&str>,
 ) -> Result<ExitStatus, ApiError> {
-    if !cfg!(any(target_os = "macos", windows)) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Err(ApiError::new(
             "UNSUPPORTED_PLATFORM",
-            "native 계정 등록은 현재 macOS와 Windows만 지원합니다.",
+            "native 계정 등록은 현재 macOS·Linux·Windows만 지원합니다.",
         ));
     }
     // 계정 생성 전에 서비스 접근부터 확인하며 기존 로그인 파일을 복제하지 않습니다.
@@ -1477,10 +1477,10 @@ pub fn account_login(
 
 /// 이미 등록된 프로필에서 공식 로그인을 다시 연다. 새 프로필을 만들거나 자격 증명을 복사하지 않는다.
 pub fn account_relogin(paths: &Paths, tool: &str, account_id: &str) -> Result<ExitStatus, ApiError> {
-    if !cfg!(any(target_os = "macos", windows)) {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Err(ApiError::new(
             "UNSUPPORTED_PLATFORM",
-            "native 계정 등록은 현재 macOS와 Windows만 지원합니다.",
+            "native 계정 등록은 현재 macOS·Linux·Windows만 지원합니다.",
         ));
     }
     if account_id.is_empty()
@@ -2683,7 +2683,7 @@ mod bridge_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod writer_watch_tests {
     use super::*;
 

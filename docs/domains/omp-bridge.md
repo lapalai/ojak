@@ -17,7 +17,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - 연결 예산·모델 대기열·본문 예약: `crates/service/src/bridge_admission.rs`(`Admission`·`Permit`·`BodyReservation`).
 - launcher 쪽: `crates/launcher/src/omp_bridge.rs`(`aam omp-bridge`), `omp_broker.rs`(`aam omp-broker`); Windows 로그인 자동 실행과 감독은 `omp_broker_windows.rs`.
 - 원래 omp 실행 파일: `aam_protocol::native_omp()` 한 곳에서 정한다(launcher `omp_bridge.rs`·`omp_broker.rs`, 서비스 `bridge.rs`가 함께 쓴다). 환경 변수 `OMP_NATIVE_BIN`이 있으면 그 경로다. 없으면 기본 위치(macOS `~/.local/bin/omp`, Windows `%LOCALAPPDATA%\omp\omp.exe`)를 쓰고, 거기 파일이 없을 때만 `PATH`의 절대 경로 폴더와 macOS의 `/usr/local/bin`·`/opt/homebrew/bin`에서 찾는다. `omp update`가 바꾸는 파일은 기본 위치이므로 기본 위치가 항상 우선이다.
-- 공식 CLI 인증: `crates/adapters/src/access*.rs`, `crates/service/src/bridge_native.rs`. Claude는 프로필별 macOS 키체인(항목이 없을 때만 `.credentials.json`) 또는 Windows 인증 파일, Codex는 파일 기반 `auth.json`을 읽는다. Codex의 다른 저장소 모드는 오래된 파일로 대체하지 않고 명시적으로 거절한다. 프로필·워크스페이스는 읽기 전후 공식 CLI로 확인한다.
+- 공식 CLI 인증: `crates/adapters/src/access*.rs`, `crates/service/src/bridge_native.rs`. Claude는 프로필별 macOS 키체인(항목이 없을 때만 `.credentials.json`)·Windows 인증 파일·Linux `.credentials.json`(0.38.0), Codex는 파일 기반 `auth.json`을 읽는다. Codex의 다른 저장소 모드는 오래된 파일로 대체하지 않고 명시적으로 거절한다. 프로필·워크스페이스는 읽기 전후 공식 CLI로 확인한다.
 - 갱신 소유권: Claude의 공식 `/usage` 무추론 명령, Codex app-server의 `account/read {refreshToken:true}`가 원래 저장소와 잠금 규칙으로 갱신한다. Ojak은 refresh token을 복사·저장·재발급하지 않으며 access token과 실제 만료 시각만 메모리에서 중개한다.
 - omp 확장: `integrations/omp/aam-accounts.js` (설치 위치 `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/aam-accounts`)
 - 모델 목록(`aam-accounts.js`, 테스트 `node --test integrations/omp/aam-accounts.test.mjs`): ① `fetchDynamicModels`가 브릿지 `GET /v1/models`에서 해당 원래 공급자(`owned_by`) 행만 받아 `provider/` 접두어를 떼고 Ojak 공급자 목록으로 쓴다. omp가 `models.db`에 24시간 캐시하므로 다음 실행부터 시작 즉시 보인다. ② `modifyModels`는 원래 공급자 행이 있으면 같은 id를 그 정보(thinking 단계·비용)로 덮어쓰고, 없으면 ①의 행을 남긴다. 예전에는 ②만 있어서 새 omp 시작 직후 원래 공급자 채팅 모델이 오기 전에 복사돼 이미지·TTS 모델만 보이는 일이 있었다(2026-10-03).
@@ -279,3 +279,9 @@ sequenceDiagram
 - (0.30.0) sync는 broker snapshot에서 같은 `ojak-*` 공급자의 중복 로그인을 최신 id 하나만 남기고 `/v1/credential/<id>/disable`로 끈다(`duplicate_ojak_logins`). 원래 공급자·`aam-*` 로그인은 건드리지 않는다. 계정 해제의 `ompLogin: true`는 같은 이메일+조직의 원래 공급자 로그인을 끈다(`disable_omp_logins`).
 - (0.30.2) 계정 선택(`candidates`)은 gateway별 모델 목록(`Gateway.models`, sync가 `/v1/models`로 채움)에 요청 모델이 없으면 그 구독 후보를 `enabled=false`로 뺀다. 목록을 모르면(`None`) 거르지 않는다. 같은 공급자라도 플랜마다 모델이 다르다(Codex free에는 gpt-6.2-astra 없음).
 - (0.30.3) Codex `turn_rate_limit_exceeded`/`at capacity` 속도 제한은 `scope: "model:<id>"` 차단으로 그 모델만 막는다(`model_capacity_limit`, `scope_applies`). 다른 속도 제한은 계정 전체(`scope: None`) 그대로다.
+
+## Linux (0.38.0)
+- broker 감독은 macOS LaunchAgent(`ai.aam.omp-broker`) 대신 `systemd --user` 유닛 `aam-omp-broker.service`다(`~/.config/systemd/user/`, `omp auth-broker serve`, `Restart=always`). 소유 판정(`agent_disposition`)과 `omp-broker-agent.json` 소유 기록은 macOS와 같고, 앱이 만들지 않았거나 바뀐 유닛은 건드리지 않는다.
+- Linux에서도 Ojak 호환 omp 포크를 쓴다. 릴리스 자산은 `omp-v2-linux-x64`·`omp-v2-linux-arm64`(확장자 없는 단일 실행 파일)이고 manifest `platforms`에 `linux-x64`·`linux-arm64` 항목이 있다. `aam omp-bridge update-omp`가 호스트(`linux`+`x86_64|aarch64`)에 맞는 자산을 받는다. Linux 항목이 없는 예전 릴리스는 Linux 호스트에서 유효하지 않은 후보로 건너뛰고, 다른 OS에서는 계속 쓴다.
+- 포크 패치(`integrations/client-forks/oh-my-pi.patch`)의 `omp update`(포크 자신의 업데이터)는 아직 `darwin-arm64`·`win32-x64`만 안다. Linux는 `aam omp-bridge update-omp`를 쓴다. 포크 쪽은 다음 포크 갱신에서 맞춘다.
+- 기본 omp 위치는 `~/.local/bin/omp`다(`OMP_NATIVE_BIN`으로 바꿀 수 있다). 이 기기에 이미 있는 업스트림 omp는 건드리지 않고, 교체는 사용자가 `update-omp`를 실행할 때만 한다.

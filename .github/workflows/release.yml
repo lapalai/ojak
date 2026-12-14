@@ -5,6 +5,9 @@
 # This workflow builds once and stages a draft with the DMG, updater archive,
 # signature, latest.json, and SHA256SUMS. It never publishes automatically.
 # An Admin publishes the unchanged draft only after the release-policy checks.
+# Linux ships as headless `ojak-<version>-linux-<x86_64|aarch64>.tar.gz` (aam + aam-service only, no desktop app),
+# built on ubuntu-22.04 / ubuntu-22.04-arm (glibc 2.35 baseline, never 24.04) and gated in ubuntu:22.04 and debian:12
+# containers. The tarballs are not part of latest.json (the Tauri updater has no Linux target).
 #
 # Tag push only. There is no pull_request or pull_request_target trigger, so a
 # fork PR cannot read secrets. Jobs also refuse every repository except
@@ -188,8 +191,111 @@ jobs:
           path: ${{ runner.temp }}/ojak-${{ matrix.platform }}
           if-no-files-found: error
 
+  # Linux는 데스크톱 앱 없이 aam·aam-service tarball만 낸다. glibc 2.35 기준선을 지키려고 반드시 22.04 러너에서 빌드한다.
+  linux:
+    if: github.repository == 'lapalai/ojak' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require an annotated tag on main
+        env:
+          EXPECTED_REPOSITORY: lapalai/ojak
+        run: |
+          set -eu
+          [ "$GITHUB_REPOSITORY" = "$EXPECTED_REPOSITORY" ] || { echo "Refusing repository $GITHUB_REPOSITORY."; exit 1; }
+          tag_ref="refs/tags/${GITHUB_REF_NAME}"
+          git fetch --no-tags --force origin "+${tag_ref}:${tag_ref}" "+refs/heads/main:refs/remotes/origin/main"
+          [ "$(git cat-file -t "$tag_ref")" = "tag" ] || { echo "Tag ${GITHUB_REF_NAME} is not annotated."; exit 1; }
+          [ "$(git rev-parse "${tag_ref}^{commit}")" = "$GITHUB_SHA" ] || { echo "Tag does not point at the pushed commit."; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Tagged commit is not on main."; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      # npm ci는 서명용 로컬 @tauri-apps/cli(scripts/verify-signing-key.mjs와 같은 방식)를 위해서만 필요하다.
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Require a tag that matches the workspace version
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Refusing tag version that is not x.y.z."; exit 1; }
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
+          [ "$cargo_version" = "$version" ] || { echo "tag $version does not match Cargo workspace version $cargo_version"; exit 1; }
+          echo "OJAK_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Verify signing key matches committed updater pubkey
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/verify-signing-key.mjs
+
+      - name: Test
+        run: cargo test --workspace --exclude ai-account-manager -- --test-threads=1
+
+      - name: Build aam and aam-service
+        run: cargo build --release --locked -p aam-launcher -p aam-service
+
+      - name: Package the tarball
+        run: scripts/linux-tarball.sh build "$OJAK_VERSION" "$RUNNER_TEMP/ojak-linux-${{ matrix.arch }}"
+
+      # glibc 상한(2.35)과 ubuntu:22.04·debian:12 컨테이너 실행을 확인한다. 하나라도 실패하면 서명하지 않는다.
+      - name: glibc and container gate
+        run: scripts/linux-tarball.sh gate "$RUNNER_TEMP/ojak-linux-${{ matrix.arch }}/ojak-${OJAK_VERSION}-linux-${{ matrix.arch }}.tar.gz" "$OJAK_VERSION"
+
+      # 앱 업데이터와 같은 키·같은 방식(tauri signer sign, minisign Ed25519)이다. 키는 임시 파일로만 넘긴다.
+      - name: Sign the tarball
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -eu
+          tarball="$RUNNER_TEMP/ojak-linux-${{ matrix.arch }}/ojak-${OJAK_VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          chmod 600 "$keyfile"
+          printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$keyfile"
+          password="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            node node_modules/@tauri-apps/cli/tauri.js signer sign -f "$keyfile" -p "$password" "$tarball" > /dev/null
+          test -s "${tarball}.sig"
+          ls -l "$RUNNER_TEMP/ojak-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ojak-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ojak-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
   draft:
-    needs: build
+    needs: [build, linux]
     if: github.repository == 'lapalai/ojak' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -230,7 +336,7 @@ jobs:
           set -eu
           # Deployed omp 18.12 updaters read only the legacy names and never check the Ojak service version;
           # the v2 names belong to the omp channel release.
-          for name in omp-compatible.json omp-darwin-arm64 omp-windows-x64.exe omp-compatible-v2.json omp-v2-darwin-arm64 omp-v2-windows-x64.exe; do
+          for name in omp-compatible.json omp-darwin-arm64 omp-windows-x64.exe omp-compatible-v2.json omp-v2-darwin-arm64 omp-v2-windows-x64.exe omp-linux-x64 omp-linux-arm64 omp-v2-linux-x64 omp-v2-linux-arm64; do
             if [ -e "$RUNNER_TEMP/dist/$name" ]; then echo "Refusing omp asset $name in an app release."; exit 1; fi
           done
 
@@ -248,6 +354,12 @@ jobs:
           cd "$stage"
           dmg=$(ls ./*.dmg | head -n 1)
           setup=$(ls ./*-setup.exe | head -n 1)
+          linux_x64="ojak-${version}-linux-x86_64.tar.gz"
+          linux_arm64="ojak-${version}-linux-aarch64.tar.gz"
+          for f in "$linux_x64" "$linux_arm64"; do
+            [ -f "$f" ] && [ -f "${f}.sig" ] || { echo "Missing Linux tarball or signature: $f"; exit 1; }
+          done
+          [ "$(ls ./ojak-*-linux-*.tar.gz | wc -l | tr -d ' ')" = "2" ] || { echo "Unexpected extra Linux tarballs."; exit 1; }
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           notes="Ojak ${version}"
           annotated=$(git -C "$GITHUB_WORKSPACE" tag -l --format='%(contents)' "$GITHUB_REF_NAME" || true)
@@ -270,7 +382,8 @@ jobs:
           };
           writeFileSync("latest.json", `${JSON.stringify(manifest, null, 2)}\n`);
           EOF
-          sha256sum "$(basename "$dmg")" Ojak.app.tar.gz Ojak.app.tar.gz.sig "$(basename "$setup")" "$(basename "$setup").sig" > SHA256SUMS
+          sha256sum "$(basename "$dmg")" Ojak.app.tar.gz Ojak.app.tar.gz.sig "$(basename "$setup")" "$(basename "$setup").sig" \
+            "$linux_x64" "${linux_x64}.sig" "$linux_arm64" "${linux_arm64}.sig" > SHA256SUMS
           test -s SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft \
@@ -278,4 +391,5 @@ jobs:
             --notes "$notes" \
             "$(basename "$dmg")" Ojak.app.tar.gz Ojak.app.tar.gz.sig \
             "$(basename "$setup")" "$(basename "$setup").sig" \
+            "$linux_x64" "${linux_x64}.sig" "$linux_arm64" "${linux_arm64}.sig" \
             latest.json SHA256SUMS

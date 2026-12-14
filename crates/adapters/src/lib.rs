@@ -3,7 +3,7 @@ mod access;
 pub use access::{native_access, native_access_staged, NativeAccess, STAGES as NATIVE_ACCESS_STAGES};
 mod native;
 mod observed;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod observed_metadata;
 pub use observed::{discover_sessions, open_jsonl_writers, ObservedScan};
 mod process;

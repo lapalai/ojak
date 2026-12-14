@@ -13,8 +13,8 @@
 #             nothing. The candidate is then validated by explicitly dispatching `validate` and `ci.yml` on the branch,
 #             because pushes and PRs made with GITHUB_TOKEN do not start workflows by themselves.
 #   validate  only on `omp-update/*` branches and only for the exact commit given as `expected_sha`: the same native Mac
-#             arm64 + Windows x64 build and tests as `build`, read-only token, nothing staged or published.
-#   build     main only. Builds the pinned patch natively on both OSes and stages a DRAFT `omp-v<version>` release with
+#             arm64 + Windows x64 + Linux x64/arm64 build and tests as `build`, read-only token, nothing staged or published.
+#   build     main only. Builds the pinned patch natively on every platform and stages a DRAFT `omp-v<version>` release with
 #             `--latest=false`. An Admin publishes the unchanged draft after the checks in docs/release-policy.md
 #             (Ojak >= 0.22.2 first, plus the manual native replace/rollback gate). Nothing here ever publishes.
 #
@@ -292,6 +292,12 @@ jobs:
             platform: darwin-arm64
           - os: windows-latest
             platform: win32-x64
+          # Linux builds on the 22.04 runners (glibc 2.35 baseline), never 24.04, so the executable also starts on
+          # Ubuntu 22.04 / Debian 12. The compiled binary embeds the glibc-linked native addon built on that runner.
+          - os: ubuntu-22.04
+            platform: linux-x64
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -327,13 +333,22 @@ jobs:
         run: |
           set -eu
           # Pins from oven-sh/bun bun-v1.4.4/SHASUMS256.txt. omp 18.15 requires Bun >= 1.4.4 (packageManager).
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            asset=bun-windows-x64
-            expected=cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5
-          else
-            asset=bun-darwin-aarch64
-            expected=c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
-          fi
+          case "${{ matrix.platform }}" in
+            win32-x64)
+              asset=bun-windows-x64
+              expected=cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5 ;;
+            darwin-arm64)
+              asset=bun-darwin-aarch64
+              expected=c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510 ;;
+            # x64 uses the baseline build: it matches upstream's bun-linux-x64-baseline compile target (no AVX2 requirement).
+            linux-x64)
+              asset=bun-linux-x64-baseline
+              expected=e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76 ;;
+            linux-arm64)
+              asset=bun-linux-aarch64
+              expected=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e ;;
+            *) echo "Unknown platform ${{ matrix.platform }}"; exit 1 ;;
+          esac
           curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 \
             "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/${asset}.zip" \
             --output "$RUNNER_TEMP/bun.zip"
@@ -420,10 +435,10 @@ jobs:
           peeled=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(printf '%s' "$ref" | jq -r .object.sha)" --jq '.object | select(.type=="commit") | .sha')
           [ "$peeled" = "$GITHUB_SHA" ] || { echo "Tag $tag points at ${peeled:-a non-commit}, not the built commit $GITHUB_SHA."; exit 1; }
           cd "$RUNNER_TEMP/dist"
-          sha256sum omp-v2-darwin-arm64 omp-v2-windows-x64.exe omp-compatible-v2.json > SHA256SUMS
+          sha256sum omp-v2-darwin-arm64 omp-v2-windows-x64.exe omp-v2-linux-x64 omp-v2-linux-arm64 omp-compatible-v2.json > SHA256SUMS
           test -s SHA256SUMS
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
             --draft --latest=false --verify-tag \
             --title "omp ${version}" \
             --notes "Ojak-patched omp ${version}. Requires the Ojak service version in omp-compatible-v2.json (minimumOjakService). Published by an Admin only after the checks in docs/release-policy.md; never marked latest." \
-            omp-v2-darwin-arm64 omp-v2-windows-x64.exe omp-compatible-v2.json SHA256SUMS
+            omp-v2-darwin-arm64 omp-v2-windows-x64.exe omp-v2-linux-x64 omp-v2-linux-arm64 omp-compatible-v2.json SHA256SUMS

@@ -25,7 +25,7 @@ pub fn all_from_previous_boot(identities: &[&ProcessIdentity]) -> bool {
     previous_boot(identities, &current.boot_id)
 }
 
-/// macOS는 `kern.bootsessionuuid`(부팅마다 새 UUID), Windows는 `PrefetchParameters\BootId`(부팅마다 증가하는 정수,
+/// macOS는 `kern.bootsessionuuid`, Linux는 `/proc/sys/kernel/random/boot_id`(둘 다 부팅마다 새 UUID), Windows는 `PrefetchParameters\BootId`(부팅마다 증가하는 정수,
 /// `bootid:N`)다. Windows는 실제 기록값이 `bootid:N` 형식이고 현재 값보다 작을 때만 이전 부팅으로 본다.
 /// 읽지 못한 값(`windows-…`)·같은 값·더 큰 값(시계·레지스트리 이상)은 근거가 아니다.
 pub fn previous_boot(identities: &[&ProcessIdentity], current: &str) -> bool {
@@ -61,7 +61,7 @@ pub fn background_exit_confirmed(native: &ProcessIdentity, background: &[Process
         return false;
     };
     // 이전 부팅의 프로세스와 그룹은 현재 부팅까지 살아남을 수 없습니다. 검증된 부팅 식별자(macOS)에서만 씁니다.
-    if cfg!(target_os = "macos") && current.boot_id != native.boot_id {
+    if cfg!(any(target_os = "macos", target_os = "linux")) && current.boot_id != native.boot_id {
         return true;
     }
     if inspect(native) != Liveness::Dead
@@ -71,7 +71,7 @@ pub fn background_exit_confirmed(native: &ProcessIdentity, background: &[Process
     {
         return false;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         // 실행기는 native PID를 그룹 ID로 사용합니다. 신호 0은 종료시키지 않습니다.
         // 기록된 자손이 죽었어도 같은 그룹의 새 자손이 남아 있으면 반환하지 않습니다.
@@ -79,7 +79,7 @@ pub fn background_exit_confirmed(native: &ProcessIdentity, background: &[Process
         result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
     // Windows는 프로세스 그룹 대신 서비스가 쥔 Job 핸들로 확인한다(Service::job_finished).
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         false
     }
@@ -113,7 +113,20 @@ pub fn is_child(child: &ProcessIdentity, supervisor: &ProcessIdentity) -> bool {
         }
         windows_parent_of(child).as_ref() == Some(supervisor) && inspect(child) == Liveness::Alive
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        if inspect(child) != Liveness::Alive || inspect(supervisor) != Liveness::Alive {
+            return false;
+        }
+        // 부모 PID는 부모가 끝나면 init(또는 subreaper)으로 바뀌므로 지금의 부모가 곧 supervisor일 때만 참이다.
+        let Ok(stat) = aam_protocol::proc_linux::read_stat(child.pid) else {
+            return false;
+        };
+        stat.parent == supervisor.pid
+            && child.started_at == stat.start_ticks.to_string()
+            && inspect(child) == Liveness::Alive
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (child, supervisor);
         false
@@ -187,7 +200,27 @@ pub fn is_descendant(child: &ProcessIdentity, ancestor: &ProcessIdentity) -> boo
         }
         false
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut current = child.clone();
+        for _ in 0..128 {
+            let Ok(stat) = aam_protocol::proc_linux::read_stat(current.pid) else {
+                return false;
+            };
+            if current.started_at != stat.start_ticks.to_string() || stat.parent <= 1 {
+                return false;
+            }
+            let Ok(parent) = process_identity(stat.parent) else {
+                return false;
+            };
+            if &parent == ancestor {
+                return inspect(child) == Liveness::Alive && inspect(ancestor) == Liveness::Alive;
+            }
+            current = parent;
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         false
     }

@@ -387,6 +387,10 @@ pub(crate) fn check_settings(tool: &str, profile: &Path, cwd: &Path) -> Result<(
             ] {
                 claude_config(&profile.join(name))?;
             }
+            // 조직 관리 설정 위치: macOS `/Library/Application Support/ClaudeCode`, Linux `/etc/claude-code`.
+            #[cfg(target_os = "linux")]
+            let managed = Path::new("/etc/claude-code");
+            #[cfg(not(target_os = "linux"))]
             let managed = Path::new("/Library/Application Support/ClaudeCode");
             claude_config(&managed.join("managed-settings.json"))?;
             if let Ok(entries) = fs::read_dir(managed.join("managed-settings.d")) {

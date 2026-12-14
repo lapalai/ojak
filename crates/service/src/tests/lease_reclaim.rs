@@ -31,7 +31,7 @@ fn state_of(fixture: &Fixture, id: &str) -> Session {
     lease(&fixture.service.lock().unwrap().connection, id).unwrap().session
 }
 /// 이미 끝난 프로세스의 identity(같은 pid·birth로는 다시 살아 있을 수 없다).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn dead_identity() -> ProcessIdentity {
     let mut child = std::process::Command::new("/bin/sleep").arg("0.05").spawn().unwrap();
     let identity = process_identity(child.id()).unwrap();
@@ -39,7 +39,7 @@ fn dead_identity() -> ProcessIdentity {
     identity
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn reclaim_frees_a_suspect_or_orphaned_lease_only_when_every_recorded_process_is_dead() {
     for state in ["SUSPECT", "ORPHANED"] {
@@ -59,7 +59,7 @@ fn reclaim_frees_a_suspect_or_orphaned_lease_only_when_every_recorded_process_is
     assert_eq!(reclaim(&fixture, &id).unwrap()["state"], "EXITED");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn reclaim_is_refused_when_any_recorded_process_is_alive_or_unknown() {
     let alive = process_identity(std::process::id()).unwrap();

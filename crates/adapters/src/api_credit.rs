@@ -127,7 +127,11 @@ pub fn identity_key(provider: ApiProvider, key: &str) -> String {
 fn unsupported() -> ApiError {
     ApiError::new(
         "PLATFORM_UNSUPPORTED",
-        "API 키 저장은 지금 macOS Keychain과 Windows 자격 증명 관리자만 지원해요. 이 OS에서는 API 크레딧 연결을 쓸 수 없어요.",
+        if cfg!(target_os = "linux") {
+            "Linux에서는 이 기기에 API 키를 저장하지 않아요. 기기 허브(aam hub join)의 API 키를 쓰세요."
+        } else {
+            "API 키 저장은 지금 macOS Keychain과 Windows 자격 증명 관리자만 지원해요. 이 OS에서는 API 크레딧 연결을 쓸 수 없어요."
+        },
     )
 }
 

@@ -161,9 +161,13 @@ fn app_data(home: &Path) -> PathBuf {
     {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming"))
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
         home.join("Library/Application Support")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()).unwrap_or_else(|| home.join(".config"))
     }
 }
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -9,8 +9,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // Native build outputs keep the upstream names; releases publish them under v2 names only.
 // Releases must never contain `omp-compatible.json` (schema 1) or the unversioned `omp-darwin-arm64` /
 // `omp-windows-x64.exe` names: deployed 18.12 updaters install those without checking the Ojak service version.
-const built = { 'darwin-arm64': 'omp-darwin-arm64', 'win32-x64': 'omp-windows-x64.exe' };
-const platforms = { 'darwin-arm64': 'omp-v2-darwin-arm64', 'win32-x64': 'omp-v2-windows-x64.exe' };
+const built = { 'darwin-arm64': 'omp-darwin-arm64', 'win32-x64': 'omp-windows-x64.exe', 'linux-x64': 'omp-linux-x64', 'linux-arm64': 'omp-linux-arm64' };
+const platforms = { 'darwin-arm64': 'omp-v2-darwin-arm64', 'win32-x64': 'omp-v2-windows-x64.exe', 'linux-x64': 'omp-v2-linux-x64', 'linux-arm64': 'omp-v2-linux-arm64' };
 export const MANIFEST_NAME = 'omp-compatible-v2.json';
 export const MINIMUM_OJAK_SERVICE = '0.22.2';
 
@@ -27,7 +27,25 @@ export async function packageCompatibleOmp(source, destination, platform = `${pr
     return result.stdout ?? '';
   };
   runChecked('bun', ['install', '--frozen-lockfile'], source);
-  runChecked('bun', ['run', 'build:native'], source);
+  if (platform === 'linux-x64') {
+    // The upstream host build emits only the AVX2 ("modern") addon on an AVX2 runner, and the compiled binary would then
+    // not load on x86-64 CPUs without AVX2. Build the x86-64-v2 addon first (the build names it after the runner's ISA, so
+    // rename it to the baseline name), then the normal host build; the binary embeds both and picks one at run time.
+    const natives = join(source, 'packages/natives/native');
+    const hostBuild = (env) => {
+      const result = run('bun', ['run', 'build:native'], { cwd: source, encoding: 'utf8', stdio: 'inherit', timeout: 90 * 60_000, env: { ...process.env, ...env } });
+      if (result.error || result.status !== 0) throw new Error(`bun failed: ${result.error?.message ?? result.status}`);
+    };
+    hostBuild({ RUSTFLAGS: '-C target-cpu=x86-64-v2' });
+    await rename(join(natives, 'pi_natives.linux-x64-modern.node'), join(natives, 'pi_natives.linux-x64-baseline.node')).catch(async (error) => {
+      if (error?.code !== 'ENOENT') throw error;
+      // A runner without AVX2 already names the v2 build "baseline".
+      await stat(join(natives, 'pi_natives.linux-x64-baseline.node'));
+    });
+    hostBuild({});
+  } else {
+    runChecked('bun', ['run', 'build:native'], source);
+  }
   runChecked('bun', ['scripts/ci-release-build-binaries.ts', '--targets', platform], source);
   const output = join(source, 'packages/coding-agent/binaries', built[platform]);
   const reported = runChecked(output, ['--version'], source, true).trim();

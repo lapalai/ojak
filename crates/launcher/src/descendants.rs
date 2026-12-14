@@ -125,7 +125,40 @@ impl Descendants {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    /// Linux: `/proc` 전체를 훑어 그룹·직계 자식을 얻는다. 목록을 읽지 못하면 불확실로 표시한다.
+    #[cfg(target_os = "linux")]
+    fn collect(&mut self, pid: u32, group: bool) {
+        let listed = if group {
+            aam_protocol::proc_linux::group_members(pid)
+        } else {
+            aam_protocol::proc_linux::children_of(pid)
+        };
+        let Ok(pids) = listed else {
+            self.uncertain = true;
+            return;
+        };
+        for pid in pids
+            .into_iter()
+            .filter(|p| *p > 0 && (self.root_exited || *p != self.root))
+        {
+            match process_identity(pid) {
+                Ok(identity) => {
+                    self.unidentified.remove(&pid);
+                    self.observed.insert(pid, identity);
+                }
+                Err(error) if error.code == "PROCESS_NOT_FOUND" => {
+                    self.unidentified.remove(&pid);
+                }
+                Err(_) => {
+                    if !self.observed.contains_key(&pid) {
+                        self.unidentified.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     fn collect(&mut self, _pid: u32, _group: bool) {
         self.uncertain = true;
     }
@@ -213,7 +246,7 @@ impl Descendants {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use std::{

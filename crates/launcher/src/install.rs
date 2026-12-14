@@ -10,18 +10,31 @@ use std::{
     path::{Path, PathBuf},
 };
 #[cfg(unix)]
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+#[cfg(target_os = "macos")]
 use std::{
-    os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 const OWNER: &str = "ai-account-manager";
+#[cfg(target_os = "macos")]
 const LABEL: &str = "ai.aam.service";
 const TOOLS: [&str; 2] = ["claude", "codex"];
 /// 이전 판이 등록했던 이름입니다. 설치·제거 때 앱 소유 링크만 정리하고 다시 만들지 않습니다.
 const LEGACY_TOOLS: [&str; 3] = ["grok", "agy", "omp"];
+
+#[cfg(target_os = "linux")]
+#[path = "install_linux.rs"]
+mod linux_install;
+#[cfg(target_os = "linux")]
+pub use linux_install::{service_install, service_status, service_stop, service_uninstall};
+#[cfg(target_os = "linux")]
+pub(crate) use linux_install::service_kickstart;
+#[cfg(target_os = "linux")]
+pub use linux_install::{systemd_unit_dir, systemd_user};
 
 #[cfg(unix)]
 #[path = "shell.rs"]
@@ -63,12 +76,12 @@ fn io_error(_: std::io::Error) -> ApiError {
     )
 }
 fn platform() -> Result<(), ApiError> {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         Ok(())
     } else {
         Err(error(
             "UNSUPPORTED_PLATFORM",
-            "서비스와 명령 연결 설치는 지금 macOS만 지원해요.",
+            "서비스와 명령 연결 설치는 지금 macOS와 Linux만 지원해요.",
         ))
     }
 }
@@ -549,7 +562,7 @@ pub fn integration_uninstall(paths: &Paths) -> Result<String, ApiError> {
     Ok("이 앱이 만든 명령만 지웠어요. 원래 CLI, 로그인, 셸 설정은 그대로 뒀어요. 앱의 PATH 연결은 aam shell uninstall로 뺄 수 있어요.".into())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn launchctl(args: &[String]) -> Result<bool, ApiError> {
     let mut child = Command::new("/bin/launchctl")
         .args(args)
@@ -575,15 +588,15 @@ fn launchctl(args: &[String]) -> Result<bool, ApiError> {
         }
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::geteuid() })
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn target() -> String {
     format!("{}/{}", domain(), LABEL)
 }
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -602,7 +615,7 @@ fn user_home() -> Result<PathBuf, ApiError> {
 
 /// 데몬이 CLI를 찾을 때 쓰는 고정 PATH. 설치 셸의 PATH는 넣지 않는다.
 /// `adapters/src/process.rs` search_dirs의 사용자 bin·시스템 경로와 맞춘다. nvm 디렉터리는 데몬이 HOME에서 직접 더한다.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn service_path(home: &Path) -> Result<String, ApiError> {
     let mut dirs = vec![
         home.join(".local/bin"),
@@ -615,7 +628,7 @@ fn service_path(home: &Path) -> Result<String, ApiError> {
         .map_err(|_| error("INVALID_PATH", "서비스 경로를 만들지 못했어요."))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn service_install(paths: &Paths) -> Result<String, ApiError> {
     platform()?;
     private_dir(&paths.home)?;
@@ -738,7 +751,7 @@ pub fn service_install(paths: &Paths) -> Result<String, ApiError> {
     Err(error("SERVICE_NOT_READY", "자동 실행은 등록했지만 서비스 연결을 확인하지 못했어요. aam service status와 앱 로그를 확인해 주세요."))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn service_status(paths: &Paths) -> Result<String, ApiError> {
     platform()?;
     let loaded = launchctl(&["print".into(), target()])?;
@@ -753,7 +766,7 @@ pub fn service_status(paths: &Paths) -> Result<String, ApiError> {
 /// 앱이 등록한 LaunchAgent만 `launchctl kickstart -k`로 다시 시작한다. 새 배정 차단·lease 검사는 호출한 쪽
 /// (`service_version::restart`)이 이미 했다. 앱이 설치한 기록과 plist가 그대로일 때만 하고, 실행 파일이 사라졌으면
 /// 서비스를 건드리지 않는다.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub(crate) fn service_kickstart(paths: &Paths) -> Result<(), ApiError> {
     platform()?;
     let Some(record): Option<ServiceInstall> = read_owned(&paths.home.join("service-install.json"))? else {
@@ -786,17 +799,17 @@ pub(crate) fn service_kickstart(paths: &Paths) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn service_uninstall(paths: &Paths) -> Result<String, ApiError> {
     service_shutdown(paths, true)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn service_stop(paths: &Paths) -> Result<String, ApiError> {
     service_shutdown(paths, false)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn service_shutdown(paths: &Paths, remove_installation: bool) -> Result<String, ApiError> {
     platform()?;
     let record_path = paths.home.join("service-install.json");
@@ -958,6 +971,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn service_path_is_a_fixed_safe_list() {
         let home = Path::new("/Users/example");

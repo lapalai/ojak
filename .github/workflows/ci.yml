@@ -97,3 +97,59 @@ jobs:
             target/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 7
+
+  # Linux는 헤드리스(aam, aam-service)만 지원한다. 데스크톱 앱(ai-account-manager)은 빌드하지 않는다.
+  linux-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Linux installer scenarios and omp packaging tests
+        run: node --test scripts/install-sh.test.mjs scripts/package-compatible-omp.test.mjs
+
+      - name: Cargo tests
+        run: cargo test --workspace --exclude ai-account-manager -- --test-threads=1
+
+  # 릴리스와 같은 기준선(ubuntu-22.04, glibc 2.35)에서 tarball을 만들어 ubuntu:22.04·debian:12 컨테이너에서 실행해 본다.
+  linux-glibc-gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build aam and aam-service
+        run: cargo build --release --locked -p aam-launcher -p aam-service
+
+      - name: Package and gate the tarball
+        run: |
+          set -eu
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
+          arch=$(uname -m)
+          out="$RUNNER_TEMP/linux-tarball"
+          scripts/linux-tarball.sh build "$version" "$out"
+          scripts/linux-tarball.sh gate "$out/ojak-${version}-linux-${arch}.tar.gz" "$version"

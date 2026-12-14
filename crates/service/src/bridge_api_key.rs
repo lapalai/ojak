@@ -95,7 +95,7 @@ pub(super) fn failure(code: &str) -> (u16, &'static str) {
         "PROFILE_IDENTITY_MISMATCH" => (409, "자격 증명 저장소의 API 키가 등록된 키와 달라요. Ojak → 연결에서 키를 다시 등록해 주세요."),
         "NATIVE_KEYCHAIN_LOCKED" => (503, "macOS 키체인에서 API 키를 읽지 못했어요. 키체인 잠금과 접근 권한을 확인해 주세요."),
         "NATIVE_CREDENTIAL_STORE_FAILED" => (503, "Windows 자격 증명 관리자에서 API 키를 읽지 못했어요. 현재 사용자 로그인과 접근 권한을 확인해 주세요."),
-        "PLATFORM_UNSUPPORTED" => (409, "이 OS에서는 API 키 저장을 지원하지 않아요."),
+        "PLATFORM_UNSUPPORTED" => (409, "이 OS에서는 이 기기에 API 키를 저장하지 않아요. Linux에서는 기기 허브의 API 키를 쓰세요."),
         "AUTH_OVERRIDE_CONFLICT" => (409, "Ojak 서비스 환경에 API 키·토큰·base URL 같은 인증 재정의가 있어 API 키를 내주지 않았어요. 해당 변수를 지운 뒤 서비스를 다시 시작해 주세요."),
         _ => (503, "API 키 계정 상태를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요."),
     }

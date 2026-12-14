@@ -2,6 +2,19 @@
 
 규칙은 `docs/release-policy.md`를 따른다.
 
+## 0.38.0 (2026-12-13)
+
+- **Linux 서버(Ubuntu 22.04+ / Debian 12+, x86_64·aarch64)에서 헤드리스로 동작합니다.** `aam`·`aam-service`·claude/codex shim·omp 브릿지가 돌고, `aam hub join`/`aam hub request`로 기기 허브에 붙어 허브의 구독 계정과 허브 API 키(0.37.0 중계)를 omp에서 쓸 수 있습니다. 데스크톱 앱은 Linux에 없습니다(이번 범위 밖).
+- 설치: `install.sh`가 Linux를 감지해 `ojak-<버전>-linux-<아키텍처>.tar.gz`(`aam`, `aam-service`)를 받아 SHA256을 확인하고 `~/.local/lib/ojak/<버전>/`에 풀어 `~/.local/bin/aam`·`aam-service`를 링크한 뒤 `aam setup`을 실행합니다. 로컬 파일로 설치하려면 `OJAK_LOCAL_TARBALL=<경로>`를 씁니다. sudo는 쓰지 않습니다. 배포 파일은 tarball뿐이고 `.deb`는 없습니다.
+- 서비스 상주는 `systemd --user` 유닛 `aam-service.service`입니다. `aam service install|uninstall|stop|restart|status`가 `systemctl --user`로 동작하고 끄기·재시작은 macOS와 같은 안전 검사(사용 중인 대화가 있으면 거절)를 거칩니다. 로그아웃 뒤에도 돌려야 하면 `loginctl enable-linger $USER`가 필요한데, **자동으로 켜지 않고 안내만 합니다.**
+- 경로: 데이터는 `$XDG_DATA_HOME/AI Account Manager`(기본 `~/.local/share/AI Account Manager`), 소켓은 그 안의 `run/`(경로 108바이트 제한을 확인합니다). 프로세스 감시는 macOS의 libproc 대신 `/proc`(시작 시각 + `boot_id`)을 씁니다. 소켓 상대 확인은 `SO_PEERCRED`입니다.
+- 터미널 PATH: bash 사용자는 `.bashrc`가 아니라 로그인 파일(`.bash_profile`·`.bash_login`·`.profile` 중 bash가 읽는 것)에 블록을 넣습니다. Ubuntu 기본 `.profile`이 `.bashrc` 뒤에 `~/.local/bin`을 PATH 앞에 붙여 `.bashrc`의 shim이 공식 CLI에 가려지기 때문입니다. zsh는 `.zshrc`입니다. **새 로그인 셸에서 적용됩니다.**
+- 인증: Claude는 `~/.claude/.credentials.json`, Codex는 `~/.codex/auth.json`(기존 규칙)을 읽습니다. **Linux에서는 이 기기에 API 키를 저장하지 않습니다**(키링·0600 파일 저장 모두 만들지 않았습니다). API 키가 필요하면 허브의 키를 쓰세요. `hub-client.json`은 지금처럼 사용자 전용 권한(0600) 파일입니다.
+- omp: **Linux는 원본 omp를 씁니다.** omp를 공식 방법으로 먼저 설치한 뒤 Ojak을 설치하세요(`omp update`로 원본 최신판을 받습니다). 원본에서는 작업 보존·하위 agent 생성 전 대기가 없고, 실행 여부 불명 요청의 재전송 차단은 원본의 오류 분류(Abort)에 기댑니다. 원본 19.6.0에서 응답 도중 끊김·502·출력 전 529를 `retry.modelFallback` 켬/끔으로 재현해 모델 요청이 1회임을 확인했습니다(19.4.0→19.6.0 분류 경로 변화 없음). `omp-release.yml`의 Linux 포크 자산(`omp-v2-linux-*`)은 준비만 했고 아직 게시하지 않았습니다.
+- **배포 바이너리는 Ubuntu 22.04(glibc 2.35) 기준으로 빌드합니다.** `release.yml`의 Linux 빌드는 `ubuntu-22.04`(x86_64)와 `ubuntu-22.04-arm`(aarch64) 러너이고, 만든 tarball을 `ubuntu:22.04`·`debian:12` 컨테이너(각 아키텍처 러너, 볼륨 없음)에 넣어 `aam --version`·`aam-service --version`·`aam setup --check`를 실행해 통과해야 서명·게시 후보가 됩니다. 요구 glibc가 2.35를 넘으면 실패합니다. `ci.yml`에도 같은 게이트와 `ubuntu-24.04` 테스트 job이 있습니다. `latest.json`(앱 업데이터)은 바꾸지 않았습니다.
+- 서비스 RPC·DB 형식은 바뀌지 않았습니다(서비스 재시작이 필요한 변경은 Linux 쪽 코드뿐입니다).
+- 검증: 이 Mac에서 Rust 워크스페이스·데스크톱 테스트·타입 검사를 돌렸습니다. Ubuntu 24.04 x86_64 기기(`try-ubuntu-remote`)에서 Ubuntu 22.04 컨테이너로 빌드한 바이너리(요구 glibc 2.34)를 `install.sh`(로컬 tarball)로 설치하고 `systemd --user`에서 서비스 실행·재시작 뒤 `aam setup --check`·`aam status`를 확인했으며 같은 기기에서 `cargo test`를 한 번 돌렸습니다. 같은 기기를 허브에 등록하고 원본 omp 19.6.0으로 `ojak-claude` 요청을 보내 허브 구독 계정(`aam omp-bridge status`의 source `hub`)으로 처리된 것을 확인했습니다. CI에서 Ubuntu 22.04·Debian 12 컨테이너 실행 게이트를 x86_64·aarch64 모두 통과했습니다. **확인하지 못한 것:** aarch64·Debian 12·Ubuntu 22.04 실기, 데스크톱 앱.
+
 ## 0.37.1 (2026-12-12)
 
 - 허브가 Claude 구독을 내주는 기기에, 한 번도 로그인하지 않은(로그인 필요 상태) Claude 프로필이 켜진 채 남아 있으면 구독 한도를 다 쓴 뒤에도 API 키(허브 키와 이 기기 키 모두)로 넘어가지 않던 문제를 고쳤습니다. "켜진 구독 연결이 고장 났으면 과금으로 넘어가지 않는다"는 안전장치가 이 프로필을 고장 난 구독으로 셌기 때문입니다. 이제 허브가 Claude를 내주는 동안에는 로그인이 확인되지 않은 프로필을 세지 않습니다. 허브가 없는 기기와, 로그인이 확인된 프로필의 연결이 빠진 경우는 예전처럼 막습니다.

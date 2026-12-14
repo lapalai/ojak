@@ -60,7 +60,7 @@ Get the installer from the [latest release](https://github.com/lapalai/ojak/rele
 | macOS | `Ojak_<version>_aarch64.dmg` | macOS 13+, Apple silicon (M-series) |
 | Windows (preview) | `Ojak_<version>_x64-setup.exe` | Windows 10 1809+ or Windows 11, x64; WebView2 required |
 
-No Intel Mac or Linux build is available. WebView2 is included with Windows 11; Windows 10 may need it installed separately.
+No Intel Mac build is available. Linux (Ubuntu 22.04+ / Debian 12+, x86_64 and aarch64) runs **headless only**: the `aam` CLI and background service, no desktop app. Install it with `install.sh` (see the [Linux notes](docs/usage.md)). WebView2 is included with Windows 11; Windows 10 may need it installed separately.
 
 ### macOS
 
