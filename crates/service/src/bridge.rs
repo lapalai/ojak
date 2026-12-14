@@ -1490,21 +1490,24 @@ impl Bridge {
     /// 원본 omp는 `omp update`로 Ojak 밖에서 바뀐다. 떠 있는 gateway는 옛 파일로 계속 돌아 새 모델 목록을 받지 못한다
     /// (예: Codex는 클라이언트 버전에 따라 목록을 주므로 옛 omp는 gpt-6.3-astra를 모른다). 실행 파일이 바뀐 것을 보면
     /// `aam omp-bridge update-omp`와 같은 안전한 재시작(`restart_gateways`)을 한다. 진행 중인 모델 요청이 있으면 거절되므로 다음 tick에 다시 본다.
-    fn follow_omp_replacement(&self) {
-        let Some(current) = omp_stamp() else { return };
+    /// `current`는 지금 omp 실행 파일의 정체(`omp_stamp`), `now`는 지금 시각이다(시험에서 바꿔 끼운다). 재시작했으면 참.
+    fn follow_omp_replacement(&self, current: Option<OmpStamp>, now: SystemTime) -> bool {
+        let Some(current) = current else { return false };
         let restart = {
             let mut state = self.state();
             let running = state.gateways.iter_mut().any(Gateway::running);
-            let (restart, record) = omp_restart_due(state.omp_stamp.as_ref(), &current, running, SystemTime::now());
+            let (restart, record) = omp_restart_due(state.omp_stamp.as_ref(), &current, running, now);
             if record {
                 state.omp_stamp = Some(current.clone());
             }
             restart
         };
-        // `restart_gateways`는 상태 잠금을 직접 잡으므로 잠금 밖에서 부른다.
+        // `restart_gateways`는 상태 잠금을 직접 잡으므로 잠금 밖에서 부른다. 거절되면(진행 중인 요청) 기록을 바꾸지 않아 다음 tick에 다시 시도한다.
         if restart && self.restart_gateways().is_ok() {
             self.state().omp_stamp = Some(current);
+            return true;
         }
+        false
     }
 
     fn tick(self: &Arc<Self>) {
@@ -1541,7 +1544,7 @@ impl Bridge {
             }
         }
         if !hub_only {
-            self.follow_omp_replacement();
+            self.follow_omp_replacement(omp_stamp(), SystemTime::now());
         }
         if !self.native_listening.load(Ordering::SeqCst) {
             // 내부 인증 broker는 loopback의 OS 할당 포트를 쓴다. gateway는 이 포트를 URL에 받는다.
@@ -6013,6 +6016,33 @@ mod tests {
         assert!(h.bridge.admission.models_fenced());
         h.bridge.release_fence(now_ms() + GATEWAY_RESTART_FENCE_MS);
         assert!(!h.bridge.admission.models_fenced());
+        wait_idle(&h.bridge);
+    }
+
+    /// 원본 omp 교체 따라가기: 모델 요청이 진행 중이면 gateway도 기록값도 그대로 두고(재시도를 잃지 않게),
+    /// 요청이 끝난 다음 tick에 정확히 한 번 다시 띄우며, 같은 파일로는 다시 띄우지 않는다.
+    #[test]
+    fn a_replaced_omp_waits_for_running_requests_then_restarts_gateways_exactly_once() {
+        let h = harness(Duration::from_secs(5));
+        let _gateway = synthetic_gateway(&h);
+        let now = SystemTime::now();
+        let stamp = |len: u64| OmpStamp { path: "/bin/omp".into(), len, modified: Some(now - Duration::from_secs(60)) };
+        let (old, new) = (stamp(1), stamp(2));
+        assert!(!h.bridge.follow_omp_replacement(Some(old.clone()), now), "처음 보면 기록만");
+        assert_eq!(h.bridge.state().omp_stamp, Some(old.clone()));
+
+        let mut running = h.bridge.admission.admit(admission::Scope::Public).unwrap();
+        running.promote().unwrap();
+        assert!(!h.bridge.follow_omp_replacement(Some(new.clone()), now));
+        assert!(h.bridge.state().gateways[0].running(), "요청 중에는 gateway를 그대로 둬요");
+        assert_eq!(h.bridge.state().omp_stamp, Some(old), "거절됐으면 기록을 바꾸지 않아 다음 tick에 다시 시도해요");
+        drop(running);
+
+        assert!(h.bridge.follow_omp_replacement(Some(new.clone()), now), "요청이 끝나면 다시 띄워요");
+        assert!(!h.bridge.state().gateways[0].running());
+        assert_eq!(h.bridge.state().omp_stamp, Some(new.clone()));
+        assert!(!h.bridge.follow_omp_replacement(Some(new), now), "같은 파일로는 다시 띄우지 않아요");
+        h.bridge.release_fence(now_ms() + GATEWAY_RESTART_FENCE_MS);
         wait_idle(&h.bridge);
     }
 
