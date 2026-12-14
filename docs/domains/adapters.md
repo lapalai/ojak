@@ -4,7 +4,7 @@
 공식 CLI(Claude Code, Codex, omp)를 다루는 라이브러리. 바이너리 탐지, 계정 identity·quota 조회, 등록·로그인·실행 계획, 설정 가져오기 미리보기, 인증 우회 안전 검사, takeover용 세션 소유자 찾기, omp 세션 읽기 전용 관측.
 
 ## 진입점 (`src/lib.rs`)
-`scan`(`:742`), `verify`(`:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `inspect_cli`(`:632`). 그 밖에 `observed::discover_sessions`(`observed.rs:141`), `takeover::session_owner`(`takeover.rs:162`), `settings::preview_settings`(`settings.rs:239`). 이 밖의 공개 함수(`native_access_staged`, `omp_inventory`, `same_login`, `relogin_plan`, `copy_conversation`, `share_extensions` 등)와 위치는 아래 트리에 있다.
+`scan`(`:742`), `verify`(`:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `inspect_cli`(`:632`). 그 밖에 `observed::discover_sessions`(`observed.rs:141`), `takeover::session_owner`(`crates/adapters/src/takeover.rs:162`), `settings::preview_settings`(`settings.rs:239`). 이 밖의 공개 함수(`native_access_staged`, `omp_inventory`, `same_login`, `relogin_plan`, `copy_conversation`, `share_extensions` 등)와 위치는 아래 트리에 있다.
 
 ## 바이너리 경로 (`crates/adapters/src/process.rs`)
 - `discover()`: `integration.json`의 `nativeBinaries`는 `version == 2`일 때만 믿고, 아니면 PATH를 찾는다. 반환값은 **진입 경로**(예: `~/.local/bin/claude` symlink).
@@ -83,7 +83,7 @@
 |---|---|---|
 | Module | ✅ | `crates/adapters/Cargo.toml:2` 패키지 `aam-adapters`, 버전은 `version.workspace`(워크스페이스 버전 0.17.0, `Cargo.toml:7`). 암묵 lib 타깃 `crates/adapters/src/lib.rs`이며 `lib.rs:1-19`가 모듈을 선언하고 공개 항목을 재노출한다. |
 | Function | ⚡ | 재노출된 공개 함수 26개는 모두 `Result<_, ApiError>` 등 타입 있는 시그니처이고, `///` rustdoc은 18개에만 있다. 없는 8개: `verify`(`lib.rs:992`), `build_launch_plan`(`:1035`), `register`(`:1110`), `enrollment_plan`(`:1241`), `native_access`(`access.rs:32`), `preview_settings`(`settings.rs:239`), `prepare_settings_import`(`:332`), `apply_settings_import`(`:336`). |
-| Example | 🚧 | README·`crates/adapters/tests/`·doctest 없음, `crates/adapters/examples/`에 추적되는 파일 없음. 사용 예는 크레이트 안 `#[test]` 87개(`src/*.rs`의 `mod tests` 등)뿐이다. |
+| Example | 🚧 | README·doctest 없음, `tests/`·`examples/` 폴더 없음. 사용 예는 크레이트 안 `#[test]` 87개(`src/*.rs`의 `mod tests` 등)뿐이다. |
 
 ```text
 aam-adapters v0.17.0 (crates/adapters/src/lib.rs)
