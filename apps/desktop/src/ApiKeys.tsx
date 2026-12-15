@@ -5,6 +5,7 @@ import { ApiKeyCreditDialog } from "./ApiCreditGrantPanel";
 import { RowMenu } from "./RowMenu";
 import { API_KEY_PROVIDERS, apiAccounts, apiCreditAmount, apiCreditNotes, apiCreditSpend, apiKeyAddParams, apiKeyCap, apiKeyTotals } from "./api-credit";
 import { keyCreditView } from "./credit-view";
+import { creditEstimateText } from "./credit-estimate";
 import { fullTime, privacyText, timeZoneLabel, useAction } from "./state";
 import { t } from "./i18n";
 import type { Account, ApiCreditGrantState, ApiKeyProvider, Snapshot } from "./types";
@@ -58,13 +59,13 @@ function KeyCredit({ account, snapshot }: { account: Account; snapshot: Snapshot
   const expired = view.state === "expired";
   const showStart = status ? status.state === "upcoming" : true;
   return <div className="api-key-credit">
-    {status ? <Badge tone={STATE_TONE[status.state]}>{t(`grant.state.${status.state}`)}</Badge> : <Badge>{t("apiKey.credit.statusUnknown")}</Badge>}
+    {status ? <Badge tone={STATE_TONE[status.state]}>{t(`grant.state.${status.state}`)}</Badge> : <Badge>{creditEstimateText(null)}</Badge>}
     {view.shared && <Badge tone="accent">{t("apiKey.credit.shared")}</Badge>}
     {showStart && <span>{t("grant.starts", { time: fullTime(grant.startsAt) })}</span>}
     <span className={expired ? "api-key-credit-expired" : undefined}>{t(expired ? "grant.expired" : "grant.expires", { time: fullTime(grant.expiresAt) })}{grant.expirySource === "billing-estimate" && <> <Badge tone="warning">{t("grant.estimateTag")}</Badge></>}</span>
-    {view.remainingUsd !== null && (expired
-      ? view.remainingUsd > 0 && <strong className="api-key-credit-expired">{t("apiKey.credit.lost", { amount: usdUsed(view.remainingUsd) })}</strong>
-      : <span>{t("apiKey.credit.remaining", { amount: usdUsed(view.remainingUsd) })}</span>)}
+    {expired
+      ? <strong className="api-key-credit-expired">{t("apiKey.credit.lost", { estimate: creditEstimateText(view.estimate) })}</strong>
+      : <span>{creditEstimateText(view.estimate)}</span>}
   </div>;
 }
 

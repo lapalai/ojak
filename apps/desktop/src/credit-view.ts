@@ -1,8 +1,8 @@
 import { allocationModeOf } from "./allocation-mode.ts";
 import { apiAccounts } from "./api-credit.ts";
 import { t } from "./i18n.ts";
-import { usdUsed } from "./limits.ts";
-import type { Account, ApiCreditGrantPolicy, ApiCreditGrantState, ApiCreditGrantStatus, ApiKeyProvider, Policy, ProactiveBlock } from "./types.ts";
+import { creditEstimateText } from "./credit-estimate.ts";
+import type { Account, ApiCreditGrantPolicy, ApiCreditGrantState, ApiCreditGrantStatus, ApiCreditProviderEstimate, ApiKeyProvider, CreditEstimate, Policy, ProactiveBlock } from "./types.ts";
 
 /// 구독 한도 뒤 유료로 넘어갈 수 있는 경로. 정책 스위치 하나가 경로 하나다.
 export type PaidRoute = "codexCredits" | "claudeExtra" | "claudeApi" | "openaiApi";
@@ -21,43 +21,38 @@ export function paidRoutes(policy: PaidPolicy): PaidRoute[] {
 type GrantSource = { policy: Pick<Policy, "apiCreditGrants">; apiCreditGrants?: ApiCreditGrantStatus[] };
 
 /// 키 하나의 크레딧 상태. `unset`은 금액·기간을 넣지 않은 키다(쓰면 그 조직 잔액·요금에서 나간다).
-/// 서비스가 계산한 상태가 없으면(이전 서비스) 시각으로 알 수 있는 시작 전·만료만 정하고 나머지는 `unknown`이다. 남은 금액은 서비스 값만 쓴다.
+/// 서비스가 계산한 상태가 없으면(이전 서비스) 시각으로 알 수 있는 시작 전·만료만 정하고 나머지는 `unknown`이다. 금액은 서비스가 계산한 추정(`estimate`)만 쓴다.
 export interface KeyCreditView {
   state: "unset" | "unknown" | ApiCreditGrantState;
   grant: ApiCreditGrantPolicy | null;
   status: ApiCreditGrantStatus | null;
-  remainingUsd: number | null;
-  /// 같은 입력을 쓰는 키가 여럿이다. 남은 금액은 키별이 아니라 그 입력 전체의 값이다.
+  /// 서비스가 계산한 이 입력의 추정 잔액. 상태가 없으면 null이라 "잔액 확인 필요"로 보인다.
+  estimate: CreditEstimate | null;
+  /// 같은 입력을 쓰는 키가 여럿이다. 추정 잔액은 키별이 아니라 그 입력 전체의 값이다.
   shared: boolean;
 }
 
 function grantView(grant: ApiCreditGrantPolicy, statuses: readonly ApiCreditGrantStatus[] | undefined, now: number): Omit<KeyCreditView, "grant" | "shared"> {
   const status = statuses?.find(item => item.id === grant.id) ?? null;
-  if (status) return { state: status.state, status, remainingUsd: status.remainingUsd };
+  if (status) return { state: status.state, status, estimate: status.estimate ?? null };
   const state = grant.expiresAt <= now ? "expired" : grant.startsAt > now ? "upcoming" : "unknown";
-  return { state, status: null, remainingUsd: null };
+  return { state, status: null, estimate: null };
 }
 
 export function keyCreditView(source: GrantSource, accountId: string, now: number): KeyCreditView {
   const grant = (source.policy.apiCreditGrants ?? []).find(item => item.accountIds.includes(accountId)) ?? null;
-  if (!grant) return { state: "unset", grant: null, status: null, remainingUsd: null, shared: false };
+  if (!grant) return { state: "unset", grant: null, status: null, estimate: null, shared: false };
   return { ...grantView(grant, source.apiCreditGrants, now), grant, shared: grant.accountIds.length > 1 };
 }
 
-/// 회사(공급자) 하나의 API 크레딧 요약. 금액은 입력(풀) 단위로 한 번만 더한다. 같은 입력을 쓰는 키가 여럿이어도 두 번 세지 않는다.
-/// 서비스 상태가 없는 입력의 금액은 모른다. 그 금액을 0으로 더하지 않고 개수로 따로 알려, 화면이 ‘확인 안 됨’·‘확인된 것만’을 구분하게 한다.
+/// 회사(공급자) 하나의 API 크레딧 요약. 잔액은 서비스가 계산한 공급자 추정(`snapshot.apiCreditEstimates`) 하나뿐이고 여기서 더하지 않는다.
+/// 이 구조는 잔액이 아닌 사실(가장 빠른 만료·만료로 못 쓴 풀·금액이 없는 키)만 모은다.
 export interface ProviderCredit {
   keys: number;
-  /// 남은 금액을 아는 진행 중 입력의 합계(추정). 그런 입력이 없으면 null이다.
-  leftUsd: number | null;
-  /// 기간 안인데 서비스 상태가 없어 남은 금액을 모르는 입력 수. 0이 아니면 `leftUsd`는 일부 합계다.
-  unknownPools: number;
-  /// 기간 안인 입력(금액을 모르는 것 포함) 가운데 가장 먼저 끝나는 시각.
+  /// 기간 안인 입력(진행 중이거나 상태를 모르는 것) 가운데 가장 먼저 끝나는 시각.
   nextExpiry: number | null;
-  /// 만료된 입력이 끝날 때 남아 있던 금액 합계(추정). 그만큼은 쓰지 못했다.
-  lostUsd: number;
-  /// 만료됐지만 서비스 상태가 없어 남은 금액을 모르는 입력 수. 0이 아니면 `lostUsd`는 일부 합계다.
-  lostUnknownPools: number;
+  /// 만료된 입력마다 끝날 때 남아 있던 추정 잔액. 상태가 없으면 null(잔액 확인 필요). 그만큼은 쓰지 못했다.
+  lost: (CreditEstimate | null)[];
   /// 배정에 포함된 키 중 금액·기간이 없는 키. 크레딧 기간을 모르므로 쓰면 그 조직 잔액·요금에서 나간다.
   unsetKeys: number;
 }
@@ -66,31 +61,27 @@ export function providerCredit(source: GrantSource & { accounts: readonly Accoun
   const keys = apiAccounts(source.accounts, provider);
   const ids = new Set(keys.map(key => key.id));
   const grants = (source.policy.apiCreditGrants ?? []).filter(grant => grant.accountIds.some(id => ids.has(id)));
-  const credit: ProviderCredit = { keys: keys.length, leftUsd: null, unknownPools: 0, nextExpiry: null, lostUsd: 0, lostUnknownPools: 0, unsetKeys: 0 };
+  const credit: ProviderCredit = { keys: keys.length, nextExpiry: null, lost: [], unsetKeys: 0 };
   for (const grant of grants) {
     const view = grantView(grant, source.apiCreditGrants, now);
-    const running = view.state === "active" || view.state === "unknown";
-    if (running) credit.nextExpiry = credit.nextExpiry === null ? grant.expiresAt : Math.min(credit.nextExpiry, grant.expiresAt);
-    if (running && view.remainingUsd !== null) credit.leftUsd = (credit.leftUsd ?? 0) + view.remainingUsd;
-    else if (running) credit.unknownPools += 1;
-    else if (view.state === "expired" && view.remainingUsd !== null) credit.lostUsd += view.remainingUsd;
-    else if (view.state === "expired") credit.lostUnknownPools += 1;
+    if (view.state === "active" || view.state === "unknown") credit.nextExpiry = credit.nextExpiry === null ? grant.expiresAt : Math.min(credit.nextExpiry, grant.expiresAt);
+    else if (view.state === "expired") credit.lost.push(view.estimate);
   }
   credit.unsetKeys = keys.filter(key => key.enabled && !grants.some(grant => grant.accountIds.includes(key.id))).length;
   return credit;
 }
 
-/// 회사 머리 아래 한 줄의 문장. 금액을 모르는 입력이 있으면 합계를 전체 잔액처럼 말하지 않는다.
+/// 회사 머리 아래 한 줄의 문장. 잔액은 서비스 추정(`estimate`) 그대로 `추정 $X · 확인 시각` 또는 `잔액 확인 필요`다. 앱과 트레이가 같은 값을 쓴다.
 /// `main`의 뒤에 붙일 만료 시각은 화면이 그린다(`showExpiry`).
-export function providerCreditText(credit: ProviderCredit): { main: string; showExpiry: boolean; warnings: string[] } {
-  const main = credit.leftUsd === null
-    ? credit.unknownPools > 0 ? t("usage.credit.unknown") : t("usage.credit.none")
-    : credit.unknownPools > 0 ? t("usage.credit.leftPartial", { amount: usdUsed(credit.leftUsd), count: credit.unknownPools }) : t("usage.credit.left", { amount: usdUsed(credit.leftUsd) });
-  const warnings: string[] = [];
-  if (credit.lostUsd > 0) warnings.push(t(credit.lostUnknownPools > 0 ? "usage.credit.lostPartial" : "usage.credit.lost", { amount: usdUsed(credit.lostUsd), count: credit.lostUnknownPools }));
-  else if (credit.lostUnknownPools > 0) warnings.push(t("usage.credit.lostUnknown", { count: credit.lostUnknownPools }));
+export function providerCreditText(credit: ProviderCredit, estimate: CreditEstimate | null | undefined): { main: string; showExpiry: boolean; warnings: string[] } {
+  const warnings = credit.lost.map(lost => t("usage.credit.lost", { estimate: creditEstimateText(lost) }));
   if (credit.unsetKeys > 0) warnings.push(t("usage.credit.unset", { count: credit.unsetKeys }));
-  return { main, showExpiry: credit.nextExpiry !== null, warnings };
+  return { main: t("usage.credit.line", { estimate: creditEstimateText(estimate) }), showExpiry: credit.nextExpiry !== null, warnings };
+}
+
+/// 공급자의 서비스 추정 잔액. 키가 등록된 공급자만 값이 있고, 없으면 null이다.
+export function providerEstimate(source: { apiCreditEstimates?: readonly ApiCreditProviderEstimate[] }, provider: ApiKeyProvider): CreditEstimate | null {
+  return source.apiCreditEstimates?.find(item => item.provider === provider)?.estimate ?? null;
 }
 
 /// ‘만료 전에 API 크레딧 쓰기’가 지금 이 공급자에서 실제로 동작하는지. 서비스가 계산한 입력별 판정을 믿고, 그 판정이 없는 이유(키·입력 없음)만 화면에서 정한다.

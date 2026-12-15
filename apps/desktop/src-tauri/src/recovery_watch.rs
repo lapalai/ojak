@@ -474,6 +474,8 @@ mod tests {
             openai_api_removed: None,
             api_credit_grants: Vec::new(),
             api_credit_billings: Vec::new(),
+            api_credit_estimates: Vec::new(),
+            model_routes: Vec::new(),
             service_version: None,
         }
     }

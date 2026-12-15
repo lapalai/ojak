@@ -10,7 +10,7 @@ import { MODE_TEXT, allocationModeOf } from "./allocation-mode";
 import { AllocationSettings, CreditSettings } from "./AllocationSettings";
 import { ApiCreditStatus } from "./ApiKeys";
 import { ApiKeyCreditDialog } from "./ApiCreditGrantPanel";
-import { keyCreditView, paidRoutes, providerCredit, providerCreditText } from "./credit-view";
+import { keyCreditView, paidRoutes, providerCredit, providerCreditText, providerEstimate } from "./credit-view";
 import { apiAccounts } from "./api-credit";
 import type { ApiKeyProvider } from "./types";
 import { FirstSuccessNotice, OnboardingCard } from "./OnboardingCard";
@@ -20,10 +20,10 @@ import { canonicalProvider, fullTime, groupAccounts, isCurrentGroup, projectName
 import type { AccountGroup } from "./state";
 import { PROVIDER_ORDER } from "./types";
 import type { Account, ApiError, Policy, Snapshot } from "./types";
-import { limitLabel, t } from "./i18n";
+import { limitName, t } from "./i18n";
 import { observedRouteModels } from "./usage-routes";
 import { allResting } from "./limits";
-import { compareRows, groupAlias, overviewOf, qualifiedLabel, quotaRows } from "./overview";
+import { compareRows, groupAlias, overviewOf, quotaRows } from "./overview";
 import { activeAccountWork } from "./usage-activity";
 import type { UsageRow } from "./overview";
 import tigerStrip from "./assets/tiger-strip.webp";
@@ -258,7 +258,7 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
     canPin: Boolean(row.group && pinMember(row.group, row.provider)) && !row.unknown, pinPending: pinAction.pending,
     onChoose: () => chooseAccount(row.provider), expiringBoosted: Boolean(snapshot.policy.expiringBoost) && allocationModeOf(snapshot.policy.allocationMode) === "smart",
     refreshing, onRefresh, onConnect, accounts: snapshot.accounts, onReload, watch,
-    credit: row.apiKeyId ? keyCreditView(snapshot, row.apiKeyId, now) : null,
+    credit: row.apiKeyId ? keyCreditView(snapshot, row.apiKeyId, now) : null, routes: snapshot.modelRoutes,
     onManageCredit: row.apiKeyId && online ? () => setCreditKey(row.apiKeyId!) : null,
   });
   const pickerRows = picker ? rows.filter(row => row.provider === picker.provider && row.group && !row.unknown && pinMember(row.group, picker.provider)) : [];
@@ -382,7 +382,7 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
             const limit = overview?.limit ?? overview?.modelLimit;
             return <label key={row.key} className={`${chosen ? "chosen" : ""}${eligible(row) ? "" : " unavailable"}`}><input type="radio" name="account-choice" value={member.id} aria-label={accountName(row, masked)} aria-describedby={`usage-choice-${member.id}`} checked={chosen} disabled={!eligible(row)} onChange={() => setDraftPin(member.id)} />
               <span><strong>{accountName(row, masked)}</strong><small id={`usage-choice-${member.id}`}>{overview?.state === "availableLow" ? t("usage.state.availableLow") : row.verdict ? t(`usage.verdict.${row.verdict.kind}`, { models: row.verdict.models.join(", ") }) : t("usage.verdict.unknown")}
-                {limit && <> · {limitLabel(qualifiedLabel(limit.label, limit.model))} {limit.spent ? t("usage.quota.spent") : t("usage.quota.left", { value: formatPercent(limit.left ?? 0) })}</>}
+                {limit && <> · {limitName(limit.label, limit.model)} {limit.spent ? t("usage.quota.spent") : t("usage.quota.left", { value: formatPercent(limit.left ?? 0) })}</>}
               </small></span></label>;
           })}
         </fieldset>{pickerStale && <p className="gate-reason" role="status">{t("routes.form.stale")}</p>}<ActionFeedback error={pinAction.error} message={null} /></div>
@@ -397,13 +397,13 @@ export function UsageView({ snapshot, masked, online, refreshing, onReload, onRe
 
 const CREDIT_PROVIDERS: Record<string, ApiKeyProvider> = { anthropic: "anthropic", openai: "openai" };
 
-/// 회사 묶음 머리 아래 API 크레딧 한 줄: 진행 중인 크레딧 남은 금액·가장 빠른 만료, 만료로 못 쓴 금액, 금액·기간 없는 키. 금액을 모르는 입력은 ‘확인 안 됨’으로 따로 말한다. 키가 없는 공급자에는 없다.
+/// 회사 묶음 머리 아래 API 크레딧 한 줄: 서비스가 계산한 추정 잔액(`추정 $X · 확인 시각` 또는 `잔액 확인 필요`)·가장 빠른 만료, 만료로 못 쓴 크레딧, 금액·기간 없는 키. 트레이와 같은 값이다. 키가 없는 공급자에는 없다.
 function ProviderCreditLine({ snapshot, provider }: { snapshot: Snapshot; provider: string }) {
   const apiProvider = CREDIT_PROVIDERS[provider];
   if (!apiProvider) return null;
   const credit = providerCredit(snapshot, apiProvider, snapshot.generatedAt);
   if (credit.keys === 0) return null;
-  const text = providerCreditText(credit);
+  const text = providerCreditText(credit, providerEstimate(snapshot, apiProvider));
   return <div className="provider-credit" role="note" aria-label={t("usage.detail.credit")}>
     <span>{text.main}{text.showExpiry && credit.nextExpiry !== null && <span className="muted"> · <time dateTime={new Date(credit.nextExpiry).toISOString()} title={fullTime(credit.nextExpiry)}>{t("usage.credit.nextExpiry", { time: relativeTime(credit.nextExpiry, true) })}</time></span>}</span>
     {text.warnings.map(warning => <span key={warning} className="provider-credit-warn">{warning}</span>)}

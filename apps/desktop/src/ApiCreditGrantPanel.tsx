@@ -6,6 +6,7 @@ import type { BillingFormError, CreditDraftBase, KeyGrantError } from "./api-cre
 import { apiAccounts, apiKeyProvider } from "./api-credit";
 import { fullTime, privacyText, timeZoneLabel, useAction } from "./state";
 import { t } from "./i18n";
+import { creditEstimateText } from "./credit-estimate";
 import { planLabel } from "./plan";
 import type { MessageKey } from "./i18n";
 import { usdLimit, usdUsed } from "./limits";
@@ -134,7 +135,7 @@ export function ApiKeyCreditDialog({ accountId, snapshot, online, masked, onRelo
             {members.length > 1 && <Badge tone="accent">{t("apiKey.credit.shared")}</Badge>}
           </div>
           <ul className="grant-facts" aria-label={t("grant.factsAria")}>
-            {status ? <li>{t("grant.remaining", { remaining: usdUsed(status.remainingUsd), budget: usdLimit(status.budgetUsd) })}</li> : <li>{t("apiKey.credit.statusUnknown")}</li>}
+            <li>{status ? t("grant.remaining", { estimate: creditEstimateText(status.estimate), budget: usdLimit(status.budgetUsd) }) : creditEstimateText(null)}</li>
             {status?.state === "active" && status.perDayUsd !== null && <li>{t("grant.perDay", { amount: usdUsed(status.perDayUsd) })}</li>}
             {(status ? status.state === "upcoming" : currentGrant.startsAt > snapshot.generatedAt) && <li>{t("grant.starts", { time: fullTime(currentGrant.startsAt) })}</li>}
             <li>{t((status ? status.state === "expired" : currentGrant.expiresAt <= snapshot.generatedAt) ? "grant.expired" : "grant.expires", { time: fullTime(currentGrant.expiresAt) })}{currentGrant.expirySource === "billing-estimate" && <> <span className="tag warning">{t("grant.estimateTag")}</span></>}</li>

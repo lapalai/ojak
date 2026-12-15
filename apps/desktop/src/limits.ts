@@ -12,7 +12,7 @@ export function bucketState(bucket: QuotaBucket, staleAfter: number, now = Date.
 }
 
 /// 팝오버에 그리는 한도 한 줄. `remaining`은 남은 %(0–100), 관측이 없으면 null.
-export interface Limit { key: string; label: string; remaining: number | null; resetsAt: number | null; relevant: boolean }
+export interface Limit { key: string; label: string; model: string | null; remaining: number | null; resetsAt: number | null; relevant: boolean }
 
 /// 버킷 상태(bucketState)를 받아 남은 %로 바꾼다. 소진은 0, 신선한 관측이 없으면 null.
 export function remainingOf(bucket: QuotaBucket, state: string): number | null {
@@ -59,7 +59,7 @@ export function limitsOf(buckets: QuotaBucket[], models: string[], stateOf: (buc
     const label = distinct && parts[index].length > 1 ? `${parts[index][0]} ${shorts[index]}` : shorts[index];
     const limited = bucket.model?.toLowerCase();
     const relevant = !limited || models.length === 0 || models.some(model => model.toLowerCase().includes(limited));
-    const limit = { key: bucket.id, label, remaining: remaining[index], resetsAt: bucket.resetsAt, relevant };
+    const limit = { key: bucket.id, label, model: bucket.model, remaining: remaining[index], resetsAt: bucket.resetsAt, relevant };
     const key = `${label}\u0000${bucket.model ?? ""}`;
     const existing = limits.get(key);
     if (!existing || (limit.remaining ?? 101) < (existing.remaining ?? 101)) limits.set(key, limit);

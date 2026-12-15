@@ -5,14 +5,17 @@ import { ActionFeedback, Busy, Sparkline } from "./components";
 import { ProviderLoginDialog } from "./LoginDialog";
 import { ResetCreditsPanel } from "./ResetCreditsPanel";
 import { reloginRequest } from "./login";
-import { fullTime, privacyText, projectName, providerColor, relativeTime, shortTime, toolNames, useAction } from "./state";
-import { limitLabel, t } from "./i18n";
+import { canonicalProvider, fullTime, privacyText, projectName, providerColor, relativeTime, shortTime, toolNames, useAction } from "./state";
+import { limitLabel, limitName, t } from "./i18n";
+import { routeNote } from "./model-routes";
+import type { RouteNote } from "./model-routes";
+import { creditEstimateText } from "./credit-estimate";
 import { summaryApiProvider } from "./api-credit";
 import { planLabel } from "./plan";
 import { creditCount, quotaReading, usdLimit, usdUsed } from "./limits";
-import { overviewOf, qualifiedLabel, quotaTone, rowOverride, watchable, watchedMembers } from "./overview";
-import type { Overview, RowOverride, Tone, UsageRow, When } from "./overview";
-import type { Account, AccountQuotaSummary as Verdict, ApiError, ToolStatus } from "./types";
+import { overviewOf, quotaTone, rowLimits, rowOverride, watchable, watchedMembers } from "./overview";
+import type { Overview, RowLimit, RowOverride, Tone, UsageRow, When } from "./overview";
+import type { Account, AccountQuotaSummary as Verdict, ApiError, ModelRoute, ToolStatus } from "./types";
 import type { AccountWork } from "./usage-activity";
 import type { KeyCreditView } from "./credit-view";
 
@@ -20,11 +23,11 @@ import type { KeyCreditView } from "./credit-view";
 function keyCreditLine(credit: KeyCreditView): { text: string; tone: "good" | "warn" | "muted" } {
   switch (credit.state) {
     case "unset": return { text: t("usage.keyCredit.unset"), tone: "warn" };
-    case "active": return credit.remainingUsd === null ? { text: t("apiKey.credit.statusUnknown"), tone: "muted" } : { text: t("usage.keyCredit.left", { amount: usdUsed(credit.remainingUsd) }), tone: "good" };
-    case "expired": return { text: credit.remainingUsd !== null && credit.remainingUsd > 0 ? t("usage.keyCredit.expired", { amount: usdUsed(credit.remainingUsd) }) : t("usage.keyCredit.expiredUnknown"), tone: "warn" };
+    case "active": return { text: creditEstimateText(credit.estimate), tone: credit.estimate?.usd == null ? "muted" : "good" };
+    case "expired": return { text: t("usage.keyCredit.expired", { estimate: creditEstimateText(credit.estimate) }), tone: "warn" };
     case "exhausted": return { text: t("usage.keyCredit.exhausted"), tone: "muted" };
     case "upcoming": return { text: t("usage.keyCredit.upcoming", { time: shortTime(credit.grant!.startsAt) }), tone: "muted" };
-    case "unknown": return { text: t("apiKey.credit.statusUnknown"), tone: "muted" };
+    case "unknown": return { text: creditEstimateText(null), tone: "muted" };
   }
 }
 
@@ -138,6 +141,8 @@ export interface AccountDetailsProps {
   watch: WatchControl;
   /// API 키 행의 크레딧 상태. 구독 행은 null이다.
   credit: KeyCreditView | null;
+  /// 서비스가 계산한 최근 쓴 모델별 경로. 소진된 모델 한도 아래에 "지금 어떻게 동작하는지"를 적는 근거다. 이전 서비스는 없다.
+  routes: readonly ModelRoute[] | undefined;
   /// 이 키의 금액·기간을 연다. 서비스가 꺼져 있거나 구독 행이면 null이다.
   onManageCredit: (() => void) | null;
 }
@@ -145,6 +150,23 @@ export interface AccountDetailsProps {
 export interface AccountRowProps extends AccountDetailsProps {
   selected: boolean;
   onSelect: (trigger: HTMLButtonElement) => void;
+}
+
+/// 소진된 한도 아래 한 줄. 서비스가 실제로 그렇게 동작한다고 계산했을 때만 쓴다(`routeNote`가 null이면 아무것도 적지 않는다).
+function routeNoteText(note: RouteNote, verdict: Verdict | null): string {
+  const model = note.model.charAt(0).toUpperCase() + note.model.slice(1);
+  if (note.kind === "apiCredit") return t("usage.route.apiCredit", { model });
+  if (note.kind === "paid") return t(verdict?.kind === "extra" ? "usage.route.extra" : verdict?.kind === "credits" ? "usage.route.credits" : "usage.route.paid", { model });
+  if (note.kind === "others") return t("usage.route.others", { model, count: note.count });
+  return t("usage.route.none", { model });
+}
+
+function limitLine(item: RowLimit, key: string, tone: string) {
+  const { quota, reading } = item;
+  return <div className={`acc-mini-quota ${tone}${item.blocking ? " blocking" : ""}`} key={key}>
+    <div className="lim"><span className="lim-label">{limitName(quota.label, quota.bucket.model)}</span><b>{reading.spent ? t("usage.quota.spent") : t("usage.quota.left", { value: formatPercent(reading.left ?? 0) })}</b></div>
+    <div className={`bar mini ${tone}`} aria-hidden="true"><i style={{ width: `${reading.left ?? 0}%` }} /></div>
+  </div>;
 }
 
 function sharedProfileCount(row: UsageRow): number {
@@ -164,11 +186,8 @@ export function AccountRow(props: AccountRowProps) {
   const special = specialStatus(row, props.credit);
   const status = !online ? t("usage.dashboard.offline") : special ? special.text : overview && row.verdict ? stateLabel(overview, row.verdict) : row.notes[0] ?? t("account.unknown");
   const tone = !online ? "neutral" : special?.tone ?? overview?.tone ?? "neutral";
-  const common = row.quotas.flatMap(quota => {
-    const reading = quotaReading(quota.bucket, quota.state);
-    return !quota.bucket.model && reading.confirmed ? [{ quota, reading }] : [];
-  }).sort((a, b) => Number(b.quota.label === overview?.limit?.label) - Number(a.quota.label === overview?.limit?.label)).slice(0, 2);
-  const modelLimit = overview?.modelLimit;
+  const limits = rowLimits(row.quotas);
+  const provider = row.group ? canonicalProvider(row.group.primary.provider) : row.provider;
   return <div className={`acc${selected ? " selected" : ""}${row.off ? " off" : ""}`} data-tone={special?.tone ?? overview?.tone ?? "neutral"}>
     <div className="acc-head" onClick={event => { if (!(event.target as HTMLElement).closest("button, input, a, label") && button.current) props.onSelect(button.current); }}>
       <button ref={button} type="button" className="acc-name" aria-expanded={selected} aria-controls={selected ? "usage-account-detail" : undefined}
@@ -182,14 +201,14 @@ export function AccountRow(props: AccountRowProps) {
       <div className="acc-limit">{row.hub ? <span className="muted">{row.hub.auth === "failing" || row.off ? "—" : t("usage.hub.quotaUnknown")}</span> : props.credit ? (() => {
         const line = keyCreditLine(props.credit);
         return <span className={`acc-credit ${line.tone}`}>{line.text}</span>;
-      })() : common.length ? common.map(({ quota, reading }) => {
-        const tone = quotaTone(reading, overview?.blockedBy ?? null, reserve);
-        return <div className={`acc-mini-quota ${tone}`} key={quota.label}>
-          <div className="lim"><span className="lim-label">{limitLabel(quota.label)}</span><b>{reading.spent ? t("usage.quota.spent") : t("usage.quota.left", { value: formatPercent(reading.left ?? 0) })}</b></div>
-          <div className={`bar mini ${tone}`} aria-hidden="true"><i style={{ width: `${reading.left ?? 0}%` }} /></div>
+      })() : limits.length ? limits.map(item => {
+        const tone = item.blocking ? "bad" : quotaTone(item.reading, overview?.blockedBy ?? null, reserve);
+        const note = item.blocking && item.quota.bucket.model ? routeNote(item.quota.bucket.model, props.routes, canonicalProvider, provider) : null;
+        return <div className="acc-limit-item" key={item.quota.bucket.id}>
+          {limitLine(item, item.quota.bucket.id, tone)}
+          {note && <small className="lim-note">{routeNoteText(note, row.verdict)}</small>}
         </div>;
-      }) : !modelLimit && <span className="muted">{t("usage.limit.none")}</span>}
-        {!props.credit && modelLimit && <small className="lim-model">{limitLabel(qualifiedLabel(modelLimit.label, modelLimit.model))} · {modelLimit.spent ? t("usage.quota.spent") : t("usage.quota.left", { value: formatPercent(modelLimit.left ?? 0) })}</small>}
+      }) : <span className="muted">{t("usage.limit.none")}</span>}
       </div>
       <div className="acc-when">{props.credit?.grant && (props.credit.state === "active" || props.credit.state === "unknown")
         ? <time dateTime={new Date(props.credit.grant.expiresAt).toISOString()} title={fullTime(props.credit.grant.expiresAt)}>{t("usage.keyCredit.expires", { time: shortTime(props.credit.grant.expiresAt) })}</time>
@@ -300,8 +319,8 @@ export function AccountDetails(props: AccountDetailsProps) {
             const shown = !reading.confirmed
               ? (spent ? t("usage.quota.lastSeenSpent") : left === null ? "—" : t("usage.quota.lastSeen", { value: formatPercent(left) }))
               : spent ? t("usage.quota.spent") : left === null ? "—" : t("usage.quota.left", { value: formatPercent(left) });
-            return <div className={`q ${tone} ${quota.bucket.model ? "sub" : ""} ${reading.confirmed ? "" : "stale"}`} key={quota.label} title={t("usage.quotaTitle", { label: limitLabel(quota.bucket.label), observed: fullTime(quota.bucket.observedAt), reset: fullTime(quota.bucket.resetsAt) })}>
-              <span>{limitLabel(qualifiedLabel(quota.label, quota.bucket.model))}</span>
+            return <div className={`q ${tone} ${quota.bucket.model ? "sub" : ""} ${reading.confirmed ? "" : "stale"}`} key={quota.bucket.id} title={t("usage.quotaTitle", { label: limitLabel(quota.bucket.label), observed: fullTime(quota.bucket.observedAt), reset: fullTime(quota.bucket.resetsAt) })}>
+              <span>{limitName(quota.label, quota.bucket.model)}</span>
               <div className="bar"><i style={{ width: `${left ?? 0}%` }} /></div>
               <b>{shown}</b>
               <small className="quota-reset">

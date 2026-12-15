@@ -123,10 +123,34 @@ export interface ApiCreditBillingStatus {
 export type ApiCreditGrantState = "upcoming" | "active" | "exhausted" | "expired";
 export type ProactiveBlock = "OPT_IN_OFF" | "MODE" | "NO_KEY" | "GRANT_NONE" | "GRANT_PENDING" | "GRANT_EXPIRED" | "GRANT_EXHAUSTED" | "GRANT_UNMETERED" | "MONTHLY_LIMIT" | "AHEAD_OF_PACE";
 
+/// API 크레딧 추정 잔액. 사람이 Console에서 확인해 넣은 금액에서 Ojak이 센 사용액만 뺀 값이며 실시간 확정 잔액이 아니다.
+/// 서비스가 계산하고 앱·트레이가 같은 값을 보여 준다. `usd`가 null이면 금액을 말하지 않는다(사용량 미확인·입력 없음).
+export interface CreditEstimate { usd: number | null; confirmedAt: number | null }
+export interface ApiCreditProviderEstimate { provider: ApiKeyProvider; estimate: CreditEstimate }
+
+/// 모델 경로가 가리키는 한도 하나. `window`는 서비스가 라벨에서 가른 종류다.
+export interface RouteLimit { remainingPercent: number; model: string | null; window: "weekly" | "five-hour" | "other"; label: string; resetsAt: number | null }
+/// 최근 쓴 모델 하나가 새 대화에서 갈 경로. 서비스가 브릿지 배정과 같은 규칙으로 계산했다.
+/// `subscription`: 구독 계정이 받음 · `paid`: Codex 크레딧·Claude 추가 사용량 · `api-credit`: API 키 · `none`: 쓸 수 있는 경로 없음.
+export interface ModelRoute {
+  provider: string;
+  model: string;
+  path: "subscription" | "paid" | "api-credit" | "none";
+  usable: number;
+  total: number;
+  roomiest: RouteLimit | null;
+  tightest: RouteLimit | null;
+  blockedBy: RouteLimit | null;
+  nextResetAt: number | null;
+  lastUsedAt: number;
+}
+
 /// 서비스가 매 스냅샷마다 계산한 API 크레딧 풀 상태(`policy.apiCreditGrants`와 같은 순서·같은 id). 사용액은 Ojak 추정치이며 Console 잔액이 아니다.
 export interface ApiCreditGrantStatus {
   id: string;
   accountIds: string[];
+  /// 이 풀의 추정 잔액. 이전 서비스는 없어 "잔액 확인 필요"로 본다.
+  estimate?: CreditEstimate;
   source: "manual";
   state: ApiCreditGrantState;
   budgetUsd: number;
@@ -281,6 +305,10 @@ export interface Snapshot {
   apiCreditGrants?: ApiCreditGrantStatus[];
   /// 구독 계정별 결제일 기반 만료 추정(`policy.apiCreditBillings`와 같은 순서).
   apiCreditBillings?: ApiCreditBillingStatus[];
+  /// API 키가 등록된 공급자별 추정 잔액. 앱·트레이가 이 값만 보여 준다. 이전 서비스는 없다.
+  apiCreditEstimates?: ApiCreditProviderEstimate[];
+  /// 최근 15분에 쓴 모델별 경로. 이전 서비스는 없다.
+  modelRoutes?: ModelRoute[];
   /// 서비스 실행 파일의 버전. 이 필드가 없는 이전 서비스는 알 수 없음으로 본다.
   serviceVersion?: string;
 }

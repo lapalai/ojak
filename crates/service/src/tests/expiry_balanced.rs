@@ -775,3 +775,31 @@ fn use_before_reset_never_opens_paid_fallbacks_and_rule_boundaries_hold() {
     assert!(!scheduler::chose_api_credit(&mixed));
     assert!(mixed.candidates.iter().all(|candidate| candidate.account_id != "api"));
 }
+
+/// 스냅샷의 `apiCreditEstimates`는 앱·트레이가 함께 쓰는 유일한 크레딧 잔액이다. 확인한 금액에서 Ojak이 센 사용액만 뺀 추정치이고,
+/// 사용량을 읽지 못한 요청이 있거나 입력이 없으면 금액을 말하지 않는다. 키가 없는 공급자는 담기지 않는다.
+#[test]
+fn snapshot_credit_estimate_is_confirmed_amount_minus_counted_spend_and_unknown_when_unmetered_or_unset() {
+    let fixture = Fixture::new();
+    let now = now_ms();
+    for key in ["a1", "a2", "b"] {
+        fixture.save(&api_account(key, now));
+    }
+    let estimate = |fixture: &Fixture| fixture.service.snapshot().unwrap().api_credit_estimates;
+    // 키는 있지만 확인한 금액이 없으면 금액을 모른다.
+    assert_eq!(estimate(&fixture), vec![aam_protocol::ApiCreditProviderEstimate { provider: "anthropic".into(), estimate: Default::default() }]);
+    let org_a = update(&fixture, pool_input(&["a1", "a2"], 50.0, now - HOUR, now + 10 * DAY)).unwrap().api_credit_grants[0].id.clone();
+    update(&fixture, pool_input(&["b"], 100.0, now - HOUR, now + 20 * DAY)).unwrap();
+    spend(&fixture, "a1", Some(10.0));
+    spend(&fixture, "a2", Some(15.0));
+    let total = estimate(&fixture);
+    assert_eq!(total.len(), 1, "OpenAI 키가 없으면 OpenAI는 담지 않는다");
+    assert_eq!(total[0].estimate.usd, Some(125.0));
+    let confirmed = pool(&fixture, &org_a).confirmed_at;
+    assert!(confirmed > 0);
+    // 여러 풀이면 가장 오래된 확인 시각이다.
+    assert_eq!(total[0].estimate.confirmed_at, stored_policy(&fixture).api_credit_grants.iter().map(|grant| grant.confirmed_at).min());
+    // 사용량을 읽지 못한 요청이 한 번이라도 있으면 그 공급자의 금액은 믿지 않는다.
+    spend(&fixture, "b", None);
+    assert_eq!(estimate(&fixture)[0].estimate, Default::default());
+}

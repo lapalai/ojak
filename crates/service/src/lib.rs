@@ -661,6 +661,13 @@ impl Service {
             .collect();
         let quota_summaries = quota_summary::summaries_with(&accounts, &policy, bridge.as_ref().map_or(&[], |status| status.blocks.as_slice()), now, &ledger);
         let api_credit_grants = scheduler::grant_statuses(&policy, &ledger, &accounts, now);
+        let api_credit_estimates = scheduler::credit_estimates(&api_credit_grants, &accounts);
+        let managed: Vec<(String, String)> = sessions
+            .iter()
+            .filter(|session| session.state == "ACTIVE" && session.model != aam_protocol::NATIVE_DEFAULT_MODEL)
+            .filter_map(|session| accounts.iter().find(|account| account.id == session.account_id).map(|account| (account.provider.clone(), session.model.clone())))
+            .collect();
+        let model_routes = self.bridge.get().map_or_else(Vec::new, |bridge| bridge.model_routes(&accounts, &policy, &ledger, &managed, now));
         let api_credit_billings = scheduler::billing_statuses(&policy, &accounts, now);
         Ok(Snapshot {
             version: PROTOCOL_VERSION,
@@ -680,6 +687,8 @@ impl Service {
             openai_api_removed: (openai_removed.used_usd > 0.0 || openai_removed.unmetered_requests > 0).then_some(openai_removed),
             api_credit_grants,
             api_credit_billings,
+            api_credit_estimates,
+            model_routes,
             service_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         })
     }

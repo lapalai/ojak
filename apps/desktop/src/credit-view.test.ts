@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { balanceStatus, keyCreditView, paidRoutes, providerCredit, providerCreditText } from "./credit-view.ts";
+import { balanceStatus, keyCreditView, paidRoutes, providerCredit, providerCreditText, providerEstimate } from "./credit-view.ts";
+import { creditEstimateText } from "./credit-estimate.ts";
 import { dictionaries, locale } from "./i18n.ts";
 import type { Account, ApiCreditGrantPolicy, ApiCreditGrantStatus, Policy, ProactiveBlock } from "./types.ts";
 
@@ -18,65 +19,73 @@ test("only the OpenAI API switch on still counts as paid fallback allowed", () =
   assert.deepEqual(paidRoutes({ useCreditsAfterLimit: true, useExtraUsageAfterLimit: true, useApiCreditAfterLimit: true, useOpenaiApiAfterLimit: true }), ["codexCredits", "claudeExtra", "claudeApi", "openaiApi"]);
 });
 
-test("a pool shared by several keys is counted once, expired leftovers are reported as lost, other providers are ignored", () => {
-  const accounts = [key("a1", "anthropic"), key("a2", "anthropic"), key("a3", "anthropic"), key("a4", "anthropic", false), key("o1", "openai")];
-  const policy = { apiCreditGrants: [
-    grant("shared", ["a1", "a2"], { expiresAt: NOW + 3 * DAY }),
-    grant("old", ["a3"], { expiresAt: NOW - DAY }),
-    grant("oa", ["o1"], { expiresAt: NOW + DAY }),
-  ] } as Policy;
-  const statuses = [status("shared", ["a1", "a2"], "active", 150), status("old", ["a3"], "expired", 179.45), status("oa", ["o1"], "active", 60)];
-  const claude = providerCredit({ accounts, policy, apiCreditGrants: statuses }, "anthropic", NOW);
-  assert.equal(claude.leftUsd, 150);
-  assert.equal(claude.nextExpiry, NOW + 3 * DAY);
-  assert.equal(claude.lostUsd, 179.45);
-  // 꺼진 키(a4)는 쓰이지 않으므로 미등록 위험에 넣지 않는다.
-  assert.equal(claude.unsetKeys, 0);
-  assert.equal(claude.keys, 4);
-  const openai = providerCredit({ accounts, policy, apiCreditGrants: statuses }, "openai", NOW);
-  assert.deepEqual([openai.leftUsd, openai.nextExpiry, openai.lostUsd], [60, NOW + DAY, 0]);
-});
-
 const text = (key: keyof typeof dictionaries.en, params: Record<string, string | number> = {}) => {
   const message = dictionaries[locale][key];
   const raw = typeof message === "string" ? message : Number(params.count) === 1 ? message.one : message.other;
   return raw.replace(/\{(\w+)\}/g, (_, name: string) => String(params[name]));
 };
 
-test("without service status the summary says the balance is unknown, never 'no credit' or $0", () => {
-  const accounts = [key("a1", "anthropic"), key("a2", "anthropic"), key("a3", "anthropic")];
-  const policy = { apiCreditGrants: [grant("g", ["a1"], { expiresAt: NOW + 2 * DAY }), grant("old", ["a3"], { expiresAt: NOW - DAY })] } as Policy;
-  const summary = providerCredit({ accounts, policy }, "anthropic", NOW);
-  assert.deepEqual([summary.leftUsd, summary.unknownPools, summary.nextExpiry, summary.lostUsd, summary.lostUnknownPools, summary.unsetKeys], [null, 1, NOW + 2 * DAY, 0, 1, 1]);
-  const shown = providerCreditText(summary);
-  assert.equal(shown.main, text("usage.credit.unknown"));
-  assert.notEqual(shown.main, text("usage.credit.none"));
-  assert.equal(shown.showExpiry, true);
-  assert.deepEqual(shown.warnings, [text("usage.credit.lostUnknown", { count: 1 }), text("usage.credit.unset", { count: 1 })]);
-  assert.equal(keyCreditView({ policy }, "a1", NOW).state, "unknown");
-  assert.deepEqual([keyCreditView({ policy }, "a3", NOW).state, keyCreditView({ policy }, "a3", NOW).remainingUsd], ["expired", null]);
-  assert.equal(keyCreditView({ policy }, "a2", NOW).state, "unset");
+const CONFIRMED = Date.UTC(2026, 10, 7, 9, 5);
+/// 서비스가 계산한 추정(`estimate`)을 단 풀 상태. 금액을 모르면 usd가 null이다.
+const estimated = (usd: number | null, over: Partial<ApiCreditGrantStatus> = {}): Partial<ApiCreditGrantStatus> =>
+  ({ estimate: { usd, confirmedAt: usd === null ? null : CONFIRMED }, ...over });
+const stamp = (at: number) => { const date = new Date(at); const two = (value: number) => String(value).padStart(2, "0"); return `${two(date.getMonth() + 1)}/${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`; };
+
+test("the provider line shows the service estimate as an estimate with its confirmation time, and lists expiry and unset keys separately", () => {
+  const accounts = [key("a1", "anthropic"), key("a2", "anthropic"), key("a3", "anthropic"), key("a4", "anthropic", false), key("o1", "openai")];
+  const policy = { apiCreditGrants: [
+    grant("shared", ["a1", "a2"], { expiresAt: NOW + 3 * DAY }),
+    grant("old", ["a3"], { expiresAt: NOW - DAY }),
+    grant("oa", ["o1"], { expiresAt: NOW + DAY }),
+  ] } as Policy;
+  const statuses = [
+    status("shared", ["a1", "a2"], "active", 150, null, estimated(150)),
+    status("old", ["a3"], "expired", 179.45, null, estimated(179.45)),
+    status("oa", ["o1"], "active", 60, null, estimated(60)),
+  ];
+  const claude = providerCredit({ accounts, policy, apiCreditGrants: statuses }, "anthropic", NOW);
+  assert.equal(claude.nextExpiry, NOW + 3 * DAY);
+  assert.deepEqual(claude.lost, [{ usd: 179.45, confirmedAt: CONFIRMED }]);
+  // 꺼진 키(a4)는 쓰이지 않으므로 미등록 위험에 넣지 않는다.
+  assert.equal(claude.unsetKeys, 0);
+  assert.equal(claude.keys, 4);
+  const shown = providerCreditText(claude, { usd: 150, confirmedAt: CONFIRMED });
+  assert.equal(shown.main, text("usage.credit.line", { estimate: text("credit.estimate", { amount: "$150.00", time: stamp(CONFIRMED) }) }));
+  assert.deepEqual(shown.warnings, [text("usage.credit.lost", { estimate: text("credit.estimate", { amount: "$179.45", time: stamp(CONFIRMED) }) })]);
+  const openai = providerCredit({ accounts, policy, apiCreditGrants: statuses }, "openai", NOW);
+  assert.deepEqual([openai.nextExpiry, openai.lost], [NOW + DAY, []]);
 });
 
-test("when only some pools have service status the total is labeled as confirmed-only", () => {
-  const accounts = [key("a1", "anthropic"), key("a2", "anthropic"), key("a3", "anthropic"), key("a4", "anthropic")];
-  const policy = { apiCreditGrants: [
-    grant("known", ["a1"]), grant("newer", ["a2"], { expiresAt: NOW + DAY }),
-    grant("lostKnown", ["a3"], { expiresAt: NOW - DAY }), grant("lostNew", ["a4"], { expiresAt: NOW - DAY }),
-  ] } as Policy;
-  // 서비스 상태는 일부 입력에만 있다(예: 방금 저장해 아직 계산되지 않은 입력).
-  const statuses = [status("known", ["a1"], "active", 120), status("lostKnown", ["a3"], "expired", 40)];
-  const summary = providerCredit({ accounts, policy, apiCreditGrants: statuses }, "anthropic", NOW);
-  assert.deepEqual([summary.leftUsd, summary.unknownPools, summary.nextExpiry, summary.lostUsd, summary.lostUnknownPools], [120, 1, NOW + DAY, 40, 1]);
-  const shown = providerCreditText(summary);
-  assert.equal(shown.main, text("usage.credit.leftPartial", { amount: "$120.00", count: 1 }));
-  assert.notEqual(shown.main, text("usage.credit.left", { amount: "$120.00" }));
-  assert.deepEqual(shown.warnings, [text("usage.credit.lostPartial", { amount: "$40.00", count: 1 })]);
-  // 모든 입력의 상태가 있으면 일반 문구다.
-  const full = providerCreditText(providerCredit({ accounts: accounts.slice(0, 1), policy: { apiCreditGrants: [grant("known", ["a1"])] } as Policy, apiCreditGrants: statuses }, "anthropic", NOW));
-  assert.deepEqual([full.main, full.warnings], [text("usage.credit.left", { amount: "$120.00" }), []]);
-  // 진행 중 입력이 없으면 '없음'이다.
-  assert.equal(providerCreditText(providerCredit({ accounts: [key("x", "anthropic")], policy: { apiCreditGrants: [] } as unknown as Policy }, "anthropic", NOW)).main, text("usage.credit.none"));
+test("an unmetered, missing or not-yet-calculated estimate never shows an amount, only 'balance needs checking'", () => {
+  const accounts = [key("a1", "anthropic"), key("a2", "anthropic"), key("a3", "anthropic")];
+  const policy = { apiCreditGrants: [grant("g", ["a1"], { expiresAt: NOW + 2 * DAY }), grant("old", ["a3"], { expiresAt: NOW - DAY })] } as Policy;
+  const needs = text("credit.needsCheck");
+  // 서비스 상태가 아예 없는 이전 서비스.
+  const noService = providerCredit({ accounts, policy }, "anthropic", NOW);
+  assert.deepEqual([noService.nextExpiry, noService.lost, noService.unsetKeys], [NOW + 2 * DAY, [null], 1]);
+  const shown = providerCreditText(noService, undefined);
+  assert.equal(shown.main, text("usage.credit.line", { estimate: needs }));
+  assert.equal(shown.showExpiry, true);
+  assert.deepEqual(shown.warnings, [text("usage.credit.lost", { estimate: needs }), text("usage.credit.unset", { count: 1 })]);
+  assert.doesNotMatch(shown.main, /\$/);
+  // 사용량을 읽지 못한 요청이 있어 서비스가 금액을 비운 경우(unmetered)도 같다.
+  const unmetered = status("g", ["a1"], "active", 90, null, { unmetered: true, unmeteredRequests: 2, ...estimated(null) });
+  assert.equal(creditEstimateText(unmetered.estimate), needs);
+  assert.equal(creditEstimateText(null), needs);
+  assert.equal(creditEstimateText({ usd: 5, confirmedAt: null }), needs);
+  assert.equal(creditEstimateText({ usd: null, confirmedAt: CONFIRMED }), needs);
+  assert.equal(keyCreditView({ policy }, "a1", NOW).state, "unknown");
+  assert.deepEqual([keyCreditView({ policy }, "a3", NOW).state, keyCreditView({ policy }, "a3", NOW).estimate], ["expired", null]);
+  assert.equal(keyCreditView({ policy }, "a2", NOW).state, "unset");
+  assert.equal(keyCreditView({ policy, apiCreditGrants: [unmetered] }, "a1", NOW).estimate?.usd, null);
+});
+
+test("the app reads the provider balance from the same service value the tray gets", () => {
+  const snapshot = { apiCreditEstimates: [{ provider: "anthropic" as const, estimate: { usd: 7, confirmedAt: CONFIRMED } }] };
+  assert.deepEqual(providerEstimate(snapshot, "anthropic"), { usd: 7, confirmedAt: CONFIRMED });
+  assert.equal(providerEstimate(snapshot, "openai"), null);
+  assert.equal(providerEstimate({}, "anthropic"), null);
+  assert.equal(creditEstimateText(providerEstimate(snapshot, "anthropic")), text("credit.estimate", { amount: "$7.00", time: stamp(CONFIRMED) }));
 });
 
 test("spend-ahead status names the provider switch, the missing credit, and prefers the running pool's reason", () => {
