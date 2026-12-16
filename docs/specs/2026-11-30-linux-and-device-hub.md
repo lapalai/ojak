@@ -8,7 +8,7 @@ scope: linux-port + same-user-multi-device
 
 # Linux 지원과 기기 허브 (한 번 로그인, 모든 기기 사용)
 
-상태: 2·3단계 일부를 구현했다(0.32.0, 아래 §9). 4단계(API 키 중계)는 0.37.0에서 구현했다(§9). 1단계(Linux 헤드리스)는 0.38.0에서 구현했다(§9). 5단계는 설계만 있다. 기기와 허브 사이 연결은 2026-12-01에 Tailscale에서 **Cloudflare Tunnel + Access 서비스 토큰**으로 바꿨다(§5 "연결 방식 결정"). 110 서버에는 아직 설치하지 않았고, 실제 Access 정책 뒤에서와 실제 계정으로 기기 사이 토큰 발급을 확인하지 않았다. 아래 "확인된 사실"은 2026-11-30에 공식 문서와 이 저장소 코드로 확인한 것이고, "미검증"은 실측해야 한다.
+상태: 2·3단계 일부를 구현했다(0.32.0, 아래 §9). 4단계(API 키 중계)는 0.37.0에서 구현했다(§9). 1단계(Linux 헤드리스)는 0.38.0에서 구현했다(§9). 5단계(`claude` CLI)는 2026-12-16 검토 끝에 **구현하지 않기로 했다**(§10 "결정됨"). 기기와 허브 사이 연결은 2026-12-01에 Tailscale에서 **Cloudflare Tunnel + Access 서비스 토큰**으로 바꿨다(§5 "연결 방식 결정"). 110 서버에는 아직 설치하지 않았고, 실제 Access 정책 뒤에서와 실제 계정으로 기기 사이 토큰 발급을 확인하지 않았다. 아래 "확인된 사실"은 2026-11-30에 공식 문서와 이 저장소 코드로 확인한 것이고, "미검증"은 실측해야 한다.
 
 ## 1. 쉽게 보는 방향
 
@@ -32,7 +32,7 @@ scope: linux-port + same-user-multi-device
 - 인증 정보를 기기마다 복사·동기화하는 방식, AWS Secrets Manager를 주 저장소로 쓰는 방식(§3 참고).
 - 다른 사용자와의 계정 공유, 팀 기능.
 
-나중 단계(§9의 4단계): 원본 `claude` CLI에 허브 발급 토큰을 넣는 경로.
+원본 `claude` CLI가 허브 구독 계정을 쓰게 하는 경로(§9의 5단계)도 제외한다(2026-12-16 검토, §10 "결정됨").
 
 ## 3. 확인된 사실과 근거
 
@@ -178,7 +178,7 @@ flowchart LR
 2. **`aam-hub`와 기기 등록**: 구현(0.32.0). `crates/hub`, loopback listen + Cloudflare Access 확인, 초대 문자열 페어링, 폐기, 기기 쪽 `aam hub join|leave|status`. 발급 기록은 stderr의 사건 로그(등록·폐기·인증 실패)까지만 있고 계정별 발급 내역은 남기지 않는다.
 3. **omp 구독 경로**: 일부 구현(0.32.0). 기기 gateway가 허브에서 access token을 받아 Claude·OpenAI 모델을 호출한다. **배정과 사용량을 허브로 모으는 부분은 미구현**이다(기기는 허브 계정의 한도를 모른 채 고르고, 허브는 기기의 사용을 보지 못한다).
 4. **API 키 중계**: 구현(0.37.0). 허브가 `GET /hub/v1/accounts`에 `apiAccounts`(구독 `accounts`와 별개 배열)를 더하고, `POST /hub/v1/api/<id>/<경로>`가 모델 요청을 허브 서비스의 `/relay/<id>/<경로>`(허브의 키 gateway)로 중계한다. 기기는 gateway 없이 허브 API 키를 후보로만 올리고(기기 자신의 키가 먼저), 응답 스트림을 loopback 어댑터로 기존 응답 처리에 태운다. 금액·월 상한·키 거절·잔액 소진 판정의 정본은 허브다. 허브·기기 모두 0.37.0이어야 하며 어느 쪽이 0.36.x면 API 계정 0개로 동작한다. 재시도는 "보내기 전 실패"와 허브가 `submitted:false`로 보장한 거절에서만 다음 후보로 넘어가고, 그 밖의 이상은 실행 결과 불명으로 끝낸다. `native/` 경로는 API 키 계정 ID를 받지 않는다(서비스의 `/native/<API 키 계정>`이 키를 내주므로).
-5. **`claude` CLI**(선택): 미구현. 아래 미검증 1·2를 먼저 푼다.
+5. **`claude` CLI**: **하지 않기로 결정**(2026-12-16). 허용되는 방식이 없다(§10 "결정됨").
 
 각 단계는 앞 단계 없이 배포해도 기존 동작을 깨지 않아야 한다. `hub-client.json`이 없는 기기와 `aam-hub`를 띄우지 않은 기기는 0.31.0과 같게 동작한다.
 
@@ -213,3 +213,8 @@ flowchart LR
 - 기기와 허브 사이는 Cloudflare Tunnel + Access 서비스 토큰이다(2026-12-01, 같은 날의 Tailscale 결정을 바꿈). 기기에는 따로 깔 것이 없다. 본인만 쓰는 기기에만 붙인다.
 - 맥북은 지금 로그인을 유지하고 허브 연결을 더한다. 같은 계정이 양쪽에 있으면 맥북 쪽을 쓴다(2026-12-01).
 - 2·3단계를 1단계(Linux)보다 먼저 한다(2026-12-01).
+- **원본 `claude` CLI가 허브 구독 계정으로 동작하게 하는 기능은 만들지 않는다**(2026-12-16 검토, 위 미검증 1·2는 이 결정으로 닫는다).
+  - 방식 (a) 기기 로컬 relay(`ANTHROPIC_BASE_URL` + 더미 인증)와 (b) 허브 access token 주입(`CLAUDE_CODE_OAUTH_TOKEN`) 모두 기기에서 사용자가 Anthropic의 로그인 흐름을 거치지 않았는데 구독 자격 증명으로 요청을 보내게 하는 일이다. [법적·규정 준수 안내](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)는 제3자가 "route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users"하는 것과 "collect, store, or intermediate Claude.ai credentials or session tokens"를 허용하지 않고, "sign-in to a Claude account must complete through Anthropic's own flow"라고 한다. 허용하는 것은 "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription"이다. 본인 계정·본인 기기여도 허브가 access token을 다른 기기의 `claude`에 내주는 것은 이 범위에 들지 않는다고 판단했고, 문서에 "본인 기기 간 공유" 예외는 없다.
+  - (a)는 구독 로그인이 없는 `claude`가 구독 모드로 동작하려면 가짜 자격 증명(더미 `CLAUDE_CODE_OAUTH_TOKEN`)과 `ANTHROPIC_BASE_URL`이 필요하고, relay가 진짜 access token을 끼워 넣어야 한다. [LLM gateway 문서](https://code.claude.com/docs/en/llm-gateway#subscriptions-and-gateways)는 base URL만 바꾸는 경우를 "저장된 claude.ai 로그인이 그대로 활성 자격 증명"인 경우로 설명하고, 게이트웨이가 `Authorization`과 OAuth `anthropic-beta`를 전달해야 한다고 한다. 즉 문서가 다루는 것은 **그 기기 사용자가 직접 로그인한** 경우뿐이다. 또 `ANTHROPIC_BASE_URL`·`ANTHROPIC_AUTH_TOKEN`은 CLAUDE.md의 `AUTH_OVERRIDE_CONFLICT` 대상이라, Ojak이 넣은 것과 사용자가 넣은 것을 가르는 예외를 새로 만들어야 하고 그 예외가 곧 인증 대체 경로다.
+  - (b)는 access token이 몇 시간이면 만료되고 `CLAUDE_CODE_OAUTH_TOKEN`은 [세션 중 갱신되지 않으며](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token) refresh token은 허브 밖으로 나가지 않는다는 원칙과 맞지 않는다. 환경 변수로 넣으면 프로세스 환경(`ps eww`·자식 프로세스)에 비밀이 남는다. 1년짜리 `claude setup-token`은 사용자가 그 기기에서 직접 만들어 쓰는 도구이고, 허브가 대신 내주는 용도가 아니다.
+  - 허용되는 대안은 두 가지뿐이다. 그 기기에서 `claude auth login`으로 사용자가 직접 로그인하거나(지금 방식), Console API 키를 쓰는 것이다. 후자는 [같은 문서](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)가 "billed to the key owner"인 한 허용한다고 쓴 경로이고 `ANTHROPIC_BASE_URL`+gateway 인증은 문서화된 방식이다. 하지만 구독이 아니라 API 요금이고, 0.37.0의 API 키 중계(omp 전용)와 `claude -p` 비대화형 제한과 별도로 설계해야 해서 이 검토 범위가 아니다. 필요하면 새 설계 문서로 다룬다.
