@@ -47,11 +47,6 @@ export interface Overview {
   when: When | null;
 }
 
-/// 모델 전용 한도는 모델 이름을 앞에 붙여 계정 전체 한도로 읽히지 않게 한다. 라벨에 이미 모델 이름이 있으면 그대로 쓴다.
-export function qualifiedLabel(label: string, model: string | null): string {
-  return model && !label.toLowerCase().includes(model.toLowerCase()) ? `${model} ${label}` : label;
-}
-
 export function windowKind(label: string): WindowKind {
   const text = label.toLowerCase();
   if (/주간|weekly|7[\s-]?day|\b7d\b|\b1w\b/.test(text)) return "weekly";
@@ -67,14 +62,16 @@ export function quotaRows(buckets: QuotaBucket[], staleAfter: number, now = Date
   const shorts = parts.map(segments => segments[segments.length - 1]);
   const rows = new Map<string, Quota>();
   buckets.forEach((bucket, index) => {
-    const siblings = buckets.filter((_, otherIndex) => otherIndex !== index && shorts[otherIndex] === shorts[index]);
+    // 모델 전용 한도와 공용 한도는 모델 이름(`Opus 주간`)이 구분해 주므로 공급자 원문 앞부분(`Claude 7 Day`)을 붙여 가르지 않는다.
+    const siblings = buckets.filter((other, otherIndex) => otherIndex !== index && shorts[otherIndex] === shorts[index] && Boolean(other.model) === Boolean(bucket.model));
     const sameValue = siblings.every(other => other.usedPercent !== null && bucket.usedPercent !== null && Math.abs(other.usedPercent - bucket.usedPercent) < 0.5);
     const duplicate = siblings.length > 0 && !sameValue && parts[index].length > 1;
     const label = duplicate ? `${parts[index][0]} ${shorts[index]}` : shorts[index];
     const state = bucketState(bucket, staleAfter, now);
     const value = bucket.usedPercent !== null && Number.isFinite(bucket.usedPercent) ? bucket.usedPercent : null;
-    const existing = rows.get(label);
-    if (!existing || (value ?? -1) > (existing.value ?? -1)) rows.set(label, { label, value, state, bucket });
+    const rowKey = `${label}\u0000${bucket.model ?? ""}`;
+    const existing = rows.get(rowKey);
+    if (!existing || (value ?? -1) > (existing.value ?? -1)) rows.set(rowKey, { label, value, state, bucket });
   });
   return [...rows.values()];
 }
@@ -160,6 +157,20 @@ export function criticalLimit(quotas: readonly Quota[]): CriticalLimit | null {
 /// 모델 전용 한도 중 신선하게 확인한 가장 적게 남은 것. 계정 전체 한도로 읽히지 않도록 따로 둔다.
 export function modelLimitOf(quotas: readonly Quota[]): CriticalLimit | null {
   return tightest(confirmedQuotas(quotas).filter(item => item.quota.bucket.model));
+}
+
+/// 계정 행에 보일 한도 한 줄. `blocking`은 소진된 한도다: 공용 한도면 계정이, 모델 한도면 그 모델이 지금 막혀 있다.
+export interface RowLimit { quota: Quota; reading: QuotaReading; blocking: boolean }
+
+/// 계정 행에 함께 보일 한도: 신선하게 확인한 공용 한도(최대 2)와 모델 전용 한도(최대 2). 공용 한도를 먼저, 각 묶음에서는 소진된 것·적게 남은 것 순이다.
+/// 소진된 한도가 지금 이 계정(또는 그 모델)을 막고 있는 한도라 호출하는 쪽이 강조한다. 확인하지 못한 한도는 값을 말하지 않으므로 넣지 않는다.
+export function rowLimits(quotas: readonly Quota[]): RowLimit[] {
+  const order = (a: { quota: Quota; reading: QuotaReading }, b: { quota: Quota; reading: QuotaReading }) =>
+    Number(b.reading.spent) - Number(a.reading.spent) || (a.reading.left as number) - (b.reading.left as number)
+    || Number(windowKind(b.quota.label) === "weekly") - Number(windowKind(a.quota.label) === "weekly");
+  const items = confirmedQuotas(quotas);
+  const pick = (model: boolean) => items.filter(item => Boolean(item.quota.bucket.model) === model).sort(order).slice(0, 2);
+  return [...pick(false), ...pick(true)].map(item => ({ ...item, blocking: item.reading.spent }));
 }
 
 /// 새 작업을 막는 한도: 소진된 공용 한도 중 가장 늦게 풀리는 것(그 한도가 풀려야 다시 쓸 수 있다). 같으면 주간을 먼저 본다.

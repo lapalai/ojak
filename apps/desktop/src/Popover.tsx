@@ -6,11 +6,15 @@ import type { UpdateStatus } from "./api";
 import { bucketState, canonicalProvider, groupAccounts, isCurrentGroup, providerColor, providerNames, relativeTime, useBridge, useSnapshot } from "./state";
 import { creditCount, limitsOf, remainingTone as tone, tightestOf, usdLimit, usdUsed } from "./limits";
 import type { Limit } from "./limits";
+import type { CreditEstimate } from "./types";
 import type { AccountQuotaSummary, Snapshot } from "./types";
 import { apiCreditNotes } from "./api-credit";
 import type { ApiCreditNote } from "./api-credit";
 import ojakIcon from "./assets/ojak-icon.png";
-import { t, limitLabel } from "./i18n";
+import { t, limitName } from "./i18n";
+import { creditEstimateText } from "./credit-estimate";
+import { providerEstimate } from "./credit-view";
+import { divertedModel } from "./model-routes";
 import { UPDATE_CHECK_INTERVAL_MS, updateBadgeVisible } from "./updates";
 
 /// 메뉴바 팝오버: "지금 쓰는 서비스가 얼마나 남았나"에만 답한다. 계정 수·요청 수는 대시보드 몫이다.
@@ -41,7 +45,7 @@ function paidBadge(summary: AccountQuotaSummary | undefined): PaidBadge | null {
   if (credits && !credits.active) return { label: t("usage.credits.hint"), title: t("usage.credits.hintTitle") };
   return null;
 }
-interface ProviderCard { provider: string; accounts: AccountLine[]; tightest: number | null; inUse: boolean; apiCredit: ApiCreditNote | null }
+interface ProviderCard { provider: string; accounts: AccountLine[]; tightest: number | null; inUse: boolean; apiCredit: ApiCreditNote | null; credit: CreditEstimate | null; diverted: string[] }
 
 function buildCards(snapshot: Snapshot, sessions: { provider: string; email: string; model: string; lastUsedAt: number }[], masked: boolean): ProviderCard[] {
   const now = Date.now();
@@ -55,8 +59,15 @@ function buildCards(snapshot: Snapshot, sessions: { provider: string; email: str
       if (now - session.lastUsedAt <= IN_USE_MS && canonicalProvider(session.provider) === provider && group.keys.includes(session.email.toLowerCase())) models.add(session.model);
     }
     for (const session of snapshot.sessions) if (session.state === "ACTIVE" && ids.has(session.accountId) && session.model !== "native-default") models.add(session.model);
-    const limits = limitsOf(group.buckets, [...models], bucket => bucketState(bucket, staleAfter));
-    const card = cards.get(provider) ?? { provider, accounts: [], tightest: null, inUse: false, apiCredit: null };
+    // 모델 한도가 소진돼도 서비스가 그 모델을 API 크레딧·크레딧으로 계속 처리한다고 계산했으면 구독 한도 0%는 막힘이 아니다. 대표값에서 빼고 흐리게만 보인다.
+    const diverted = new Set<string>();
+    const limits = limitsOf(group.buckets, [...models], bucket => bucketState(bucket, staleAfter)).map(limit => {
+      if (!limit.model || !divertedModel(limit.model, snapshot.modelRoutes, canonicalProvider, provider)) return limit;
+      diverted.add(limit.model);
+      return { ...limit, relevant: false };
+    });
+    const card = cards.get(provider) ?? { provider, accounts: [], tightest: null, inUse: false, apiCredit: null, credit: null, diverted: [] };
+    for (const model of diverted) if (!card.diverted.includes(model)) card.diverted.push(model);
     const summary = snapshot.quotaSummaries?.find(item => group.members.some(member => item.accountIds.includes(member.id)));
     const line = { key: group.key, name: group.email ?? "", models: [...models], limits, tightest: limits.length ? tightestOf(limits) : null, inUse: models.size > 0, paid: paidBadge(summary) };
     card.accounts.push(line);
@@ -65,10 +76,12 @@ function buildCards(snapshot: Snapshot, sessions: { provider: string; email: str
   }
   // 등록한 API 키(구독 계정이 아님)가 지금 쓰이거나 상한에 닿았으면 그 공급자 카드(Claude→anthropic, Codex→openai) 아래에 한 줄로 알린다. 금액은 그 공급자 키의 합계이고 다른 공급자의 키는 섞지 않는다.
   for (const note of apiCreditNotes(snapshot)) {
-    const card = cards.get(note.provider) ?? { provider: note.provider, accounts: [], tightest: null, inUse: false, apiCredit: null };
+    const card = cards.get(note.provider) ?? { provider: note.provider, accounts: [], tightest: null, inUse: false, apiCredit: null, credit: null, diverted: [] };
     card.apiCredit = note;
     cards.set(note.provider, card);
   }
+  // API 키가 등록된 공급자는 추정 잔액을 보인다(앱과 같은 서비스 값). 금액을 모르면 '잔액 확인 필요'다.
+  for (const card of cards.values()) card.credit = card.provider === "anthropic" || card.provider === "openai" ? providerEstimate(snapshot, card.provider) : null;
   return [...cards.values()]
     .filter(card => FOCUS_PROVIDERS.includes(card.provider) || card.inUse)
     .map(card => {
@@ -104,7 +117,7 @@ function Line({ line, reserve }: { line: AccountLine; reserve: number }) {
     {line.paid && <div className="pop-paid" title={line.paid.title ?? undefined}>{line.paid.label}</div>}
     {open && line.models.length > 0 && <div className="pop-account-model">{line.models.join(", ")}</div>}
     {open && line.limits.map(limit => <div key={limit.key} className={`pop-limit${limit.relevant ? "" : " dim"}`}>
-      <span className="pop-limit-label">{limitLabel(limit.label)}</span>
+      <span className="pop-limit-label">{limitName(limit.label, limit.model)}</span>
       <Bar value={limit.remaining} reserve={reserve} />
       <span className={`pop-limit-value ${tone(limit.remaining, reserve)}`}>{limit.remaining === null ? t("popover.check") : `${Math.round(limit.remaining)}%`}</span>
       <span className="pop-limit-reset">{limit.resetsAt && limit.remaining !== null ? relativeTime(limit.resetsAt, true) : ""}</span>
@@ -188,7 +201,9 @@ export function Popover() {
           <span className={`pop-big ${tone(card.tightest, reserve)}`}>{card.tightest === null ? "—" : `${Math.round(card.tightest)}%`}<small>{t("popover.left")}</small></span>
         </div>
         {card.accounts.map(line => <Line key={line.key} line={line} reserve={reserve} />)}
+        {card.diverted.map(model => <div className="pop-paid" key={model}>{t("popover.divertedNote", { model: `${model.charAt(0).toUpperCase()}${model.slice(1)}` })}</div>)}
         {card.apiCredit && <div className="pop-paid" title={t(card.apiCredit.reasonKey)}>{card.apiCredit.label}</div>}
+        {card.credit && <div className="pop-credit">{t("popover.credit", { estimate: creditEstimateText(card.credit) })}</div>}
       </article>)}
       </>}
     </div></div>

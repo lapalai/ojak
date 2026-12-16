@@ -144,34 +144,6 @@ fn hide_popover(app: tauri::AppHandle) {
     }
 }
 
-/// 브릿지 공급자 ID를 계정 저장소의 provider 값으로 맞춘다(`apps/desktop/src/state.ts` providerAliases와 같은 표).
-fn account_provider(bridge: &str) -> &str {
-    match bridge {
-        "openai-codex" => "openai",
-        "google-antigravity" => "google",
-        "xai-oauth" => "xai",
-        "zai" => "other",
-        other => other,
-    }
-}
-
-/// 계정의 남은 한도(%). 모든 모델에 걸리는 한도와, 지금 쓰는 모델에만 걸리는 한도(Fable 주간 등) 중 가장 적게 남은 값.
-/// 신선한 관측이 하나도 없으면 `None`.
-fn remaining_percent(account: &aam_protocol::Account, model: &str, stale_ms: i64, now: i64) -> Option<f64> {
-    account
-        .buckets
-        .iter()
-        .filter(|bucket| bucket.model.as_deref().is_none_or(|limited| model.to_ascii_lowercase().contains(&limited.to_ascii_lowercase())))
-        .filter(|bucket| {
-            matches!(bucket.status.as_str(), "known" | "exhausted")
-                && now.saturating_sub(bucket.observed_at) <= stale_ms
-                && bucket.resets_at.is_none_or(|reset| reset > now)
-        })
-        .filter_map(|bucket| if bucket.status == "exhausted" { Some(100.0) } else { bucket.used_percent.filter(|used| used.is_finite()) })
-        .map(|used| (100.0 - used).clamp(0.0, 100.0))
-        .reduce(f64::min)
-}
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppInfo {
@@ -2316,6 +2288,7 @@ fn provider_notice_name(provider: &str) -> &'static str {
 }
 
 mod recovery_watch;
+mod tray_usage;
 
 fn hours_text(ms: i64) -> String {
     let hours = (ms.max(0) as f64 / 3_600_000.0).round() as i64;
@@ -2413,6 +2386,7 @@ struct TrayStatus {
     assignment: MenuItem<tauri::Wry>,
     feedback: MenuItem<tauri::Wry>,
     now: [MenuItem<tauri::Wry>; 3],
+    credit: MenuItem<tauri::Wry>,
     tray: tauri::tray::TrayIcon<tauri::Wry>,
     app: tauri::AppHandle,
     /// 이번 허브 장애에서 "로컬로 전환할까요?"를 이미 알렸는지. `ask`가 끝나면(답했거나 허브가 돌아옴) 지운다.
@@ -2556,102 +2530,30 @@ impl TrayStatus {
         let _ = self.assignment.set_enabled(true);
     }
 
-    /// 지금 쓰는 계정(최근 15분 omp 브릿지 요청 또는 실행 중인 관리 세션)의 남은 한도를 가장 적은 순으로 3줄 보여 주고,
-    /// 메뉴바 아이콘 옆에는 그중 가장 먼저 바닥날 값 하나만 띄운다. 트레이는 누구나 보는 곳이라 이메일은 쓰지 않는다.
+    /// 지금 쓰는 모델(최근 15분 omp 브릿지 대화와 실행 중인 관리 세션)을 모델 단위로 3줄 보여 주고, API 크레딧 추정 잔액을 한 줄 덧붙인다.
+    /// 경로(구독·API 크레딧·막힘)와 잔액은 서비스가 스냅샷에 계산해 둔 값(`modelRoutes`·`apiCreditEstimates`)만 쓴다.
+    /// 메뉴바 아이콘 옆에는 한도 이름과 함께 가장 먼저 바닥날 값 하나만 띄우고, 다른 경로가 받는 모델은 경고하지 않는다. 계정 세부는 앱에서 본다.
     fn update_now(&self, snapshot: &Snapshot) {
-        let now = aam_protocol::now_ms();
-        let stale_ms = snapshot.policy.stale_after_seconds.saturating_mul(1000).min(i64::MAX as u64) as i64;
-        let bridge_sessions = paths()
-            .and_then(|p| aam_protocol::call(&p, "bridge.status", json!({})))
-            .ok()
-            .and_then(|status| status.get("sessions").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        // (provider, email 소문자, model)
-        let mut used: Vec<(String, String, String)> = Vec::new();
-        for session in &bridge_sessions {
-            if now.saturating_sub(session.get("lastUsedAt").and_then(Value::as_i64).unwrap_or(0)) > 15 * 60_000 {
-                continue;
-            }
-            let text = |key: &str| session.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-            used.push((account_provider(&text("provider")).to_owned(), text("email").to_lowercase(), text("model")));
-        }
-        for session in snapshot.sessions.iter().filter(|session| session.state == "ACTIVE") {
-            if let Some(account) = snapshot.accounts.iter().find(|account| account.id == session.account_id) {
-                let email = account.email.clone().unwrap_or_else(|| account.id.clone()).to_lowercase();
-                used.push((account.provider.clone(), email, session.model.clone()));
-            }
-        }
-        // 같은 계정·모델은 한 줄로. 같은 계정을 여러 도구로 관측했으면 가장 적게 남은 값을 쓴다.
-        let mut lines: Vec<(String, String, Option<f64>)> = Vec::new();
-        for (provider, email, model) in used {
-            let remaining = snapshot
-                .accounts
-                .iter()
-                .filter(|account| account.provider == provider && account.email.as_deref().unwrap_or(&account.id).eq_ignore_ascii_case(&email))
-                .filter_map(|account| remaining_percent(account, &model, stale_ms, now))
-                .reduce(f64::min);
-            let key = format!("{provider}\u{0}{email}\u{0}{model}");
-            if !lines.iter().any(|(existing, _, _)| *existing == key) {
-                lines.push((key, format!("{provider}\u{0}{model}"), remaining));
-            }
-        }
-        lines.sort_by(|a, b| a.2.unwrap_or(f64::MAX).total_cmp(&b.2.unwrap_or(f64::MAX)));
-        let provider_name = |id: &str| match id {
-            "anthropic" => "Anthropic",
-            "openai" => "Codex",
-            "google" => "Gemini",
-            "xai" => "xAI",
-            "other" => "Z.AI",
-            other => other,
-        }
-        .to_owned();
+        let lang = lang();
         let reserve = snapshot.policy.safety_reserve_percent;
+        let routes = tray_usage::sorted(&snapshot.model_routes);
         for (index, item) in self.now.iter().enumerate() {
-            let text = match lines.get(index) {
-                Some((_, label, remaining)) => {
-                    let (provider, model) = label.split_once('\u{0}').unwrap_or((label, ""));
-                    let value = remaining.map_or_else(
-                        || tr("unknown", "확인 필요", "perlu dicek").to_owned(),
-                        |value| match lang() {
-                            Lang::Ko => format!("{value:.0}% 남음"),
-                            Lang::Id => format!("{value:.0}% tersisa"),
-                            Lang::En => format!("{value:.0}% left"),
-                        },
-                    );
-                    let mark = if remaining.is_some_and(|value| value <= reserve) { "▲" } else { "●" };
-                    format!("{mark} {} · {model} · {value}", provider_name(provider))
-                }
-                None if index == 0 => tr("Nothing in use in the last 15 min", "최근 15분 동안 쓰는 계정 없음", "Tidak ada akun yang dipakai dalam 15 menit terakhir").to_owned(),
+            let text = match routes.get(index) {
+                Some(route) => tray_usage::menu_line(route, snapshot, reserve, lang, &tray_usage::local_clock),
+                None if index == 0 => tr("Nothing in use in the last 15 min", "최근 15분 동안 쓰는 모델 없음", "Tidak ada model yang dipakai dalam 15 menit terakhir").to_owned(),
                 None => String::new(),
             };
             let _ = item.set_text(text);
         }
+        let _ = self.credit.set_text(tray_usage::credit_line(snapshot, lang, &tray_usage::local_clock));
         // macOS 메뉴바만 아이콘 옆에 숫자를 띄운다. Windows 트레이 아이콘에는 제목이 없어 set_title이 아무 효과가 없다.
-        let tightest = lines
-            .iter()
-            .filter_map(|(_, label, remaining)| remaining.map(|value| (label, value)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
         #[cfg(target_os = "macos")]
         {
-            let threshold = f64::from(tray_threshold());
-            let title = tightest.filter(|(_, value)| *value <= threshold).map(|(_, value)| {
-                if value <= reserve { format!("⚠︎{value:.0}%") } else { format!("{value:.0}%") }
-            });
+            let title = tray_usage::menubar_title(&snapshot.model_routes, reserve, f64::from(tray_threshold()), lang);
             // macOS tray-icon은 `None`을 무시하므로 숨길 때는 빈 문자열로 지운다.
             let _ = self.tray.set_title(Some(title.unwrap_or_default()));
         }
-        let tooltip = tightest.map_or_else(
-            || "Ojak".to_owned(),
-            |(label, value)| {
-                let (provider, model) = label.split_once('\u{0}').unwrap_or((label, ""));
-                match lang() {
-                    Lang::Ko => format!("Ojak · 가장 적게 남은 한도: {} {model} {value:.0}%", provider_name(provider)),
-                    Lang::Id => format!("Ojak · Sisa terendah: {} {model} {value:.0}%", provider_name(provider)),
-                    Lang::En => format!("Ojak · Lowest remaining: {} {model} {value:.0}%", provider_name(provider)),
-                }
-            },
-        );
-        let _ = self.tray.set_tooltip(Some(tooltip));
+        let _ = self.tray.set_tooltip(Some(tray_usage::tooltip(&snapshot.model_routes, lang)));
     }
 
     /// 곧 리셋되는데 많이 남은 계정을 리셋 주기마다 한 번 시스템 알림으로 알린다.
@@ -3056,6 +2958,7 @@ fn main() {
                 MenuItem::with_id(app, "now-2", "", false, None::<&str>)?,
                 MenuItem::with_id(app, "now-3", "", false, None::<&str>)?,
             ];
+            let credit = MenuItem::with_id(app, "now-credit", "", false, None::<&str>)?;
             let separator = tauri::menu::PredefinedMenuItem::separator(app)?;
             let separator_2 = tauri::menu::PredefinedMenuItem::separator(app)?;
             let version = MenuItem::with_id(
@@ -3133,6 +3036,7 @@ fn main() {
                     &now[0],
                     &now[1],
                     &now[2],
+                    &credit,
                     &separator,
                     &show,
                     &separator_2,
@@ -3203,6 +3107,7 @@ fn main() {
                     assignment,
                     feedback,
                     now,
+                    credit,
                     tray,
                     app: app_handle,
                     failover_alerted: std::cell::Cell::new(false),

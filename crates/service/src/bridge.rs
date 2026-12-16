@@ -111,6 +111,8 @@ pub(crate) fn missing_ojak_logins(logged_in: &[String], running: &[String]) -> V
 
 /// Anthropic 프롬프트 캐시 수명과 맞춘 세션 고정 유지 시간.
 const STICKY_MS: i64 = 60 * 60_000;
+/// 메뉴바·앱이 "지금 쓰는 모델"로 보는 기간(ms).
+const RECENT_MODEL_MS: i64 = 15 * 60_000;
 /// 고정된 대화를 다른 계정으로 옮길 수 있는 최소 휴지 시간. 공급자 프롬프트 캐시의 기본 유지 시간(5분)과 같아서,
 /// 이만큼 쉰 대화는 옮겨도 따뜻한 캐시를 잃지 않는다.
 const STICKY_MOVE_IDLE_MS: i64 = 5 * 60_000;
@@ -2816,6 +2818,52 @@ impl Bridge {
         append_log_line(&self.paths.home, line);
     }
 
+    /// 최근 `RECENT_MODEL_MS` 안에 쓴 (업스트림 공급자, 모델)별 경로. `managed`는 실행 중인 관리 세션의 (계정 공급자, 모델)이다.
+    /// 관리 세션의 모델이 `native-default`처럼 실제 모델을 모르는 값이면 공용 한도만으로 본다.
+    pub(crate) fn model_routes(&self, accounts: &[Account], policy: &aam_protocol::Policy, ledger: &scheduler::ApiLedger, managed: &[(String, String)], now: i64) -> Vec<aam_protocol::ModelRoute> {
+        let mut used: Vec<(String, String, i64)> = {
+            let state = self.state();
+            state
+                .sessions
+                .values()
+                .filter(|sticky| now - sticky.last_used <= RECENT_MODEL_MS && !sticky.model.is_empty())
+                .filter_map(|sticky| {
+                    let gateway = state.gateways.iter().find(|gateway| gateway.key() == sticky.key)?;
+                    Some((gateway.provider.clone(), sticky.model.clone(), sticky.last_used))
+                })
+                .collect()
+        };
+        for (account_provider, model) in managed {
+            let upstream = match account_provider.as_str() {
+                "anthropic" => "anthropic",
+                "openai" => "openai-codex",
+                "google" => "google-antigravity",
+                "xai" => "xai-oauth",
+                "other" => "zai",
+                _ => continue,
+            };
+            used.push((upstream.to_owned(), model.clone(), now));
+        }
+        let mut merged: Vec<(String, String, i64)> = Vec::new();
+        for (provider, model, last) in used {
+            match merged.iter_mut().find(|(known_provider, known_model, _)| *known_provider == provider && *known_model == model) {
+                Some(entry) => entry.2 = entry.2.max(last),
+                None => merged.push((provider, model, last)),
+            }
+        }
+        let pins = policy.provider_pins.clone();
+        let paid = PaidPolicy::of(policy, ledger.clone());
+        let blocks = self.state().blocks.clone();
+        let fresh_ms = policy.stale_after_seconds.saturating_mul(1000).min(i64::MAX as u64) as i64;
+        merged
+            .into_iter()
+            .map(|(provider, model, last)| {
+                let candidates: Vec<Candidate> = self.candidates(&provider, &model, accounts, &pins, &paid, now).into_iter().map(|(candidate, _)| candidate).collect();
+                model_route(&candidates, &provider, &model, &blocks, policy.safety_reserve_percent, last, now, fresh_ms)
+            })
+            .collect()
+    }
+
     /// 최근 10초 안에 띄운 gateway가 있으면 참.
     fn starting_up(&self, now: i64) -> bool {
         self.state().gateways.iter().any(|gateway| now - gateway.spawned_at < 10_000)
@@ -4207,6 +4255,58 @@ fn constant_eq(left: &str, right: &str) -> bool {
     left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// 요청 모델에 걸리는 신선한 한도 중 가장 적게 남은 것. 관측이 오래됐거나 리셋이 지났으면 값으로 보지 않는다.
+fn route_limit(buckets: &[QuotaBucket], model: &str, now: i64, fresh_ms: i64) -> Option<aam_protocol::RouteLimit> {
+    buckets
+        .iter()
+        .filter(|bucket| scheduler::applies(bucket, model))
+        .filter(|bucket| matches!(bucket.status.as_str(), "known" | "exhausted") && bucket.observed_at > 0 && now.saturating_sub(bucket.observed_at) <= fresh_ms && bucket.resets_at.is_none_or(|reset| reset > now))
+        .filter_map(|bucket| {
+            let used = if bucket.status == "exhausted" { 100.0 } else { bucket.used_percent.filter(|used| used.is_finite())? };
+            let text = format!("{} {}", bucket.id, bucket.label).to_lowercase();
+            let window = if scheduler::short_window(bucket) { "five-hour" } else if ["주간", "weekly", "7d", "7 day"].iter().any(|part| text.contains(part)) { "weekly" } else { "other" };
+            Some(aam_protocol::RouteLimit { remaining_percent: (100.0 - used).clamp(0.0, 100.0), model: bucket.model.clone(), window: window.into(), label: bucket.label.clone(), resets_at: bucket.resets_at })
+        })
+        .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent).then_with(|| a.resets_at.unwrap_or(i64::MAX).cmp(&b.resets_at.unwrap_or(i64::MAX))))
+}
+
+/// 모델 하나가 새 대화에서 갈 경로. `choose`와 같은 후보·같은 규칙으로 정하므로 브릿지가 실제로 보낼 곳과 어긋나지 않는다.
+/// 구독 계정이 하나라도 받을 수 있으면 `subscription`이고, 하나도 없을 때만 `choose`가 고르는 유료 경로(`paid`·`api-credit`)를 본다. 그 경로도 없으면 `none`이다.
+pub(crate) fn model_route(candidates: &[Candidate], provider: &str, model: &str, blocks: &[Block], reserve: f64, last_used_at: i64, now: i64, fresh_ms: i64) -> aam_protocol::ModelRoute {
+    let scope = block_scope(provider, model);
+    let serving: Vec<&Candidate> = candidates.iter().filter(|candidate| !candidate.api_credit && candidate.enabled).collect();
+    let usable: Vec<&Candidate> = serving
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.healthy && !blocked(blocks, &candidate.key, scope.as_deref(), model, now) && !candidate.buckets.iter().any(|bucket| scheduler::applies(bucket, model) && exhausted(bucket, now)))
+        .collect();
+    let limits: Vec<aam_protocol::RouteLimit> = usable.iter().filter_map(|candidate| route_limit(&candidate.buckets, model, now, fresh_ms)).collect();
+    let by_remaining = |a: &&aam_protocol::RouteLimit, b: &&aam_protocol::RouteLimit| a.remaining_percent.total_cmp(&b.remaining_percent);
+    let tightest = limits.iter().min_by(by_remaining).cloned();
+    let roomiest = limits.iter().max_by(by_remaining).cloned();
+    let blocked_by = if usable.is_empty() {
+        serving
+            .iter()
+            .flat_map(|candidate| candidate.buckets.iter())
+            .filter(|bucket| scheduler::applies(bucket, model) && exhausted(bucket, now))
+            .filter_map(|bucket| route_limit(std::slice::from_ref(bucket), model, now, fresh_ms))
+            .min_by_key(|limit| limit.resets_at.unwrap_or(i64::MAX))
+    } else {
+        None
+    };
+    let path = if !usable.is_empty() {
+        "subscription"
+    } else {
+        match choose(candidates, provider, model, None, false, &HashMap::new(), blocks, &[], reserve, now) {
+            Some(index) if candidates[index].api_credit => "api-credit",
+            Some(_) => "paid",
+            None => "none",
+        }
+    };
+    let next_reset_at = if usable.is_empty() { blocked_by.as_ref().and_then(|limit| limit.resets_at) } else { tightest.as_ref().and_then(|limit| limit.resets_at) };
+    aam_protocol::ModelRoute { provider: provider.to_owned(), model: model.to_owned(), path: path.into(), usable: usable.len() as u32, total: serving.len() as u32, roomiest, tightest, blocked_by, next_reset_at, last_used_at }
+}
+
 pub(crate) fn status_or_inactive(bridge: Option<&Arc<Bridge>>) -> Result<Status, ApiError> {
     Ok(bridge.map(|bridge| bridge.status()).unwrap_or_else(Status::inactive))
 }
@@ -4447,6 +4547,50 @@ mod tests {
         Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0 }
     }
     const DAY: i64 = 86_400_000;
+
+    fn route_of(candidates: &[Candidate], provider: &str, model: &str, blocks: &[Block], now: i64) -> aam_protocol::ModelRoute {
+        model_route(candidates, provider, model, blocks, 5.0, now, now, FRESH)
+    }
+
+    /// 메뉴바·앱이 보여 줄 경로는 `choose`가 실제로 고르는 경로와 같다: Fable 주간이 바닥나도 다른 구독 계정이 받으면 구독이고,
+    /// 모두 막혔는데 API 키가 받으면 API 크레딧이며, 아무도 받지 못할 때만 `none`이다. Opus는 Fable 전용 한도의 영향을 받지 않는다.
+    #[test]
+    fn model_route_follows_choose_and_only_reports_none_when_no_path_serves_the_model() {
+        let now = 1_000_000_000_000;
+        let fable_spent = |key: &str| candidate(key, vec![bucket("7d", None, 40.0, 3 * DAY, now), bucket("fable", Some("fable"), 100.0, 2 * DAY, now)]);
+        let roomy = candidate("b", vec![bucket("7d", None, 40.0, 3 * DAY, now), bucket("fable", Some("fable"), 30.0, 4 * DAY, now)]);
+        const FABLE: &str = "claude-fable-5-1";
+        // 한 계정만 소진: 다른 구독 계정이 받는다.
+        let some = route_of(&[fable_spent("a"), roomy.clone()], "anthropic", FABLE, &[], now);
+        assert_eq!((some.path.as_str(), some.usable, some.total), ("subscription", 1, 2));
+        assert_eq!(some.roomiest.as_ref().map(|limit| limit.remaining_percent), Some(60.0));
+        // 그 계정에서 이 모델에 걸리는 한도 중 가장 적게 남은 것은 공용 주간(60%)이다(Fable 전용은 70%).
+        assert_eq!(some.roomiest.as_ref().map(|limit| limit.model.clone()), Some(None));
+        // 모두 소진: 막혔다. 막은 한도와 가장 이른 초기화 시각을 알려 준다.
+        let blocked = route_of(&[fable_spent("a"), fable_spent("b")], "anthropic", FABLE, &[], now);
+        assert_eq!((blocked.path.as_str(), blocked.usable), ("none", 0));
+        let by = blocked.blocked_by.as_ref().unwrap();
+        assert_eq!((by.remaining_percent, by.model.as_deref()), (0.0, Some("fable")));
+        assert_eq!(blocked.next_reset_at, Some(now + 2 * DAY));
+        // 같은 계정들도 Opus는 받는다.
+        assert_eq!(route_of(&[fable_spent("a"), fable_spent("b")], "anthropic", "claude-opus-5-5", &[], now).path, "subscription");
+        // 모두 소진인데 API 키가 받을 수 있으면 막힘이 아니라 API 크레딧이다. 정책이 꺼져 있으면(paid_fallback 없음) 그대로 막힘이다.
+        let api = api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", Some(FRESH));
+        let covered = route_of(&[fable_spent("a"), fable_spent("b"), api.clone()], "anthropic", FABLE, &[], now);
+        assert_eq!(covered.path, "api-credit");
+        assert_eq!(route_of(&[fable_spent("a"), fable_spent("b"), api_key_candidate("anthropic|apikey:aaaaaaaaaaaa", None)], "anthropic", FABLE, &[], now).path, "none");
+        // 소진된 계정 한도가 신선하지 않으면(옛 관측) 소진으로 보지 않고 받을 수 있다고 본다.
+        let mut stale_bucket = bucket("fable", Some("fable"), 100.0, 2 * DAY, now - 2 * FRESH);
+        stale_bucket.observed_at = now - 2 * FRESH;
+        let stale = route_of(&[candidate("a", vec![bucket("7d", None, 40.0, 3 * DAY, now), stale_bucket])], "anthropic", FABLE, &[], now);
+        assert_eq!(stale.path, "none", "소진 기록은 리셋 전까지 막힘으로 남지만 한도 값은 신선하지 않아 보이지 않는다");
+        assert!(stale.blocked_by.is_none());
+        // 요청 속도·모델 계열 차단은 해당 모델 경로만 막는다.
+        let block = Block { key: "a".into(), scope: Some("fable".into()), until: now + DAY, observed_at: now, reason: "limit".into(), quota: true, estimate: false };
+        let single = [candidate("a", vec![bucket("7d", None, 40.0, 3 * DAY, now)])];
+        assert_eq!(route_of(&single, "anthropic", FABLE, &[block.clone()], now).path, "none");
+        assert_eq!(route_of(&single, "anthropic", "claude-opus-5-5", &[block], now).path, "subscription");
+    }
 
     #[test]
     fn exhausted_fable_tier_skips_account_only_for_fable() {

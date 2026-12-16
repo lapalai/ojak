@@ -32,6 +32,40 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 1024 * 1024;
 // 모델을 덮어쓰지 않고 공식 CLI가 기존 설정으로 결정하게 합니다.
 pub const NATIVE_DEFAULT_MODEL: &str = "native-default";
+
+/// 공식 CLI가 실행 시점에 모델을 결정하는 요청인지.
+pub fn is_default_model(model: &str) -> bool {
+    matches!(model, NATIVE_DEFAULT_MODEL | "default" | "best" | "opusplan")
+}
+
+/// 한도 버킷이 요청 모델에 걸리는 정도. 서비스의 입장 판정과 트레이 표시가 같은 규칙을 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketScope {
+    /// 요청한 모델에 확실히 적용되는 한도(공용 한도와 해당 모델 전용 한도).
+    Applies,
+    /// 실제 모델을 모르는 요청에 걸린 모델 전용 한도. 안내만 하고 실행을 막지 않는다.
+    ModelOnly,
+}
+
+/// 버킷이 `model` 요청에 걸리는지. 걸리지 않으면 `None`.
+pub fn bucket_scope(bucket: &QuotaBucket, model: &str) -> Option<BucketScope> {
+    // 공식 CLI가 모델을 결정하는 요청에서는 모델 전용 한도를 요청 모델로 단정하지 않는다.
+    if is_default_model(model) {
+        return Some(if bucket.model.is_none() { BucketScope::Applies } else { BucketScope::ModelOnly });
+    }
+    let model = model.split_once('/').map_or(model, |(_, id)| id);
+    match bucket.model.as_deref() {
+        None => Some(BucketScope::Applies),
+        Some(scoped) => (scoped == model
+            || (["fable", "opus", "sonnet", "haiku"].contains(&scoped)
+                && model
+                    .strip_prefix("claude-")
+                    .unwrap_or(model)
+                    .strip_prefix(scoped)
+                    .is_some_and(|suffix| suffix.starts_with('-'))))
+            .then_some(BucketScope::Applies),
+    }
+}
 /// integration.json 형식 판. 2부터 원본 CLI의 진입 경로(symlink)를 저장하고 실행할 때마다 해석합니다.
 /// 판이 없는 기록은 해석된 버전별 경로를 고정했으므로 원본 CLI 탐색에 사용하지 않습니다.
 pub const INTEGRATION_VERSION: u32 = 2;
@@ -419,11 +453,95 @@ pub struct ApiCreditBillingStatus {
     pub estimate_blocked_by: Option<String>,
 }
 /// 서비스가 계산하는 크레딧 풀 하나의 상태. 저장하지 않고 스냅샷마다 다시 계산한다.
+/// API 크레딧의 추정 잔액. 사람이 Console에서 확인해 넣은 금액에서 Ojak이 센 사용액만 뺀 값이라 실시간 확정 잔액이 아니다.
+/// 앱·트레이·팝오버는 서비스가 계산한 이 값만 보여 주고 따로 계산하지 않는다. `usd`가 없으면 금액을 말하지 않고 "잔액 확인 필요"로 보인다.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditEstimate {
+    pub usd: Option<f64>,
+    /// `usd`의 근거가 된 입력의 확인 시각(여러 풀이면 가장 오래된 값). `usd`가 없으면 없다.
+    pub confirmed_at: Option<i64>,
+}
+impl CreditEstimate {
+    /// 풀 하나의 추정 잔액(확인한 금액 - Ojak이 센 사용액). 사용량을 읽지 못한 요청이 있으면 금액을 모른다. 상태(시작 전·만료)와 무관하게 값 자체를 말한다.
+    pub fn of_pool(pool: &ApiCreditGrantStatus) -> Self {
+        if pool.unmetered || !pool.remaining_usd.is_finite() || pool.confirmed_at <= 0 {
+            return Self::default();
+        }
+        Self { usd: Some(pool.remaining_usd), confirmed_at: Some(pool.confirmed_at) }
+    }
+    /// 공급자의 지금 쓸 수 있는 풀(진행 중·소진)의 추정 잔액 합. 그런 풀이 없거나 하나라도 금액을 모르면 금액을 모른다.
+    /// 확인 시각은 합에 들어간 풀 중 가장 오래된 값이다.
+    pub fn of_pools<'a>(pools: impl IntoIterator<Item = &'a ApiCreditGrantStatus>) -> Self {
+        let mut usd = 0.0;
+        let mut confirmed_at: Option<i64> = None;
+        for pool in pools.into_iter().filter(|pool| matches!(pool.state.as_str(), "active" | "exhausted")) {
+            let Self { usd: Some(amount), confirmed_at: Some(at) } = Self::of_pool(pool) else {
+                return Self::default();
+            };
+            usd += amount;
+            confirmed_at = Some(confirmed_at.map_or(at, |current| current.min(at)));
+        }
+        confirmed_at.map_or_else(Self::default, |at| Self { usd: Some(usd), confirmed_at: Some(at) })
+    }
+}
+/// API 키가 등록된 공급자 하나의 추정 잔액(`anthropic`·`openai`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiCreditProviderEstimate {
+    pub provider: String,
+    pub estimate: CreditEstimate,
+}
+/// 모델 라우트가 가리키는 한도 하나. 구독 계정의 버킷에서 그대로 옮긴 값이다.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteLimit {
+    pub remaining_percent: f64,
+    /// 모델 전용 한도면 그 모델(`fable`·`opus`…). 공용 한도는 없다.
+    pub model: Option<String>,
+    /// `weekly`·`five-hour`·`other`. `other`는 `label`을 그대로 쓴다.
+    pub window: String,
+    /// 서비스가 받은 한도 라벨 원문.
+    pub label: String,
+    pub resets_at: Option<i64>,
+}
+/// 지금 쓰는 모델 하나가 새 대화에서 갈 경로. 서비스가 브릿지 배정(`choose`)과 같은 후보·같은 규칙으로 계산한다.
+/// 앱과 트레이는 이 값만 믿고 경로를 다시 추정하지 않는다.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoute {
+    /// omp 업스트림 공급자 ID(`anthropic`·`openai-codex`…). 계정 공급자와 다를 수 있다.
+    pub provider: String,
+    pub model: String,
+    /// `subscription`(구독 계정)·`paid`(Codex 크레딧·Claude 추가 사용량)·`api-credit`(API 키)·`none`(쓸 수 있는 경로 없음).
+    pub path: String,
+    /// 이 모델을 지금 받을 수 있는 구독 계정 수(소진·차단·장애가 아닌 것)와 배정에 포함된 구독 계정 수.
+    pub usable: u32,
+    pub total: u32,
+    /// 받을 수 있는 구독 계정 중 가장 여유 있는 한도와 가장 적게 남은 한도. 신선한 관측이 없으면 없다.
+    pub roomiest: Option<RouteLimit>,
+    pub tightest: Option<RouteLimit>,
+    /// 받을 수 있는 구독이 없을 때(`usable == 0`) 그 모델을 막고 있는 한도 중 가장 먼저 풀리는 것.
+    pub blocked_by: Option<RouteLimit>,
+    /// 다음 초기화 시각. 받을 수 있는 계정이 있으면 가장 적게 남은 한도의 리셋, 없으면 막고 있는 한도의 리셋이다.
+    pub next_reset_at: Option<i64>,
+    /// 이 모델을 마지막으로 쓴 시각(ms).
+    pub last_used_at: i64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiCreditGrantStatus {
     pub id: String,
     pub account_ids: Vec<String>,
+    /// 풀의 키 공급자(`anthropic`·`openai`). 이전 서비스는 없으므로 `anthropic`으로 읽는다.
+    #[serde(default = "anthropic_provider")]
+    pub provider: String,
+    /// 사람이 이 금액을 확인해 저장한 시각.
+    #[serde(default)]
+    pub confirmed_at: i64,
+    /// 이 풀의 추정 잔액(`CreditEstimate`).
+    #[serde(default)]
+    pub estimate: CreditEstimate,
     #[serde(default)]
     pub expiry_source: ExpirySource,
     #[serde(default)]
@@ -711,6 +829,12 @@ pub struct Snapshot {
     /// 저장된 결제 정보별 추정 가능 여부(정책의 `api_credit_billings`와 같은 순서).
     #[serde(default)]
     pub api_credit_billings: Vec<ApiCreditBillingStatus>,
+    /// API 키가 등록된 공급자별 추정 잔액. 앱·트레이가 같은 값을 보여 준다. 키가 없는 공급자는 없다.
+    #[serde(default)]
+    pub api_credit_estimates: Vec<ApiCreditProviderEstimate>,
+    /// 최근 쓴 모델별 경로(브릿지 요청과 실행 중인 관리 세션). 경로를 계산할 수 없는 모델은 없다.
+    #[serde(default)]
+    pub model_routes: Vec<ModelRoute>,
     /// 서비스 실행 파일의 버전. 이 필드가 없던 이전 서비스는 `None`이라 앱이 '알 수 없음'(재시작 필요)으로 본다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_version: Option<String>,

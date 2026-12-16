@@ -127,6 +127,9 @@ SQLite `state.sqlite3`(`crates/protocol/src/lib.rs:107`), WAL·`synchronous=FULL
 - omp 브릿지는 진행 중 대화(sticky)를 유지하고, 새 대화만 고정 계정(`Candidate.pinned`)을 먼저 준다. 진행 중 대화는 프롬프트 캐시를 지키려고 안전 여유량 안쪽이어도 같은 계정에 두고, 소진·차단·장애로 후보에서 빠질 때만 옮긴다. 새 대화는 고정 계정이 소진·차단·여유량 안쪽이면 다른 계정으로 간다.
 - 이전 판의 도구별 `preferredAccounts`는 읽을 때 공급자 키로 옮긴다(`store::policy`).
 
+## 사용량 표시 요약 (0.39.0)
+- `Service::snapshot`이 `api_credit_estimates`(`scheduler::credit_estimates`, 풀별 `CreditEstimate::of_pool`)와 `model_routes`(`bridge.rs` `Bridge::model_routes`)를 계산해 앱·트레이에 준다. `model_routes`는 최근 15분 브릿지 대화와 관리 세션의 모델마다 브릿지가 실제 요청을 배정할 때와 같은 `choose`·`paid_cover` 규칙으로 경로(구독·유료 크레딧·API 크레딧·없음)와 받을 수 있는 구독 수·가장 적게/많이 남은 한도·막고 있는 한도를 정한다. 표시 쪽이 계정 한도를 다시 훑어 경고를 추정하지 않게 하려는 것이다.
+
 ## 진단 (`diagnostics.rs:48-150`)
 `redact:false`는 거부. 허용 필드만 다시 조립하고 계정·세션은 임시 별칭으로 바꾼다.
 

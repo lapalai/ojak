@@ -1,4 +1,5 @@
 use aam_adapters::api_credit::ApiProvider;
+use aam_protocol::{bucket_scope as scope, is_default_model as default_model, BucketScope as Scope};
 use aam_protocol::{
     project_allowed, Account, AllocationMode, ApiCreditGrant, ApiError, Candidate, Decision, LaunchIntent, Policy,
     QuotaBucket, Session, NATIVE_DEFAULT_MODEL,
@@ -14,45 +15,6 @@ pub fn holds_capacity(state: &str) -> bool {
         state,
         "PREPARED" | "STARTING" | "ACTIVE" | "SUSPECT" | "ORPHANED"
     )
-}
-
-#[derive(PartialEq, Eq)]
-enum Scope {
-    /// 요청한 모델에 확실히 적용되는 한도입니다. 입장 판정에 사용합니다.
-    Applies,
-    /// 실제 모델을 모르는 요청에 걸린 모델 전용 한도입니다. 안내만 하고 실행을 막지 않습니다.
-    ModelOnly,
-}
-
-/// 공식 CLI가 실행 시점에 모델을 결정하는 요청입니다.
-fn default_model(model: &str) -> bool {
-    matches!(
-        model,
-        NATIVE_DEFAULT_MODEL | "default" | "best" | "opusplan"
-    )
-}
-
-fn scope(bucket: &QuotaBucket, model: &str) -> Option<Scope> {
-    // 공식 CLI가 모델을 결정하는 요청에서는 모델 전용 한도를 요청 모델로 단정하지 않습니다.
-    if default_model(model) {
-        return Some(if bucket.model.is_none() {
-            Scope::Applies
-        } else {
-            Scope::ModelOnly
-        });
-    }
-    let model = model.split_once('/').map_or(model, |(_, id)| id);
-    match bucket.model.as_deref() {
-        None => Some(Scope::Applies),
-        Some(scoped) => (scoped == model
-            || (["fable", "opus", "sonnet", "haiku"].contains(&scoped)
-                && model
-                    .strip_prefix("claude-")
-                    .unwrap_or(model)
-                    .strip_prefix(scoped)
-                    .is_some_and(|suffix| suffix.starts_with('-'))))
-            .then_some(Scope::Applies),
-    }
 }
 
 /// 요청 모델에 확실히 적용되는 한도인지 판단합니다. 공용 한도와 해당 모델 전용 한도가 여기에 해당합니다.
@@ -387,9 +349,12 @@ pub(crate) fn grant_statuses(policy: &Policy, ledger: &ApiLedger, accounts: &[Ac
                             && billing.next_billing_at == basis.next_billing_at
                     })
                 });
-            aam_protocol::ApiCreditGrantStatus {
+            let mut status = aam_protocol::ApiCreditGrantStatus {
                 id: grant.id.clone(),
                 account_ids: grant.account_ids.clone(),
+                provider: provider.id().into(),
+                confirmed_at: grant.confirmed_at,
+                estimate: aam_protocol::CreditEstimate::default(),
                 expiry_source: grant.expiry_source,
                 billing_estimate: grant.billing_estimate.clone(),
                 estimate_drift,
@@ -405,7 +370,22 @@ pub(crate) fn grant_statuses(policy: &Policy, ledger: &ApiLedger, accounts: &[Ac
                 per_day_usd: (view.state == GrantState::Active).then(|| view.remaining / (view.hours_left(now) / 24.0).max(1.0 / 24.0)),
                 monthly_limit_reached,
                 proactive: aam_protocol::ApiCreditProactive { allowed: blocked.is_none(), blocked_by: blocked.map(str::to_owned) },
-            }
+            };
+            status.estimate = aam_protocol::CreditEstimate::of_pool(&status);
+            status
+        })
+        .collect()
+}
+
+/// 공급자별 API 크레딧 추정 잔액. API 키가 하나라도 등록된 공급자만 담고, 그 공급자 키의 풀을 `CreditEstimate::of_pools`로 합친다.
+/// 앱과 트레이는 이 값을 그대로 보여 준다.
+pub(crate) fn credit_estimates(grants: &[aam_protocol::ApiCreditGrantStatus], accounts: &[Account]) -> Vec<aam_protocol::ApiCreditProviderEstimate> {
+    [ApiProvider::Anthropic, ApiProvider::OpenAi]
+        .into_iter()
+        .filter(|provider| accounts.iter().any(|account| provider.owns(account)))
+        .map(|provider| aam_protocol::ApiCreditProviderEstimate {
+            provider: provider.id().into(),
+            estimate: aam_protocol::CreditEstimate::of_pools(grants.iter().filter(|grant| grant.provider == provider.id())),
         })
         .collect()
 }
