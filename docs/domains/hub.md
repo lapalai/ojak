@@ -64,7 +64,7 @@ flowchart LR
 |---|---|---|
 | `GET /healthz` | 없음(Access 헤더도 보지 않음) | `{"ok":true,"version"}` |
 | `POST /pair` | 코드 | `{"code","name"}` → `{"deviceId","token"}`. 코드는 1회용·10분. 틀림/만료/사용됨 403 `HUB_PAIR_REJECTED`, 같은 주소 10분 안 5회 실패 뒤 429 `HUB_PAIR_LOCKED` |
-| `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey,auth}],"apiAccounts":[{id,provider,accountKey}]}`. `accounts`는 구독 계정뿐이라 예전 기기(0.36.x)는 API 계정을 구독 계정으로 읽지 않는다. `apiAccounts`는 허브 정책이 그 공급자의 API 사용을 허용하고 월 상한 아래인 키만이고 키·지문·이메일은 없다 |
+| `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey,auth,credits?}],"apiAccounts":[{id,provider,accountKey}]}`. `accounts`는 구독 계정뿐이라 예전 기기(0.36.x)는 API 계정을 구독 계정으로 읽지 않는다. `apiAccounts`는 허브 정책이 그 공급자의 API 사용을 허용하고 월 상한 아래인 키만이고 키·지문·이메일은 없다. `credits`(0.39.1)는 허브가 조회한 Codex 크레딧 관측(`CreditsState`)이며 기기는 자기 `useCreditsAfterLimit`이 켜졌고 관측이 신선할 때만 크레딧 전환 근거로 쓴다(`bridge.rs::hub_credit_fallback`) |
 | `ANY /native/<accountId>/<rest>` | 기기 키 | `127.0.0.1:<nativePort>/native/<accountId>/<rest>?<쿼리>`로 전달. **구독 계정만 받는다.** 목록에 없는(API 키 계정 포함) 계정은 404 `HUB_ACCOUNT_UNAVAILABLE`, 서비스·listener 불가는 503 |
 | `POST /api/<API 키 계정 ID>/<gateway 경로>` | 기기 키 | 모델 요청 중계(0.37.0). `apiAccounts`에 있는 ID만 받는다(구독 ID·모르는 ID는 404). 본문 64 MiB(수신 마감 120초), 쿼리는 400. 서비스 `/relay/<id>/<경로>`로 `Authorization: Bearer <내부 토큰>`을 붙여 넘기고 요청 헤더는 `content-type`·`accept`·`user-agent`·`x-omp-*`만 넘긴다. 응답은 `native/`처럼 머리를 걸러 흘리되 서비스 읽기 대기는 300초(토큰 사이 간격), 기기 쪽 쓰기 대기도 300초. 동시 연결은 따로 32개(넘으면 503 `HUB_BUSY`) |
 | `GET /approvals` | 기기 키 | `{"claims":[{name,createdAt,expiresAt}]}`. 승인되지 않은 대기 요청만, 코드 없음 |

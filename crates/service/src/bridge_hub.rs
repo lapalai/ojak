@@ -8,7 +8,7 @@
 use super::{finish, respond, ForwardFailure, Request};
 use aam_protocol::{
     hub::{access_value, normalize_url, ACCESS_ID_HEADER, ACCESS_SECRET_HEADER, MARKER_HEADER},
-    ApiError, Paths,
+    ApiError, CreditsState, Paths,
 };
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
@@ -49,6 +49,8 @@ pub(super) struct HubAccount {
     /// 허브가 알려 준 로그인 상태: `ok` · `unknown` · `failing`. 예전 허브라 값이 없거나 모르는 값이면 `unknown`.
     /// gateway를 다시 띄울지 정하는 연결 정보(`HubBinding`)에는 넣지 않는다.
     pub auth: String,
+    /// 허브 기기가 조회한 Codex 크레딧 관측. 예전 허브이거나 형식이 틀리면 `None`(크레딧으로 넘어가지 않는다).
+    pub credits: Option<CreditsState>,
 }
 
 /// 허브가 알려 준 API 키 계정 하나. 키·지문·이메일은 오지 않는다. `account_key`는 허브가 계산한 비식별 별칭이다.
@@ -218,7 +220,7 @@ fn not_joined() -> ApiError {
 }
 
 /// 형식이 맞지 않는 응답은 빈 목록이 아니라 실패다(빈 목록으로 보면 떠 있는 gateway를 모두 내린다).
-fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
+pub(super) fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
     body.get("accounts")?.as_array()?.iter().map(|row| {
         let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)).map(str::to_owned);
         let id = text("id")?;
@@ -229,7 +231,8 @@ fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
             Some(state @ ("ok" | "unknown" | "failing")) => state,
             _ => "unknown",
         };
-        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned() })
+        let credits = row.get("credits").and_then(|value| serde_json::from_value(value.clone()).ok());
+        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned(), credits })
     }).collect()
 }
 

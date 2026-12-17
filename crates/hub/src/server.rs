@@ -65,6 +65,9 @@ pub struct HubAccount {
     /// 이 기기의 공식 CLI 로그인 상태(`ok` · `unknown` · `failing`). 예전 서비스는 값을 주지 않아 `unknown`이다.
     #[serde(default = "unknown_auth")]
     pub auth: String,
+    /// 이 기기가 조회한 Codex 크레딧 관측. 받는 기기의 크레딧 전환 판단에 쓴다. 예전 서비스는 주지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<aam_protocol::CreditsState>,
 }
 
 fn unknown_auth() -> String {
@@ -839,7 +842,7 @@ mod tests {
     }
 
     fn account(id: &str) -> HubAccount {
-        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into(), auth: "ok".into() }
+        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into(), auth: "ok".into(), credits: None }
     }
 
     struct Fixture {
