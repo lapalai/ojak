@@ -8,6 +8,7 @@ import {
   bridgedModels,
   classifySubmittedError,
   connectedAccounts,
+  persistFailureCause,
   createOutageReporter,
   fetchBridgeModels,
   isConnectionRefused,
@@ -260,6 +261,30 @@ test('primary and ownerless advisor streams preserve terminal outcomes without r
     if (phase === 'rejected') assert.equal(output.events[0].error.errorMessage, error.errorMessage);
     handlers.get('session_shutdown')({}, ctx);
   }
+  // 저장 실패는 요청을 보내지 않고 멈추되, 원인 분류어를 남긴다. omp 원문(경로)은 내보내지 않는다.
+  {
+    entries.length = 0;
+    const ctx = {
+      providerSessionId: 'nopersist',
+      sessionManager: { getSessionId: () => 'nopersist', getBranch: () => entries, getEntries: () => entries },
+      persistSession: async () => { throw new Error('Session persistence requires a live session with persistent storage at /Users/someone/x.jsonl'); },
+    };
+    handlers.get('session_start')({}, ctx);
+    let posts = 0;
+    const provider = providers.get('ojak-claude');
+    const output = provider.streamSimple({ id: 'fixture', provider: 'ojak-claude', baseUrl: provider.baseUrl }, {}, {
+      requestKind: 'primary', sessionId: 'nopersist', fetch: async url => {
+        if (!url.endsWith('/v1/admission')) posts++;
+        return Response.json({ version: 1, ready: true });
+      },
+    });
+    const error = await output.finished.then(() => assert.fail('저장 실패인데 요청이 진행됐습니다'), failure => failure);
+    assert.equal(posts, 0);
+    assert.equal(error.code, 'BRIDGE_ADMISSION_STOPPED');
+    assert.match(error.message, /원인: not_persistent, 단계: queued/);
+    assert.doesNotMatch(error.message, /\/Users\//);
+    handlers.get('session_shutdown')({}, ctx);
+  }
   entries.length = 0;
   const provider = providers.get('ojak-claude');
   let posts = 0;
@@ -276,6 +301,16 @@ test('primary and ownerless advisor streams preserve terminal outcomes without r
   assert.equal(entries.length, 0);
   assert.equal(advisor.events[0].error.errorMessage, 'Refusal (cyber)');
   assert.equal(advisor.events[0].error.errorCode, 'BRIDGE_ADMISSION_STOPPED');
+});
+
+test('persistence failures map to a fixed cause word without echoing omp text', () => {
+  assert.equal(persistFailureCause(new Error('Session is owned by another writer')), 'owned_elsewhere');
+  assert.equal(persistFailureCause(new Error('Session persistence requires an active persistent session')), 'not_persistent');
+  assert.equal(persistFailureCause(new Error('Session changed while persisting')), 'session_changed');
+  assert.equal(persistFailureCause(new Error('Session was not persisted')), 'not_on_disk');
+  assert.equal(persistFailureCause(Object.assign(new Error('EACCES: permission denied, open /Users/a/b'), { code: 'EACCES' })), 'storage:EACCES');
+  assert.equal(persistFailureCause(Object.assign(new Error('x'), { ojakCause: 'owner_changed' })), 'owner_changed');
+  assert.equal(persistFailureCause(new Error('/Users/a/secret path')), 'unknown');
 });
 
 test('stock omp without the durable-session API still waits, sends once, and never replays an unknown outcome', async t => {

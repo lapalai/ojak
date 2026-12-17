@@ -157,6 +157,19 @@ export function lastAdmission(ctx) {
   }
 }
 
+// 작업 기록 저장이 실패한 이유를 고정 분류어 하나로 줄인다. omp 오류 원문(경로·세션 ID가 섞일 수 있음)은 내보내지 않는다.
+export function persistFailureCause(error) {
+  if (error?.ojakCause) return error.ojakCause;
+  const message = String(error?.message ?? '');
+  const code = typeof error?.code === 'string' && /^E[A-Z]{2,15}$/.test(error.code) ? error.code : '';
+  if (code) return `storage:${code}`;
+  if (/owned by another writer|another session/i.test(message)) return 'owned_elsewhere';
+  if (/persistent storage|persistent session|requires a live session|unavailable in this host/i.test(message)) return 'not_persistent';
+  if (/changed while persisting/i.test(message)) return 'session_changed';
+  if (/was not persisted|stable-storage|Persistent session storage required/i.test(message)) return 'not_on_disk';
+  return 'unknown';
+}
+
 // A terminal provider refusal is a known outcome, not proof the request was never sent.
 export function classifySubmittedError(error) {
   if (error.stopDetails?.type === 'refusal') {
@@ -192,11 +205,21 @@ function durableNativeStream(ai, model, context, options = {}) {
       job.phase = phase;
       if (plain) return;
       try {
-        if (ctx.providerSessionId !== options.sessionId || ctx.sessionManager.getSessionId() !== job.sessionId) throw new Error('Owner changed');
-        pi.appendEntry(ADMISSION_ENTRY, { ...job, updatedAt: Date.now() });
+        if (ctx.providerSessionId !== options.sessionId || ctx.sessionManager.getSessionId() !== job.sessionId) {
+          throw Object.assign(new Error('Owner changed'), { ojakCause: 'owner_changed' });
+        }
+        try {
+          pi.appendEntry(ADMISSION_ENTRY, { ...job, updatedAt: Date.now() });
+        } catch (error) {
+          throw Object.assign(error instanceof Error ? error : new Error(String(error)), { ojakCause: 'append_entry' });
+        }
         await ctx.persistSession();
-      } catch {
-        throw admissionError(submitted ? 'BRIDGE_EXECUTION_UNKNOWN' : 'BRIDGE_ADMISSION_STOPPED', '작업 상태를 안전하게 저장하지 못해 자동 진행을 멈췄어요.');
+      } catch (error) {
+        // 원인 분류어만 붙인다(omp 원문에는 경로가 섞일 수 있다). 거부 조건 자체는 바꾸지 않는다.
+        throw Object.assign(
+          admissionError(submitted ? 'BRIDGE_EXECUTION_UNKNOWN' : 'BRIDGE_ADMISSION_STOPPED', `작업 상태를 안전하게 저장하지 못해 자동 진행을 멈췄어요. (원인: ${persistFailureCause(error)}, 단계: ${phase})`),
+          { persistFailed: true },
+        );
       }
     };
     const showWait = reason => ui?.setStatus('ojak-admission', `Ojak: ${reason}${plain ? '' : ' · 작업 저장됨'} · 취소 가능`);
@@ -288,7 +311,8 @@ function durableNativeStream(ai, model, context, options = {}) {
         if (durableHost !== true && terminalErrorId !== undefined) Object.defineProperty(unknown, 'errorId', { value: terminalErrorId });
         throw unknown;
       }
-      if (job.phase !== 'rejected') await save(error?.code === 'BRIDGE_ADMISSION_PAUSED' ? 'paused' : 'stopped');
+      // 저장 자체가 실패했으면 또 저장하지 않는다(첫 원인과 단계를 그대로 알린다). 요청은 보내지 않았다.
+      if (job.phase !== 'rejected' && !error?.persistFailed) await save(error?.code === 'BRIDGE_ADMISSION_PAUSED' ? 'paused' : 'stopped');
       throw error;
     } finally {
       ui?.setStatus('ojak-admission', undefined);

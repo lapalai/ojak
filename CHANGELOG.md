@@ -2,6 +2,10 @@
 
 규칙은 `docs/release-policy.md`를 따른다.
 
+## 0.39.4 (2026-12-18)
+
+- omp에서 `BRIDGE_ADMISSION_STOPPED`(작업 상태를 안전하게 저장하지 못함)로 멈출 때 오류 문구 끝에 `(원인: <분류>, 단계: <단계>)`를 붙입니다. 분류는 `not_persistent`(저장되지 않는 세션)·`owned_elsewhere`(다른 omp가 같은 세션을 씀)·`session_changed`·`not_on_disk`·`owner_changed`·`append_entry`·`storage:<오류 코드>`·`unknown`입니다. 예전에는 원인을 버려 로그로 원인을 알 수 없었습니다. omp 원문(파일 경로 등)은 넣지 않습니다. 저장이 이미 실패한 요청은 "멈춤" 기록을 다시 쓰려 하지 않아 첫 원인이 그대로 보입니다. 요청을 막는 조건은 바뀌지 않았습니다(저장하지 못하면 여전히 보내지 않습니다).
+
 ## 0.39.3 (2026-12-17)
 
 - 한도·속도 제한으로 계정을 막을 때 `logs/bridge.log`의 `outcome=blocked` 줄 끝에 `code=`(응답의 오류 코드 분류: `turn_rate_limit`·`usage_limit`·`quota`·`rate_limit`·`credit_exhausted`·`api_key_rejected`, 모르면 `-`), `capacity=yes|no`(응답에 수용량 문구가 있었는지, 코드와 함께 와도 따로 남김), `retry=`(공급자가 알려 준 대기 ms, 없으면 `-`)를 남깁니다. 모두 공급자가 준 신호이며 계정 과사용의 증명은 아닙니다. 응답 원문·프롬프트는 남기지 않습니다. 앱의 사용량 집계는 이 줄을 읽지 않아 영향이 없습니다.
