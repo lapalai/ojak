@@ -826,9 +826,12 @@ fn auth_required_message(provider: &str) -> String {
 /// 한도 응답을 받았을 때 막을 시각과, 그 시각이 Ojak의 추정인지. 관측 사용량에 소진된 한도가 있으면 그 리셋까지,
 /// 없으면 기본 대기(`QUOTA_BLOCK_MS`/`RATE_BLOCK_MS`)를 쓴다. 응답이 알려 준 대기(`hinted`)가 더 늦으면 그 시각까지 막는다.
 /// 기본 대기가 이겼을 때만 추정이다(공급자가 리셋 시각을 알려 주지 않았다는 뜻).
+/// 요청 속도 제한(`quota == false`)은 관측된 한도 리셋과 무관하다. 크레딧 fallback 중에는 한도가 이미 소진돼 있으므로
+/// 그 리셋 시각을 쓰면 짧은 속도 제한이 며칠짜리 차단이 된다.
 fn block_until(buckets: &[QuotaBucket], model: &str, quota: bool, hinted: Option<i64>, now: i64) -> (i64, bool) {
     let observed = buckets
         .iter()
+        .filter(|_| quota)
         .filter(|bucket| scheduler::applies(bucket, model) && exhausted(bucket, now))
         .filter_map(|bucket| bucket.resets_at)
         .max();
@@ -4867,6 +4870,9 @@ mod tests {
         assert_eq!(block_until(&spent, model, true, None, now), (now + 3 * DAY, false));
         assert_eq!(block_until(&spent, model, true, Some(now + 5 * DAY), now), (now + 5 * DAY, false));
         assert_eq!(block_until(&spent, model, true, Some(now + DAY), now), (now + 3 * DAY, false));
+        // 속도 제한은 소진된 한도의 리셋까지 늘리지 않는다(크레딧 fallback 중 모델 수용량 초과).
+        assert_eq!(block_until(&spent, model, false, None, now), (now + RATE_BLOCK_MS, true));
+        assert_eq!(block_until(&spent, model, false, Some(now + 2 * RATE_BLOCK_MS), now), (now + 2 * RATE_BLOCK_MS, false));
     }
 
     fn clock_for(now: i64, reset: Clock, today: Clock) -> impl Fn(i64) -> Option<Clock> {
