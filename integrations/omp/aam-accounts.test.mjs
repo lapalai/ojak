@@ -17,6 +17,7 @@ import {
   registerOutageHooks,
   isAdmissionRejection,
   waitForAdmission,
+  billingMode,
   lastAdmission,
 } from './aam-accounts.js';
 
@@ -360,19 +361,21 @@ test('stock omp without the durable-session API still waits, sends once, and nev
   handlers.get('session_start')({}, ctx);
   const provider = providers.get('ojak-claude');
   const model = { id: 'fixture', provider: 'ojak-claude', baseUrl: provider.baseUrl };
-  const run = async responses => {
+  const run = async (responses, admission = { version: 1, ready: true }) => {
     let posts = 0;
+    const billing = [];
     // 원본 omp는 요청 출처(requestKind)를 넘기지 않는다.
     const output = provider.streamSimple(model, {}, {
       sessionId: 'provider-session', fetch: async (url, init) => {
-        if (url.endsWith('/v1/admission')) return Response.json({ version: 1, ready: true });
+        if (url.endsWith('/v1/admission')) return Response.json(admission);
         assert.equal(init.method, 'POST');
         assert.equal(new Headers(init.headers).get('X-Ojak-Admission'), '1');
+        billing.push(new Headers(init.headers).get('X-Ojak-Billing'));
         return responses[posts++]();
       },
     });
-    await output.finished;
-    return { posts, events: output.events };
+    const failure = await output.finished.then(() => undefined, error => error);
+    return { posts, events: output.events, billing, failure };
   };
 
   const unknown = await run([() => Response.json({ type: 'error', error: { errorMessage: 'socket closed', errorStatus: 502, errorId: 502 } })]);
@@ -394,8 +397,46 @@ test('stock omp without the durable-session API still waits, sends once, and nev
   assert.equal(waited.events[0].type, 'done');
   assert.ok(statuses.some(text => text?.includes('대기') && !text.includes('작업 저장됨')));
   assert.equal(statuses.at(-1), undefined);
+  // 구독 전용(OJAK_BILLING): 서비스가 지원을 알리지 않으면 POST 0회로 멈추고, 알리면 모든 POST에 헤더를 싣는다. 모르는 값도 POST 0회다.
+  const previousBilling = process.env.OJAK_BILLING;
+  try {
+    process.env.OJAK_BILLING = 'subscription-only';
+    const old = await run([() => Response.json({ type: 'done', message: {} })]);
+    assert.equal(old.posts, 0);
+    assert.equal(old.failure?.code, 'BRIDGE_ADMISSION_STOPPED');
+    const strict = await run([() => Response.json({ type: 'done', message: {} })], { version: 1, ready: true, billing: ['subscription-only'] });
+    assert.equal(strict.posts, 1);
+    assert.deepEqual(strict.billing, ['subscription-only']);
+    process.env.OJAK_BILLING = 'credits';
+    const unsupported = await run([() => Response.json({ type: 'done', message: {} })], { version: 1, ready: true, billing: ['subscription-only'] });
+    assert.equal(unsupported.posts, 0);
+    assert.equal(unsupported.failure?.code, 'BRIDGE_ADMISSION_STOPPED');
+  } finally {
+    if (previousBilling === undefined) delete process.env.OJAK_BILLING;
+    else process.env.OJAK_BILLING = previousBilling;
+  }
+  const plainRun = await run([() => Response.json({ type: 'done', message: {} })]);
+  assert.deepEqual(plainRun.billing, [null], '설정이 없으면 헤더를 싣지 않는다');
   // 원본 omp에서는 대화 기록에 표식을 남기지 않는다.
   assert.equal(entries.length, 0);
+});
+
+test('billing scope: env wins, scope file matches by path, and an unreadable or malformed file fails closed', () => {
+  const file = text => () => text;
+  const missing = () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+  const scopes = JSON.stringify({ version: 1, subscriptionOnly: ['/work/pos'] });
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: missing }), undefined);
+  assert.equal(billingMode({ env: { OJAK_BILLING: 'subscription-only' }, cwd: '/elsewhere', readScopes: missing }), 'subscription-only');
+  assert.throws(() => billingMode({ env: { OJAK_BILLING: 'credits' }, readScopes: missing }), error => error.code === 'BRIDGE_ADMISSION_STOPPED');
+  assert.equal(billingMode({ env: {}, cwd: '/work/pos', readScopes: file(scopes) }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/work/pos/sub/dir', readScopes: file(scopes) }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', requestCwd: '/work/pos/x', readScopes: file(scopes) }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/work/pos-other', readScopes: file(scopes) }), undefined, '이름만 겹치는 형제 폴더는 범위 밖');
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: file(scopes) }), undefined);
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: file('{not json') }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: file(JSON.stringify({ version: 2, subscriptionOnly: [] })) }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: file(JSON.stringify({ version: 1, subscriptionOnly: ['relative'] })) }), 'subscription-only');
+  assert.equal(billingMode({ env: {}, cwd: '/elsewhere', readScopes: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); } }), 'subscription-only');
 });
 
 test('cancellation during readiness response cannot grant admission and frees the waiter', async () => {

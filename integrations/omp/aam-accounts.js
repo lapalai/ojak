@@ -6,7 +6,7 @@
 // 그 정보(thinking 단계·비용)로 덮어쓴다. 요청은 pi-native 형식으로 Ojak 브릿지에 보내고, 계정은 Ojak이 고른다.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const INSTALLED_AAM_HOME = undefined;
@@ -77,9 +77,48 @@ function abortableDelay(ms, signal) {
   });
 }
 
+// 호출 단위 과금 제한. 서비스가 이 값을 지원한다고 알릴 때(`/v1/admission`의 `billing`)만 보낸다.
+export const BILLING_MODES = ['subscription-only'];
+export const BILLING_SCOPES_FILE = 'billing-scopes.json';
+
+const within = (path, root) => {
+  const child = resolve(path);
+  const parent = resolve(root);
+  return child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+};
+
+// 이 요청의 과금 제한. 순서: 환경 변수 `OJAK_BILLING` → `AAM_HOME/billing-scopes.json`의 경로 범위(프로세스 작업 폴더나 요청 작업 폴더가
+// 그 안에 있으면 구독 전용). 범위 파일이 있는데 읽거나 해석할 수 없으면 구독 전용으로 본다(fail closed). 지원하지 않는 값은 보내기 전에 멈춘다.
+export function billingMode({ env = process.env, cwd = process.cwd(), requestCwd, readScopes = () => readFileSync(join(aamHome(), BILLING_SCOPES_FILE), 'utf8') } = {}) {
+  const named = typeof env.OJAK_BILLING === 'string' ? env.OJAK_BILLING.trim() : '';
+  if (named) {
+    if (!BILLING_MODES.includes(named)) {
+      throw admissionError('BRIDGE_ADMISSION_STOPPED', `OJAK_BILLING 값(${named.slice(0, 40)})을 Ojak이 지원하지 않아 요청을 보내지 않았어요. 지원 값: ${BILLING_MODES.join(', ')}`);
+    }
+    return named;
+  }
+  let text;
+  try {
+    text = readScopes();
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined;
+    return 'subscription-only';
+  }
+  let scopes;
+  try {
+    scopes = JSON.parse(text);
+  } catch {
+    return 'subscription-only';
+  }
+  const roots = scopes?.version === 1 && Array.isArray(scopes.subscriptionOnly) ? scopes.subscriptionOnly : undefined;
+  if (!roots || roots.some(root => typeof root !== 'string' || !root.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(root))) return 'subscription-only';
+  const paths = [cwd, requestCwd].filter(path => typeof path === 'string' && path);
+  return roots.some(root => paths.some(path => within(path, root))) ? 'subscription-only' : undefined;
+}
+
 // Polling is a readiness hint, never a reservation. Only explicit pre-upstream
 // rejection permits another POST; a lost POST response is not retried.
-export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWait = () => {}, deadline = Date.now() + WAIT_LIMIT_MS, bytes = 0, saved = true }) {
+export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWait = () => {}, deadline = Date.now() + WAIT_LIMIT_MS, bytes = 0, saved = true, billing }) {
   const key = Symbol();
   const next = saved ? '작업은 저장되어 있어요. /ojak-resume으로 이어갈 수 있어요.' : '요청은 보내지 않았어요. 같은 메시지를 다시 보내 주세요.';
   if (waiters.size >= MAX_WAITERS || bytes > MAX_WAIT_BYTES - waitingBytes) {
@@ -119,6 +158,9 @@ export async function waitForAdmission({ signal, token, fetchImpl = fetch, onWai
       signal?.throwIfAborted();
       if (status.version !== 1 || typeof status.ready !== 'boolean') {
         throw admissionError('BRIDGE_ADMISSION_STOPPED', 'Ojak 서비스와 클라이언트를 함께 업데이트해 주세요.');
+      }
+      if (billing && !(Array.isArray(status.billing) && status.billing.includes(billing))) {
+        throw admissionError('BRIDGE_ADMISSION_STOPPED', `이 Ojak 서비스는 과금 제한(${billing})을 지원하지 않아 요청을 보내지 않았어요. Ojak을 업데이트해 주세요.`);
       }
       if (status.ready) return;
       onWait(status.reason === 'resource_pressure' ? '메모리 여유 대기' : status.reason === 'resource_unknown' ? '자원 상태 확인 대기' : '모델 연결 자리 대기');
@@ -228,7 +270,8 @@ function durableNativeStream(ai, model, context, options = {}) {
       await save('queued');
       const fetchImpl = options.fetch ?? fetch;
       const bytes = queuedDataBound(context);
-      const wait = () => waitForAdmission({ signal: options.signal, token: bridgeToken(), fetchImpl, onWait: showWait, deadline, bytes, saved: !plain });
+      const billing = billingMode({ requestCwd: options.cwd });
+      const wait = () => waitForAdmission({ signal: options.signal, token: bridgeToken(), fetchImpl, onWait: showWait, deadline, bytes, saved: !plain, billing });
       // Delay serialization/native transport allocation until readiness is observed.
       await output.trackLocalWork(wait());
       const inner = ai.streamSimple({ ...model, transport: 'pi-native' }, context, {
@@ -240,6 +283,7 @@ function durableNativeStream(ai, model, context, options = {}) {
           // 브릿지가 대화 요청과 보조 요청을 구분하고 프로젝트를 표시하는 데 쓰는 값이라 헤더로 따로 알린다.
           if (options.model !== undefined) headers.set('X-Ojak-Turn', '1');
           if (typeof options.cwd === 'string' && options.cwd) headers.set('X-Ojak-Cwd', encodeURIComponent(options.cwd));
+          if (billing) headers.set('X-Ojak-Billing', billing);
           const attemptInit = { ...init, headers };
           for (;;) {
             options.signal?.throwIfAborted();

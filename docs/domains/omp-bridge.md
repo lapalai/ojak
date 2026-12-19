@@ -50,6 +50,13 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - Windows 메모리 압박 때 인증된 새 모델 요청은 대기열 승격·본문 예약 전에 `BRIDGE_RESOURCE_PRESSURE`(HTTP 503, `Retry-After` 없음)로 거절한다. 이미 확보한 스트림·본문 예약, `/healthz`·모델 목록·native 인증 경로는 유지한다. 사용자 사용량 소진으로 기록하거나 처리 중인 요청을 재전송하지 않는다. 임계값과 회복 조건은 [service-core](service-core.md#windows-복구와-런타임-진단)를 따른다.
 - 연결 몫을 얻은 요청의 응답 종료는 쓰기 방향만 닫은 뒤 남은 수신 바이트를 32 KiB 고정 버퍼로 버린다. 최대 3초·무수신 250ms·본문 및 헤더 상한으로 제한해, 큰 업로드의 조기 거절이 TCP reset으로 바뀌지 않게 한다. 느리거나 악의적인 송신자는 한도에서 종료하며, 연결 상한에 도달한 accept 경로는 단일 수신 스레드를 붙잡지 않는 기존 짧은 거절 경로를 유지한다.
 
+### 호출 단위 구독 전용 (0.41.0)
+- 확장은 요청마다 과금 제한을 정한다(`billingMode`): ① 환경 변수 `OJAK_BILLING`(지원 값 `subscription-only`만, 그 밖의 값은 보내지 않고 `BRIDGE_ADMISSION_STOPPED`) ② 없으면 `AAM_HOME/billing-scopes.json`(`{"version":1,"subscriptionOnly":["/절대/경로", …]}`)에 omp 프로세스 작업 폴더나 요청 작업 폴더가 들어가면 구독 전용. 파일이 없으면 제한 없음, 읽기·해석 실패나 형식 오류면 구독 전용(fail closed). 경로는 폴더 경계로 비교한다(`/a/pos`는 `/a/pos-other`를 포함하지 않는다).
+- 제한이 있으면 `GET /v1/admission`의 `billing` 목록에 그 값이 있을 때만 POST한다. 목록이 없는 오래된 서비스면 POST 0회로 멈춘다. POST에는 `X-Ojak-Billing`을 싣는다.
+- 브릿지(`bridge.rs` `stream`)는 본문을 읽기 전에 헤더를 검사한다. 모르는 값은 `BRIDGE_BILLING_UNSUPPORTED`(400). `subscription-only`면 매 시도(한도 응답 뒤 다음 후보 포함)마다 `restrict_to_subscription`이 후보를 거른다: 구독 계정이고, 요청 모델에 걸리는 한도가 하나 이상 있으며, 그 한도가 모두 사용률을 알고 관측이 신선(정책 `staleAfterSeconds`)하고, 여유가 `max(안전 여유량, 5%)` 넘게 남은 계정만 남긴다. 크레딧·추가 사용량 fallback, 크레딧·API 병행, 선제 API, 기기·허브 API 키는 모두 닫힌다. 진행 중 대화가 크레딧 계정에 붙어 있어도 쓰지 않는다. 남는 후보가 없으면 어떤 gateway·허브에도 보내지 않고 `BRIDGE_SUBSCRIPTION_ONLY_UNAVAILABLE`(409, `submitted:false`)로 거절하고 `bridge/billing … outcome=refused` 줄을 남긴다.
+- 시험 판정 `X-Ojak-Dry-Run: 1`: 같은 선택을 하되 보내지 않는다. 고른 경로(`subscription`·`reserve`·`credit`·`api`)와 익명 계정 키를 200으로 돌려주고, 세션 고정을 남기지 않으며, `bridge/dry-run … outcome=decided` 줄을 남긴다. 보낼 곳이 없으면 409. 모델 호출 없이 실제 설치본의 판정을 확인하는 용도다.
+- 한계: 공급자가 한 요청 도중 한도를 넘겨 자체적으로 크레딧·추가 사용량을 쓰는 것은 막지 못한다(여유 기준으로 줄일 뿐이다). 이 제한은 omp `ojak-*` 경로에만 있다. `aam run`·`claude`/`codex` shim 경로, omp 원래 공급자(broker) 경로, 오래된 확장(이 헤더를 모름)에는 적용되지 않는다.
+
 ### 작업 보존과 실행 전 대기 (0.12.0)
 - **원본 omp에서도 동작한다(0.31.0).** 확장은 첫 세션에서 호스트가 작업 보존 API(`ctx.persistSession`)를 주는지 보고 둘 중 하나로 동작한다. `aam omp-bridge connect`와 확장 갱신은 omp 버전을 검사하지 않는다(`OMP_ADMISSION_CLIENT_REQUIRED`와 manifest의 `admissionContract` 사전 점검을 없앴다).
   - **원본 omp 교체 따라가기(0.38.1).** 원본은 `omp update`로 Ojak 밖에서 바뀌므로, `Bridge::tick`이 매번 `follow_omp_replacement`로 `native_omp()`의 정체(`OmpStamp`: 정규 경로·크기·수정 시각)를 본다. 처음 본 값은 기록만 하고, 바뀌었고 떠 있는 gateway가 있으며 파일이 5초 이상 그대로면 `restart_gateways`(진행 중인 모델 요청이 있으면 `BRIDGE_BUSY`로 거절되어 다음 tick에 다시 시도)로 다시 띄운다. 판정은 `omp_restart_due`.
