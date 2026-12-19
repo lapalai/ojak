@@ -154,7 +154,7 @@ export function apiCreditNotes(snapshot: Pick<Snapshot, "accounts" | "quotaSumma
   return notes;
 }
 
-export interface PaidForm { credits: boolean; extra: boolean; apiEnabled: boolean; apiLimit: string; openaiEnabled: boolean; openaiLimit: string }
+export interface PaidForm { credits: boolean; extra: boolean; apiEnabled: boolean; apiLimit: string; openaiEnabled: boolean; openaiLimit: string; creditsParallel?: boolean; apiParallel?: boolean }
 
 /// 크레딧 설정 대화상자의 저장 값. Claude(`useApiCreditAfterLimit`·`apiCreditMonthlyLimitUsd`)와 OpenAI(`useOpenaiApiAfterLimit`·`openaiApiMonthlyLimitUsd`)는 서로 독립이다.
 /// 각 API 항목은 바꾼 경우에만 담는다. 그 항목을 모르는 이전 서비스에 기존 항목 저장이 막히지 않게 한다.
@@ -171,6 +171,11 @@ export function paidPolicyPatch(base: Policy, form: PaidForm): { apiLimitValid: 
   // 상한 입력이 올바르지 않으면 그 값은 보내지 않는다(저장 버튼도 막힌다).
   if (apiChanged) { patch.useApiCreditAfterLimit = form.apiEnabled; if (apiLimitValid) patch.apiCreditMonthlyLimitUsd = apiValue; }
   if (openaiChanged) { patch.useOpenaiApiAfterLimit = form.openaiEnabled; if (openaiLimitValid) patch.openaiApiMonthlyLimitUsd = openaiValue; }
-  const changed = form.credits !== Boolean(base.useCreditsAfterLimit) || form.extra !== Boolean(base.useExtraUsageAfterLimit) || apiChanged || openaiChanged;
+  // 병행 스위치도 바꾼 경우에만 담는다(이 항목을 모르는 이전 서비스에 저장이 막히지 않게).
+  const creditsParallelChanged = form.creditsParallel !== undefined && form.creditsParallel !== Boolean(base.codexCreditsParallel);
+  const apiParallelChanged = form.apiParallel !== undefined && form.apiParallel !== Boolean(base.codexApiParallel);
+  if (creditsParallelChanged) patch.codexCreditsParallel = form.creditsParallel;
+  if (apiParallelChanged) patch.codexApiParallel = form.apiParallel;
+  const changed = form.credits !== Boolean(base.useCreditsAfterLimit) || form.extra !== Boolean(base.useExtraUsageAfterLimit) || apiChanged || openaiChanged || creditsParallelChanged || apiParallelChanged;
   return { apiLimitValid, openaiLimitValid, changed, patch };
 }

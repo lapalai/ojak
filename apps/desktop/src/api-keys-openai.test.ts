@@ -100,6 +100,18 @@ test("settings send the OpenAI fields independently of the Claude fields, and on
   assert.deepEqual(turnedOffClaude.patch, { useCreditsAfterLimit: false, useExtraUsageAfterLimit: false, useApiCreditAfterLimit: false, apiCreditMonthlyLimitUsd: 300 });
 });
 
+test("parallel switches are sent only when they change", () => {
+  const unchanged = paidPolicyPatch({ revision: 3, codexCreditsParallel: true } as Policy, form({ creditsParallel: true, apiParallel: false }));
+  assert.equal(unchanged.changed, false);
+  assert.equal("codexCreditsParallel" in unchanged.patch || "codexApiParallel" in unchanged.patch, false);
+  const on = paidPolicyPatch(base, form({ credits: true, openaiEnabled: true, creditsParallel: true, apiParallel: true }));
+  assert.equal(on.patch.codexCreditsParallel, true);
+  assert.equal(on.patch.codexApiParallel, true);
+  const off = paidPolicyPatch({ revision: 3, codexApiParallel: true } as Policy, form({ apiParallel: false }));
+  assert.equal(off.changed, true);
+  assert.deepEqual(off.patch, { useCreditsAfterLimit: false, useExtraUsageAfterLimit: false, codexApiParallel: false });
+});
+
 test("the OpenAI cap accepts 1..100000 only and an invalid value is never sent", () => {
   for (const bad of ["", "0", "0.5", "100001", "abc", "-5"]) {
     const result = paidPolicyPatch(base, form({ openaiEnabled: true, openaiLimit: bad }));

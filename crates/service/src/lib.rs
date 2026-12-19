@@ -231,6 +231,8 @@ struct PolicyUpdate {
     balance_api_credit: Option<bool>,
     use_openai_api_after_limit: Option<bool>,
     openai_api_monthly_limit_usd: Option<f64>,
+    codex_credits_parallel: Option<bool>,
+    codex_api_parallel: Option<bool>,
     /// 풀 하나 추가(`id` 생략) 또는 같은 `id` 수정.
     api_credit_grant: Option<GrantInput>,
     api_credit_grant_remove: Option<String>,
@@ -939,6 +941,12 @@ impl Service {
         }
         if let Some(balance) = request.balance_api_credit {
             current.balance_api_credit = balance;
+        }
+        if let Some(parallel) = request.codex_credits_parallel {
+            current.codex_credits_parallel = parallel;
+        }
+        if let Some(parallel) = request.codex_api_parallel {
+            current.codex_api_parallel = parallel;
         }
         // 결제 정보는 풀보다 먼저 처리해 한 번의 요청에서 같이 보낸 값으로 추정 만료일을 검증한다.
         // 결제 정보를 바꿔도 이미 저장된 풀(만료일·예산·사용액)은 건드리지 않는다.

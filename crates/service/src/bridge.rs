@@ -217,6 +217,9 @@ pub(crate) struct Candidate {
     /// 소비 균형 모드의 "리셋 전 사용" 기준(ms, 정책 `expiringWindowHours`). 0이면 꺼짐(다른 모드·API 키 후보).
     /// 안전 여유량 안쪽이어도 가장 빡빡한 긴 주기 한도가 이 시간 안에 리셋되면 새 대화를 먼저 받는다. `scheduler::use_before_reset` 참고.
     pub use_before_reset_ms: i64,
+    /// 병행 사용 옵트인(Codex 전용, `codexCreditsParallel`·`codexApiParallel`)이 이 후보의 추가 과금 경로를 열었는지.
+    /// 켜져 있으면 한도가 남은 구독 후보가 있을 때도 `choose`가 이 후보를 새 대화 후보에 함께 올린다(`parallel_pool`).
+    pub parallel: bool,
 }
 
 /// 선제 사용이 열린 API 크레딧 후보의 판정 입력. 그 키가 속한 풀 기준의 값이며 Console 잔액이 아니다.
@@ -258,6 +261,10 @@ pub(crate) struct PaidPolicy {
     /// OpenAI API 키 fallback 옵트인과 월 상한(USD, 모든 OpenAI 키 합계). Claude 쪽 `api`·`api_limit_usd`와 독립이다.
     pub openai_api: bool,
     pub openai_api_limit_usd: f64,
+    /// Codex 크레딧 병행 사용(`codexCreditsParallel`). 크레딧 fallback 옵트인(`credits`)도 켜져 있을 때만 참이다.
+    pub credits_parallel: bool,
+    /// OpenAI API 키 병행 사용(`codexApiParallel`). OpenAI API fallback 옵트인(`openai_api`)도 켜져 있을 때만 참이다.
+    pub openai_api_parallel: bool,
     /// 지운 키의 이번 달 사용액(공급자별)과 풀별 사용액·미확인 요청 수.
     pub ledger: scheduler::ApiLedger,
 }
@@ -278,6 +285,8 @@ impl PaidPolicy {
             openai_balance: policy.allocation_mode == aam_protocol::AllocationMode::ExpiryBalanced && policy.balance_api_credit && policy.use_openai_api_after_limit,
             openai_api: policy.use_openai_api_after_limit,
             openai_api_limit_usd: policy.openai_api_monthly_limit_usd,
+            credits_parallel: policy.codex_credits_parallel && policy.use_credits_after_limit,
+            openai_api_parallel: policy.codex_api_parallel && policy.use_openai_api_after_limit,
             grants: policy.api_credit_grants.clone(),
             ledger,
         }
@@ -513,6 +522,35 @@ fn api_credit_pool(candidates: &[Candidate], provider: &str, model: &str, scope:
     if own.is_empty() { usable } else { own }
 }
 
+/// 병행 사용 후보(`Candidate::parallel`): 한도가 남은 구독 후보가 있을 때도 새 대화를 함께 받는 추가 과금 경로.
+/// 크레딧 계정은 크레딧 fallback과 같은 조건(요청 모델의 공용 한도를 신선하게 소진, `paid_cover`)일 때만,
+/// API 키는 요청 공급자에 대응하고 단가를 아는 모델일 때만 올린다. 기기 자신의 키가 있으면 허브 키보다 먼저다(`api_credit_pool`과 같다).
+fn parallel_pool(candidates: &[Candidate], provider: &str, model: &str, scope: Option<&str>, blocks: &[Block], tried: &[String], now: i64) -> Vec<usize> {
+    let open = |candidate: &Candidate| {
+        candidate.parallel && candidate.healthy && candidate.enabled && !tried.contains(&candidate.key) && !blocked(blocks, &candidate.key, scope, model, now)
+    };
+    let mut found: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            !candidate.api_credit && open(candidate) && candidate.paid_fallback.is_some_and(|fresh_ms| paid_cover(&candidate.buckets, model, now, fresh_ms))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if let Some(api) = aam_adapters::api_credit::ApiProvider::of_request(provider).filter(|api| aam_adapters::api_credit::priced(*api, model)) {
+        let prefix = format!("{}|", api.id());
+        let keys: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.api_credit && candidate.key.starts_with(&prefix) && open(candidate) && candidate.paid_fallback.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        let own: Vec<usize> = keys.iter().copied().filter(|index| !is_hub_api_key(&candidates[*index].key)).collect();
+        found.extend(if own.is_empty() { keys } else { own });
+    }
+    found
+}
+
 /// 허브가 내주는 API 키 후보의 gateway 키(`<공급자>|hub-api:<허브가 계산한 별칭>`). 이 기기에는 gateway가 없고 키 값도 없다.
 fn hub_api_key(account: &HubApiAccount) -> String {
     format!("{}|hub-api:{}", account.provider, account.account_key)
@@ -669,6 +707,9 @@ pub(crate) fn choose(
         })
         .map(|(index, _)| index)
         .collect();
+    // 병행 사용(Codex 전용 옵트인): 한도가 남은 구독 후보가 있어도 크레딧 계정·API 키를 새 대화 후보에 함께 올린다.
+    // 구독 후보가 하나도 없으면 아래 기존 순서(구독 → 크레딧 → API)로 넘어가므로 여기서는 보지 않는다.
+    let parallel: Vec<usize> = if eligible.is_empty() { Vec::new() } else { parallel_pool(candidates, provider, model, scope.as_deref(), blocks, tried, now) };
     // 크레딧 fallback: 구독 한도가 남아 쓸 수 있는 계정이 하나도 없을 때만, 한도가 막은 계정 중 신선한 소진 관측과
     // 명시된 추가 과금 경로(Codex 크레딧·Claude 추가 사용량)가 있는 계정을 후보로 삼는다. 매 요청마다 새로 계산하므로
     // 리셋·회복 관측이 들어오면 다음 요청부터 구독 계정이 이기고, 그 계정에 붙은 세션 고정도 그때 풀린다
@@ -699,6 +740,17 @@ pub(crate) fn choose(
     // 구독 후보와 추가 과금 경로가 모두 비었을 때만 API 크레딧 키를 본다. 세션이 키에 고정돼 있어도 위에서 구독 후보가 생기면
     // 그쪽이 이긴다(고정은 eligible 안에서만 유지된다).
     let eligible = if eligible.is_empty() { api_credit_pool(candidates, provider, model, scope.as_deref(), blocks, tried, now) } else { eligible };
+    let eligible: Vec<usize> = eligible.into_iter().chain(parallel.iter().copied()).collect();
+    // 병행 순위의 동률 처리: 구독(0) → 크레딧(1) → API(2).
+    let tier = |index: usize| -> u8 {
+        if candidates[index].api_credit {
+            2
+        } else if parallel.contains(&index) {
+            1
+        } else {
+            0
+        }
+    };
     // 소비 균형의 선제 API 후보: 구독 후보가 있고 단가를 아는 모델일 때만. 새 대화에서만 구독과 비교되고, 진행 중 대화는 아래 sticky가 이어 쓴다.
     // 허용 기간 상태·미확인 사용량·월 상한은 `candidates()`가 이미 걸러 `proactive`가 `Some`일 때만 여기 온다. 요청 공급자에 대응하는 키만 본다.
     let proactive_prefix = aam_adapters::api_credit::ApiProvider::of_request(provider).filter(|api| aam_adapters::api_credit::priced(*api, model)).map(|api| format!("{}|", api.id()));
@@ -729,7 +781,12 @@ pub(crate) fn choose(
         }
         scheduler::use_before_reset(candidate.buckets.iter().filter(|bucket| scheduler::applies(bucket, model)), reserve, candidate.use_before_reset_ms, now)
     };
-    let roomy: Vec<usize> = eligible.iter().copied().filter(|index| !in_reserve(&candidates[*index].buckets, model, reserve) || rush(*index).is_some()).collect();
+    // 병행 후보는 한도를 이미 다 썼거나(크레딧) 한도가 없어서(API) 여유량으로 거르지 않는다.
+    let roomy: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|index| !in_reserve(&candidates[*index].buckets, model, reserve) || rush(*index).is_some() || parallel.contains(index))
+        .collect();
     if let Some(sticky) = session.and_then(|id| stickies.get(id)) {
         if now - sticky.last_used < STICKY_MS {
             // 진행 중인 대화는 프롬프트 캐시를 지키려고 안전 여유량 안쪽이어도 같은 계정에 둔다. 소진·차단·장애로
@@ -740,6 +797,7 @@ pub(crate) fn choose(
                 let movable = turn
                     && now - sticky.last_used >= STICKY_MOVE_IDLE_MS
                     && !candidates[index].api_credit
+                    && !parallel.contains(&index)
                     && in_reserve(&candidates[index].buckets, model, reserve)
                     && rush(index).is_none()
                     && roomy.iter().any(|other| *other != index && !candidates[*other].api_credit);
@@ -796,6 +854,8 @@ pub(crate) fn choose(
             return Some(index);
         }
     }
+    // 병행 후보가 함께 있으면 새 대화를 진행 중인 대화가 적은 쪽에 먼저 준다(5시간 과열·소비 속도보다 먼저). 같으면 구독 → 크레딧 → API.
+    let spread = pool.iter().any(|index| parallel.contains(index));
     pool.into_iter().min_by(|a, b| {
         let (left, right) = (&candidates[*a], &candidates[*b]);
         // 리셋 전 사용 후보가 먼저, 그중 리셋이 가장 이른 순서. 해당 없는 후보끼리는 기존 순서 그대로다.
@@ -810,6 +870,7 @@ pub(crate) fn choose(
             head.then(active(&left.key).cmp(&active(&right.key)))
                 .then(weekly_drain(&right.buckets, model, now).total_cmp(&weekly_drain(&left.buckets, model, now)))
         };
+        let ordering = if spread { active(&left.key).cmp(&active(&right.key)).then(tier(*a).cmp(&tier(*b))).then(ordering) } else { ordering };
         ordering
             .then(primary_used(&left.buckets, model).total_cmp(&primary_used(&right.buckets, model)))
             .then(left.api_used.total_cmp(&right.api_used))
@@ -2378,13 +2439,16 @@ impl Bridge {
                         .pool
                         .filter(|(_, view)| balance && usable && view.state == scheduler::GrantState::Active && view.unmetered == 0)
                         .map(|(pool, view)| Proactive { pool, pace: view.pace(now), remaining_usd: view.remaining });
-                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0 }
+                    let parallel = usable && api == ApiProvider::OpenAi && paid.openai_api_parallel;
+                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel }
                 } else {
                     let (buckets, enabled, pinned, paid_fallback) = account_view(gateway, accounts, pin, paid, now);
                     let paid_fallback = paid_fallback.or_else(|| hub_credit_fallback(gateway, hub_known.map(Vec::as_slice), paid, now));
                     // 이 계정 플랜이 요청 모델을 내주지 않으면 이 요청에서는 배정하지 않는다(배정 제외와 같게 다룬다).
                     let serves = gateway.models.as_ref().is_none_or(|models| models.contains(model));
-                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms }
+                    // Codex 크레딧만 병행 대상이다(Claude 추가 사용량은 아니다).
+                    let parallel = paid.credits_parallel && gateway.provider == "openai-codex" && paid_fallback.is_some();
+                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel }
                 };
                 (candidate, gateway.port)
             })
@@ -2408,7 +2472,7 @@ impl Bridge {
                 };
                 let healthy = reached && state.hub_api_unhealthy.get(&key).is_none_or(|until| *until <= now);
                 found.push((
-                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0 },
+                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && paid.openai_api_parallel },
                     0,
                 ));
             }
@@ -4616,7 +4680,7 @@ mod tests {
         }
     }
     fn candidate(key: &str, buckets: Vec<QuotaBucket>) -> Candidate {
-        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0 }
+        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0, parallel: false }
     }
     const DAY: i64 = 86_400_000;
 
@@ -4712,6 +4776,67 @@ mod tests {
         // 모델 전용 한도 소진은 공용 크레딧이 대신 받지 않는다.
         let model_only = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("spark", Some("fable"), 100.0, DAY, now)]) };
         assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), None);
+    }
+
+    #[test]
+    fn codex_parallel_spreads_new_conversations_over_subscription_credits_and_api() {
+        let now = 1_000_000_000_000;
+        let fresh = 900_000;
+        let none = HashMap::new();
+        // 사고 상황: justice 82%(구독 여유), liopark12 100% 소진 + 신선한 크레딧 관측.
+        let justice = candidate("justice", vec![bucket("7d", None, 82.0, 5 * DAY, now)]);
+        let credits = |parallel: bool| Candidate { paid_fallback: Some(fresh), parallel, ..candidate("liopark12", vec![bucket("7d", None, 100.0, DAY, now)]) };
+        let model = "gpt-6.3-astra";
+        // 병행이 꺼져 있으면 지금처럼 구독 계정만 받는다.
+        let off = [justice.clone(), credits(false)];
+        assert_eq!(choose(&off, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
+        let busy_justice = HashMap::from([("other".to_owned(), Sticky { key: "justice".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
+        assert_eq!(choose(&off, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
+        // 켜면 두 계정 모두 새 대화를 받는다: 진행 중인 대화가 같으면 구독이 먼저, 구독 쪽이 더 바쁘면 크레딧.
+        let on = [justice.clone(), credits(true)];
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+        let busy_credits = HashMap::from([("other".to_owned(), Sticky { key: "liopark12".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_credits, &[], &[], 5.0, now), Some(0));
+        // 5시간 과열인 구독 계정이어도 대화 수가 우선이다(번갈아 받는다).
+        let hot = [candidate("justice", vec![bucket("5h", None, 90.0, 3_600_000, now), bucket("7d", None, 82.0, 5 * DAY, now)]), credits(true)];
+        assert_eq!(choose(&hot, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
+        // 크레딧 계정에 붙은 대화는 쉬었다 와도 그 계정에 남는다(여유량 이동 대상이 아니다).
+        let idle = HashMap::from([("s".to_owned(), Sticky { key: "liopark12".into(), model: model.into(), cwd: None, last_used: now - STICKY_MOVE_IDLE_MS, requests: 4 })]);
+        assert_eq!(choose(&on, "openai-codex", model, Some("s"), true, &idle, &[], &[], 5.0, now), Some(1));
+        // 크레딧 관측이 낡았거나(paid_cover 실패) 크레딧 계정이 차단됐으면 병행하지 않는다.
+        let mut old = bucket("7d", None, 100.0, DAY, now - 2 * fresh);
+        old.observed_at = now - 2 * fresh;
+        let stale = [justice.clone(), Candidate { paid_fallback: Some(fresh), parallel: true, ..candidate("liopark12", vec![old]) }];
+        assert_eq!(choose(&stale, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
+        let blocks = [Block { key: "liopark12".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_justice, &blocks, &[], 5.0, now), Some(0));
+        // 구독 후보가 하나도 없으면 병행과 무관하게 기존 순서(크레딧 → API)다.
+        let key = |parallel: bool| Candidate { parallel, ..api_key_candidate("openai|openai-apikey:aaaaaaaaaaaa", Some(fresh)) };
+        let priced = "gpt-6.2-astra";
+        assert_eq!(choose(&[key(true), credits(true)], "openai-codex", priced, None, true, &none, &[], &[], 5.0, now), Some(1));
+        // API 병행: 구독·크레딧·API 셋이 같은 대화 수면 구독 → 크레딧 → API, 나머지가 바쁘면 API도 받는다.
+        let all = [key(true), credits(true), justice.clone()];
+        assert_eq!(choose(&all, "openai-codex", priced, None, true, &none, &[], &[], 5.0, now), Some(2));
+        let mut both_busy = busy_justice.clone();
+        both_busy.insert("third".to_owned(), Sticky { key: "liopark12".into(), model: priced.into(), cwd: None, last_used: now, requests: 1 });
+        assert_eq!(choose(&all, "openai-codex", priced, None, true, &both_busy, &[], &[], 5.0, now), Some(0));
+        // API 병행이 꺼진 키는 구독이 있으면 받지 않고, 단가를 모르는 모델에도 쓰지 않는다.
+        let no_api = [key(false), justice.clone()];
+        assert_eq!(choose(&no_api, "openai-codex", priced, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+        let unpriced = [key(true), justice.clone()];
+        assert_eq!(choose(&unpriced, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+    }
+
+    #[test]
+    fn parallel_switches_need_their_paid_opt_in() {
+        let ledger = scheduler::ApiLedger::default();
+        let both = aam_protocol::Policy { codex_credits_parallel: true, codex_api_parallel: true, ..Default::default() };
+        let paid = PaidPolicy::of(&both, ledger.clone());
+        assert!(!paid.credits_parallel && !paid.openai_api_parallel, "옵트인이 꺼져 있으면 병행도 꺼짐");
+        let opted = aam_protocol::Policy { use_credits_after_limit: true, use_openai_api_after_limit: true, ..both };
+        let paid = PaidPolicy::of(&opted, ledger);
+        assert!(paid.credits_parallel && paid.openai_api_parallel);
     }
 
     #[test]
