@@ -4583,13 +4583,11 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         return json!({"nativePort": 0, "accounts": [], "apiAccounts": []});
     };
     // Codex 크레딧은 허브 기기만 조회할 수 있다. 받는 기기가 크레딧 전환을 판단하도록 저장된 최신 관측을 함께 보낸다.
-    // 허브 계정의 크레딧·API 키를 쓸지는 허브 정책이 정한다(`billing`). 정책을 못 읽으면 `billing`을 빼 받는 기기가 자기 정책을 쓰게 한다.
-    let (stored, billing) = bridge
-        .service
-        .lock()
-        .and_then(|store| Ok((accounts(&store.connection)?, policy(&store.connection)?)))
-        .map(|(stored, policy)| (stored, Some(hub_billing_json(&policy))))
-        .unwrap_or_default();
+    // 허브 계정의 크레딧·API 키를 쓸지는 허브 정책이 정한다(`billing`). 정책을 못 읽으면 모두 꺼진 값을 보낸다(fail closed).
+    // `billing`을 빼면 받는 기기가 예전 허브로 보고 자기 정책을 쓰므로, 현행 허브는 항상 보낸다.
+    let stored = bridge.service.lock().and_then(|store| accounts(&store.connection)).unwrap_or_default();
+    let billing = bridge.service.lock().and_then(|store| policy(&store.connection)).ok();
+    let billing = hub_billing_json(billing.as_ref());
     let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .map(|(id, source)| {
             let mut row = json!({
@@ -4607,21 +4605,18 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         .map(|api| json!({"id": api.id, "provider": api.provider.id(), "accountKey": account_key(&api.identity)}))
         .collect();
     api_accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    let mut listing = json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts});
-    if let Some(billing) = billing {
-        listing["billing"] = billing;
-    }
-    listing
+    json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts, "billing": billing})
 }
 
-/// 허브 정책 중 받는 기기가 허브 계정에 적용할 추가 과금 옵트인(`bridge_hub::parse_hub_billing`이 읽는다).
-fn hub_billing_json(policy: &aam_protocol::Policy) -> Value {
+/// 허브 정책 중 받는 기기가 허브 계정에 적용할 추가 과금 옵트인(`bridge_hub::parse_hub_billing`이 읽는다). 정책을 못 읽었으면(`None`) 모두 꺼짐.
+fn hub_billing_json(policy: Option<&aam_protocol::Policy>) -> Value {
+    let on = |flag: fn(&aam_protocol::Policy) -> bool| policy.is_some_and(flag);
     json!({
-        "useCreditsAfterLimit": policy.use_credits_after_limit,
-        "codexCreditsParallel": policy.codex_credits_parallel,
-        "useApiCreditAfterLimit": policy.use_api_credit_after_limit,
-        "useOpenaiApiAfterLimit": policy.use_openai_api_after_limit,
-        "codexApiParallel": policy.codex_api_parallel,
+        "useCreditsAfterLimit": on(|policy| policy.use_credits_after_limit),
+        "codexCreditsParallel": on(|policy| policy.codex_credits_parallel),
+        "useApiCreditAfterLimit": on(|policy| policy.use_api_credit_after_limit),
+        "useOpenaiApiAfterLimit": on(|policy| policy.use_openai_api_after_limit),
+        "codexApiParallel": on(|policy| policy.codex_api_parallel),
     })
 }
 
@@ -6291,14 +6286,22 @@ mod tests {
         };
         let off = aam_protocol::Policy::default();
         let device_on = aam_protocol::Policy { use_credits_after_limit: true, codex_credits_parallel: true, ..off.clone() };
+        let device_on_again = device_on.clone();
         assert_eq!(view(off.clone()), [(false, false)], "예전 허브: 이 기기 정책(꺼짐)");
         assert_eq!(view(device_on.clone()), [(true, true)], "예전 허브: 이 기기 정책(켜짐)");
         h.bridge.state().hub_billing = hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": true, "codexCreditsParallel": true, "useApiCreditAfterLimit": false, "useOpenaiApiAfterLimit": false, "codexApiParallel": false}}));
         assert_eq!(view(off.clone()), [(true, true)], "허브가 켜면 이 기기에서 꺼 둬도 열린다");
         h.bridge.state().hub_billing = hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": false, "codexCreditsParallel": true, "useApiCreditAfterLimit": false, "useOpenaiApiAfterLimit": false, "codexApiParallel": false}}));
         assert_eq!(view(device_on), [(false, false)], "허브가 끄면 이 기기에서 켜도 닫힌다(병행만 켜져 있어도 옵트인이 없으면 닫힘)");
-        assert_eq!(hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": true}})), None, "값이 빠지면 예전 허브로 본다");
-        assert_eq!(hub::parse_hub_billing(&json!({})), None);
+        assert_eq!(hub::parse_hub_billing(&json!({})), None, "키가 없으면 예전 허브: 이 기기 정책");
+        // 현행 허브의 읽기·전달 실패(키는 있는데 값이 빠지거나 형식이 틀림)는 이 기기 정책으로 대체하지 않고 닫는다.
+        for broken in [json!({"billing": {"useCreditsAfterLimit": true}}), json!({"billing": null}), json!({"billing": "on"})] {
+            assert_eq!(hub::parse_hub_billing(&broken), Some(HubBilling::default()), "{broken}");
+            h.bridge.state().hub_billing = hub::parse_hub_billing(&broken);
+            assert_eq!(view(device_on_again.clone()), [(false, false)], "이 기기에서 켜 둬도 닫힘: {broken}");
+        }
+        // 허브가 자기 정책을 못 읽으면 모두 꺼진 값을 보낸다(키를 빼지 않는다).
+        assert_eq!(hub::parse_hub_billing(&json!({"billing": hub_billing_json(None)})), Some(HubBilling::default()));
     }
 
     /// 기기에는 허브 계정의 계정 행(사용량 관측)이 없다. 그래도 꺼진 계정이나 소진된 계정으로 보지 않고 고른다.

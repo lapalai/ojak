@@ -134,20 +134,24 @@ pub(super) struct HubBilling {
     pub openai_api_parallel: bool,
 }
 
-/// 허브 응답의 `billing`. 다섯 값이 모두 불리언일 때만 읽는다(하나라도 없으면 예전 허브로 보고 `None`).
+/// 허브 응답의 `billing`. 키가 없을 때만 예전 허브로 보고 `None`(받는 기기 정책)이다.
+/// 키는 있는데 형식이 틀렸거나 값이 빠졌으면 현행 허브의 읽기·전달 실패로 보고 모두 꺼짐(fail closed)이다.
 pub(super) fn parse_hub_billing(body: &Value) -> Option<HubBilling> {
     let billing = body.get("billing")?;
     let flag = |name: &str| billing.get(name).and_then(Value::as_bool);
-    let credits = flag("useCreditsAfterLimit")?;
-    let api = flag("useApiCreditAfterLimit")?;
-    let openai_api = flag("useOpenaiApiAfterLimit")?;
-    Some(HubBilling {
-        credits,
-        credits_parallel: flag("codexCreditsParallel")? && credits,
-        api,
-        openai_api,
-        openai_api_parallel: flag("codexApiParallel")? && openai_api,
-    })
+    let parsed = (|| {
+        let credits = flag("useCreditsAfterLimit")?;
+        let api = flag("useApiCreditAfterLimit")?;
+        let openai_api = flag("useOpenaiApiAfterLimit")?;
+        Some(HubBilling {
+            credits,
+            credits_parallel: flag("codexCreditsParallel")? && credits,
+            api,
+            openai_api,
+            openai_api_parallel: flag("codexApiParallel")? && openai_api,
+        })
+    })();
+    Some(parsed.unwrap_or_default())
 }
 
 /// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록, 허브의 추가 과금 정책. 구독 목록 해석은 나머지 모양과 무관하다.
