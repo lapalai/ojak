@@ -92,6 +92,9 @@ pub struct Listing {
     /// 중계할 수 있는 API 키 계정. 예전 서비스는 주지 않아 빈 목록이다.
     #[serde(default)]
     pub api_accounts: Vec<ApiAccount>,
+    /// 이 허브 기기의 추가 과금 옵트인(크레딧·API 키). 받는 기기는 허브 계정에 자기 정책 대신 이 값을 쓴다. 예전 서비스는 주지 않는다.
+    #[serde(default)]
+    pub billing: Option<Value>,
 }
 
 /// 허브가 의존하는 로컬 서비스. 시험에서는 고정 값으로 바꿔 끼워요.
@@ -395,7 +398,13 @@ impl Hub {
                 return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요.");
             }
             return match self.listing() {
-                Ok(listing) => respond(&mut stream, 200, &json!({"accounts": listing.accounts, "apiAccounts": listing.api_accounts})),
+                Ok(listing) => {
+                    let mut body = json!({"accounts": listing.accounts, "apiAccounts": listing.api_accounts});
+                    if let Some(billing) = listing.billing {
+                        body["billing"] = billing;
+                    }
+                    respond(&mut stream, 200, &body)
+                }
                 Err((status, code, message)) => respond_error(&mut stream, status, code, &message),
             };
         }
@@ -915,7 +924,7 @@ mod tests {
 
     #[test]
     fn healthz_needs_no_auth_and_other_routes_do() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let reply = get(fixture.addr, "/hub/v1/healthz", None);
         assert_eq!(reply.status, 200);
         assert_eq!(reply.json(), json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
@@ -930,7 +939,7 @@ mod tests {
     #[test]
     fn pairing_flow_accounts_and_revoke() {
         let accounts = vec![account("acct-1"), account("acct-2")];
-        let fixture = start(Ok(Listing { native_port: 4999, accounts: accounts.clone(), api_accounts: vec![] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: 4999, accounts: accounts.clone(), api_accounts: vec![], billing: None }), Some("N"));
         let (id, key) = pair_device(&fixture);
         assert_eq!(id.len(), 8);
         let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
@@ -968,7 +977,7 @@ mod tests {
 
     #[test]
     fn accounts_response_lists_api_accounts_separately_without_key_material() {
-        let listing = Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let listing = Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")], billing: None };
         let fixture = start(Ok(listing), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = get(fixture.addr, "/hub/v1/accounts", Some(&key));
@@ -982,7 +991,7 @@ mod tests {
 
     #[test]
     fn pair_code_is_single_use_and_bad_name_does_not_burn_it() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         assert_eq!(post_pair(fixture.addr, &code, "a\nb").status, 400);
         assert_eq!(post_pair(fixture.addr, &code.to_ascii_lowercase(), "맥북").status, 200);
@@ -993,7 +1002,7 @@ mod tests {
 
     #[test]
     fn pair_lockout_after_five_failures() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         for _ in 0..5 {
             let reply = post_pair(fixture.addr, "AAAAA-AAAAA", "기기");
@@ -1063,7 +1072,7 @@ mod tests {
             let body = r#"{"generation":7}"#;
             let _ = write!(stream, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nETag: \"7\"\r\nContent-Length: {}\r\nConnection: close\r\nKeep-Alive: x\r\n\r\n{body}", body.len());
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("NATIVE-SECRET"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), Some("NATIVE-SECRET"));
         let (_, key) = pair_device(&fixture);
         let body = r#"{"credentialId":"c1"}"#;
         let reply = send(
@@ -1104,7 +1113,7 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             let _ = stream.write_all(b"second");
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = get(fixture.addr, "/hub/v1/native/acct-1/v1/snapshot?wait=25000", Some(&key));
         assert_eq!(reply.status, 409);
@@ -1117,7 +1126,7 @@ mod tests {
         let up = upstream(|stream| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         for path in ["/hub/v1/native/acct-2/v1/snapshot", "/hub/v1/native/acct-1x/v1/snapshot"] {
             let reply = get(fixture.addr, path, Some(&key));
@@ -1134,7 +1143,7 @@ mod tests {
     #[test]
     fn proxy_without_listener_or_service_is_503() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = get(fixture.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key));
         assert_eq!(reply.status, 503);
@@ -1148,12 +1157,12 @@ mod tests {
         assert!(reply.json()["error"]["message"].as_str().unwrap().contains("업데이트"));
         assert!(!String::from_utf8_lossy(&reply.body).contains("내부 메시지"));
 
-        let off = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let off = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let (_, key) = pair_device(&off);
         assert_eq!(get(off.addr, "/hub/v1/accounts", Some(&key)).json(), json!({"accounts": [], "apiAccounts": []}));
         assert_eq!(get(off.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key)).status, 404);
 
-        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![] }), None);
+        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), None);
         let (_, key) = pair_device(&no_token);
         assert_eq!(get(no_token.addr, "/hub/v1/native/acct-1/v1/snapshot", Some(&key)).status, 503);
     }
@@ -1184,7 +1193,7 @@ mod tests {
         let up = upstream(|stream| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")], billing: None };
         let fixture = start(Ok(listing), Some("N"));
         let (_, key) = pair_device(&fixture);
         for path in ["/hub/v1/native/api-1/v1/snapshot", "/hub/v1/native/api-1/v1/credential/1/refresh"] {
@@ -1200,7 +1209,7 @@ mod tests {
         let up = upstream(|stream| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] };
+        let listing = Listing { native_port: up.port, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")], billing: None };
         let fixture = start(Ok(listing), Some("N"));
         let (_, key) = pair_device(&fixture);
         // 구독 계정 ID와 모르는 ID는 404, 어느 쪽도 서비스에 닿지 않는다. 거절은 "보내지 않았다"를 알려 준다.
@@ -1234,7 +1243,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
             let _ = stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n");
         });
-        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("NATIVE-SECRET"));
+        let fixture = start(Ok(Listing { native_port: up.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")], billing: None }), Some("NATIVE-SECRET"));
         let (_, key) = pair_device(&fixture);
         let body = vec![b'a'; 3 * 1024 * 1024];
         let mut raw = format!(
@@ -1274,17 +1283,17 @@ mod tests {
     #[test]
     fn api_route_tells_not_sent_from_unknown() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
         assert_eq!((reply.status, reply.json()["error"]["code"].as_str(), reply.json()["error"]["submitted"].as_bool()), (503, Some("HUB_SERVICE_UNAVAILABLE"), Some(false)));
         assert_eq!(reply.header(MARKER_HEADER), Some("1"));
-        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), None);
+        let no_token = start(Ok(Listing { native_port: closed, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")], billing: None }), None);
         let (_, key) = pair_device(&no_token);
         assert_eq!(post_api(no_token.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}").json()["error"]["submitted"], false);
 
         let hangup = upstream(|_| {});
-        let fixture = start(Ok(Listing { native_port: hangup.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: hangup.port, accounts: vec![], api_accounts: vec![api_account("api-1", "anthropic")], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         let reply = post_api(fixture.addr, &key, "/hub/v1/api/api-1/v1/messages", b"{}");
         assert_eq!((reply.status, reply.json()["error"]["code"].as_str(), reply.json()["error"]["submitted"].as_bool()), (502, Some("HUB_UPSTREAM_UNKNOWN"), Some(true)));
@@ -1295,7 +1304,7 @@ mod tests {
     /// api 경로의 동시 연결은 따로 센다: 가득 차면 `HUB_BUSY`(submitted:false)이고, 다른 경로는 굶지 않는다.
     #[test]
     fn api_route_has_its_own_connection_cap_and_does_not_starve_other_routes() {
-        let fixture = start(Ok(Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: 4999, accounts: vec![account("acct-1")], api_accounts: vec![api_account("api-1", "anthropic")], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         // 본문을 다 보내지 않는 연결 32개가 자리를 쥔다(자리는 목록 확인 앞에서 잡는다).
         let mut holders = Vec::new();
@@ -1318,7 +1327,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_and_chunked_requests() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let huge = "a".repeat(HEAD_LIMIT + 10);
         assert_eq!(send(fixture.addr, &format!("GET /hub/v1/healthz HTTP/1.1\r\nX-Pad: {huge}\r\n\r\n")).status, 431);
         assert_eq!(send(fixture.addr, &format!("POST /hub/v1/pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n", BODY_LIMIT + 1)).status, 413);
@@ -1332,7 +1341,7 @@ mod tests {
     #[test]
     fn requests_that_did_not_pass_cloudflare_access_are_refused() {
         let home = TempHome::new();
-        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), token: None }), true));
+        let hub = Arc::new(Hub::new(Store::new(&home.0), Box::new(Fixed { listing: Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), token: None }), true));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = Arc::clone(&hub);
@@ -1360,7 +1369,7 @@ mod tests {
     /// cloudflared 뒤에서는 모든 연결이 같은 기기에서 와요. 틀린 코드 잠금은 Cloudflare가 적어 준 주소별로 걸려요.
     #[test]
     fn pair_lockout_follows_the_address_cloudflare_reports() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let code = fixture.hub.store.create_code(now_ms()).unwrap();
         let pair = |ip: &str, code: &str| {
             let body = json!({"code": code, "name": "기기"}).to_string();
@@ -1390,7 +1399,7 @@ mod tests {
 
     #[test]
     fn claim_flow_request_wait_approve_collect_once() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), None);
         let (_, approver_key) = pair_device(&fixture);
         let created = claim_post(fixture.claim_addr, "  새 맥북 ", Some("203.0.113.7"));
         assert_eq!(created.status, 201, "{}", String::from_utf8_lossy(&created.body));
@@ -1470,7 +1479,7 @@ mod tests {
 
     #[test]
     fn claim_lookup_hides_why_it_failed_and_cancel_works() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let body = claim_post(fixture.claim_addr, "기기", None).json();
         let (id, secret) = (body["claimId"].as_str().unwrap().to_string(), body["secret"].as_str().unwrap().to_string());
         let not_found = |reply: Reply| {
@@ -1493,7 +1502,7 @@ mod tests {
 
     #[test]
     fn expired_claim_is_gone_and_cannot_be_approved() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let past = now_ms() - crate::state::CODE_TTL_MS - 1_000;
         let old = fixture.hub.store.create_claim("옛 기기", "203.0.113.1", past).unwrap();
         assert_eq!(claim_call(fixture.claim_addr, "GET", &old.id, Some(&old.secret)).status, 404);
@@ -1506,7 +1515,7 @@ mod tests {
 
     #[test]
     fn claim_creation_is_limited_per_address_and_overall() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         for _ in 0..3 {
             assert_eq!(claim_post(fixture.claim_addr, "기기", Some("203.0.113.9")).status, 201);
         }
@@ -1526,7 +1535,7 @@ mod tests {
 
     #[test]
     fn claim_codes_do_not_collide_while_pending() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let mut codes = std::collections::HashSet::new();
         for index in 0..20 {
             let claim = fixture.hub.store.create_claim("기기", &format!("10.0.0.{}", index / 3), now_ms()).unwrap();
@@ -1536,7 +1545,7 @@ mod tests {
 
     #[test]
     fn wrong_approval_codes_lock_the_approving_device_after_five() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let (_, first) = pair_device(&fixture);
         let (_, second) = pair_device(&fixture);
         let claim = claim_post(fixture.claim_addr, "기기", None).json();
@@ -1556,7 +1565,7 @@ mod tests {
 
     #[test]
     fn host_approver_is_locked_separately_from_devices() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![] }), None);
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let claim = fixture.hub.store.create_claim("기기", "10.0.0.1", now_ms()).unwrap();
         for _ in 0..5 {
             assert_eq!(fixture.hub.store.approve_claim(HOST_APPROVER, "999999", now_ms()).unwrap_err().code, "HUB_CLAIM_NOT_FOUND");
@@ -1568,7 +1577,7 @@ mod tests {
 
     #[test]
     fn claim_listener_only_serves_the_three_public_routes() {
-        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![] }), Some("N"));
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![account("acct-1")], api_accounts: vec![], billing: None }), Some("N"));
         let (_, key) = pair_device(&fixture);
         for (method, path) in [
             ("GET", "/hub/v1/accounts"),

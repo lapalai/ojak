@@ -16,7 +16,7 @@ mod hub;
 mod failover;
 
 use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
-use hub::{hub_accounts, read_hub_client, HubAccount, HubApiAccount, HubClient, HubFailure};
+use hub::{hub_accounts, read_hub_client, HubAccount, HubApiAccount, HubBilling, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
 use serde::{Deserialize, Serialize};
@@ -1097,6 +1097,9 @@ struct State {
     /// 허브가 마지막으로 알려 준 API 키 계정과 그때의 연결. 이 기기에는 gateway도 키도 없고, 요청마다 후보로만 올린다(`candidates`).
     /// 허브에 잠깐 닿지 못해도 유지하고, 허브가 이 기기를 거절하거나 허브를 떠나면 비운다.
     hub_api: Option<(HubClient, Vec<HubApiAccount>)>,
+    /// 허브가 마지막으로 알려 준 추가 과금 정책. 있으면 허브 계정(허브 Codex 계정의 크레딧, 허브 API 키)은 이 기기 정책 대신 이 값을 따른다.
+    /// `hub_api`와 함께 채우고 비운다. 예전 허브라 값이 없으면 `None`이고 이 기기 정책을 쓴다.
+    hub_billing: Option<HubBilling>,
     /// 방금 보내지 못했거나 허브가 거절한 허브 API 키 후보를 잠깐 뺀다(gateway가 없어 `Gateway::unhealthy_until`을 쓸 수 없다).
     hub_api_unhealthy: BTreeMap<String, i64>,
     /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
@@ -1414,6 +1417,7 @@ impl Bridge {
                 let mut state = self.state();
                 state.hub_known = None;
                 state.hub_api = None;
+                state.hub_billing = None;
                 state.hub_probe = None;
             }
             // 허브를 떠났다: 이 기기 로그인을 더 쉬게 둘 이유가 없다.
@@ -1422,11 +1426,12 @@ impl Bridge {
         };
         let known = self.state().hub_known.clone().filter(|(seen, _)| seen == &client).map(|(_, accounts)| accounts);
         let (accounts, outcome) = match hub_accounts(&client) {
-            Ok((accounts, api_accounts)) => {
+            Ok((accounts, api_accounts, billing)) => {
                 {
                     let mut state = self.state();
                     state.hub_known = Some((client.clone(), accounts.clone()));
                     state.hub_api = Some((client.clone(), api_accounts));
+                    state.hub_billing = billing;
                 }
                 // 허브가 직접 알려 준 목록만 "허브가 맡는 계정"으로 기억한다. 허브에서 빠진 계정은 여기서 빠져 이 기기 로그인이 돌아온다.
                 self.store_hub_covered(&accounts.iter().filter(|account| supported_hub_provider(&account.provider)).map(|account| (account.provider.clone(), account.identity.clone())).collect());
@@ -1437,6 +1442,7 @@ impl Bridge {
                     let mut state = self.state();
                     state.hub_known = None;
                     state.hub_api = None;
+                    state.hub_billing = None;
                 }
                 // 허브가 이 기기를 지웠다. 장애가 아니므로 이 기기 로그인으로 돌아간다.
                 self.store_hub_covered(&BTreeSet::new());
@@ -2483,6 +2489,8 @@ impl Bridge {
         let missing_subscription = provider == "anthropic" && missing_claude_gateway(accounts, &state.gateways);
         let state = &mut *state;
         let hub_known = state.hub_known.as_ref().map(|(_, accounts)| accounts);
+        // 허브 계정의 추가 과금(크레딧·API 키)은 그 계정을 가진 허브의 정책을 따른다. 예전 허브면 이 기기 정책을 쓴다.
+        let hub_billing = state.hub_billing;
         let mut found: Vec<(Candidate, u16)> = state
             .gateways
             .iter_mut()
@@ -2508,17 +2516,21 @@ impl Bridge {
                     Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel }
                 } else {
                     let (buckets, enabled, pinned, paid_fallback) = account_view(gateway, accounts, pin, paid, now);
-                    let paid_fallback = paid_fallback.or_else(|| hub_credit_fallback(gateway, hub_known.map(Vec::as_slice), paid, now));
+                    // 허브 Codex 계정의 크레딧은 허브 정책만 본다(이 기기의 같은 계정 관측·정책으로 열거나 닫지 않는다).
+                    let hub_codex = hub_billing.filter(|_| gateway.hub.is_some() && gateway.provider == "openai-codex");
+                    let (credits, credits_parallel) = hub_codex.map_or((paid.credits, paid.credits_parallel), |billing| (billing.credits, billing.credits_parallel));
+                    let hub_fallback = || hub_credit_fallback(gateway, hub_known.map(Vec::as_slice), credits, paid, now);
+                    let paid_fallback = if hub_codex.is_some() { hub_fallback() } else { paid_fallback.or_else(hub_fallback) };
                     // 이 계정 플랜이 요청 모델을 내주지 않으면 이 요청에서는 배정하지 않는다(배정 제외와 같게 다룬다).
                     let serves = gateway.models.as_ref().is_none_or(|models| models.contains(model));
                     // Codex 크레딧만 병행 대상이다(Claude 추가 사용량은 아니다).
-                    let parallel = paid.credits_parallel && gateway.provider == "openai-codex" && paid_fallback.is_some();
+                    let parallel = credits_parallel && gateway.provider == "openai-codex" && paid_fallback.is_some();
                     Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel }
                 };
                 (candidate, gateway.port)
             })
             .collect();
-        // 허브가 내주는 API 키: gateway 프로세스 없이 후보로만 올린다(포트 0). 이 기기의 정책이 그 공급자의 API 사용을 허용할 때만 열린다.
+        // 허브가 내주는 API 키: gateway 프로세스 없이 후보로만 올린다(포트 0). 허브 정책(예전 허브면 이 기기 정책)이 그 공급자의 API 사용을 허용할 때만 열린다.
         // 기기 자신의 키가 있으면 `api_credit_pool`이 그것을 먼저 고른다. 허브의 월 상한·차단·잔액은 허브가 따로 판정한다.
         let hub_rows = match (&state.hub_api, &state.hub_probe) {
             (Some((seen, rows)), Some(probe)) if probe.url == seen.url && probe.device_id == seen.device_id => Some((rows.clone(), probe.state == "ok")),
@@ -2531,13 +2543,14 @@ impl Bridge {
                     continue;
                 }
                 let key = hub_api_key(row);
+                let (api_on, openai_on, openai_parallel) = hub_billing.map_or((paid.api, paid.openai_api, paid.openai_api_parallel), |billing| (billing.api, billing.openai_api, billing.openai_api_parallel));
                 let enabled = match api {
-                    ApiProvider::Anthropic => paid.api && !missing_subscription,
-                    ApiProvider::OpenAi => paid.openai_api,
+                    ApiProvider::Anthropic => api_on && !missing_subscription,
+                    ApiProvider::OpenAi => openai_on,
                 };
                 let healthy = reached && state.hub_api_unhealthy.get(&key).is_none_or(|until| *until <= now);
                 found.push((
-                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && paid.openai_api_parallel },
+                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && openai_parallel },
                     0,
                 ));
             }
@@ -3237,14 +3250,14 @@ fn parse_identity(identity: &str) -> (String, String) {
 }
 
 /// 허브 계정은 이 기기 DB에 없으므로 Codex 크레딧 전환을 허브가 보낸 관측(`hub.accounts`의 `credits`)으로 판단한다.
-/// 이 기기의 크레딧 옵트인이 꺼져 있거나 관측이 없거나 오래됐으면 `None`이다.
-fn hub_credit_fallback(gateway: &Gateway, hub_known: Option<&[HubAccount]>, paid: &PaidPolicy, now: i64) -> Option<i64> {
-    if !paid.credits || gateway.provider != "openai-codex" {
+/// `enabled`는 그 계정에 적용할 크레딧 옵트인(허브 정책, 예전 허브면 이 기기 정책)이다. 꺼져 있거나 관측이 없거나 오래됐으면 `None`이다.
+fn hub_credit_fallback(gateway: &Gateway, hub_known: Option<&[HubAccount]>, enabled: bool, paid: &PaidPolicy, now: i64) -> Option<i64> {
+    if !enabled || gateway.provider != "openai-codex" {
         return None;
     }
     let binding = gateway.hub.as_ref()?;
     let credits = hub_known?.iter().find(|account| account.id == binding.account)?.credits.as_ref()?;
-    credits.usable(now, paid.stale_seconds).then_some(paid.fresh_ms).flatten()
+    credits.usable(now, paid.stale_seconds).then_some(paid.api_fresh_ms)
 }
 
 /// AAM이 관측한 같은 계정의 사용량 버킷과 배정 포함 여부.
@@ -4570,7 +4583,13 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         return json!({"nativePort": 0, "accounts": [], "apiAccounts": []});
     };
     // Codex 크레딧은 허브 기기만 조회할 수 있다. 받는 기기가 크레딧 전환을 판단하도록 저장된 최신 관측을 함께 보낸다.
-    let stored = bridge.service.lock().and_then(|store| accounts(&store.connection)).unwrap_or_default();
+    // 허브 계정의 크레딧·API 키를 쓸지는 허브 정책이 정한다(`billing`). 정책을 못 읽으면 `billing`을 빼 받는 기기가 자기 정책을 쓰게 한다.
+    let (stored, billing) = bridge
+        .service
+        .lock()
+        .and_then(|store| Ok((accounts(&store.connection)?, policy(&store.connection)?)))
+        .map(|(stored, policy)| (stored, Some(hub_billing_json(&policy))))
+        .unwrap_or_default();
     let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .map(|(id, source)| {
             let mut row = json!({
@@ -4588,7 +4607,22 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
         .map(|api| json!({"id": api.id, "provider": api.provider.id(), "accountKey": account_key(&api.identity)}))
         .collect();
     api_accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts})
+    let mut listing = json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts});
+    if let Some(billing) = billing {
+        listing["billing"] = billing;
+    }
+    listing
+}
+
+/// 허브 정책 중 받는 기기가 허브 계정에 적용할 추가 과금 옵트인(`bridge_hub::parse_hub_billing`이 읽는다).
+fn hub_billing_json(policy: &aam_protocol::Policy) -> Value {
+    json!({
+        "useCreditsAfterLimit": policy.use_credits_after_limit,
+        "codexCreditsParallel": policy.codex_credits_parallel,
+        "useApiCreditAfterLimit": policy.use_api_credit_after_limit,
+        "useOpenaiApiAfterLimit": policy.use_openai_api_after_limit,
+        "codexApiParallel": policy.codex_api_parallel,
+    })
 }
 
 fn supported_hub_provider(provider: &str) -> bool {
@@ -6222,24 +6256,49 @@ mod tests {
         assert!(gateways.is_empty());
     }
 
-    /// 허브 Codex 계정은 허브가 보낸 신선한 크레딧 관측과 이 기기의 옵트인이 함께 있을 때만 크레딧으로 넘어간다.
+    /// 허브 Codex 계정은 허브가 보낸 신선한 크레딧 관측과 그 계정에 적용할 옵트인이 함께 있을 때만 크레딧으로 넘어간다.
     #[test]
-    fn hub_codex_account_falls_back_to_credits_only_on_a_fresh_hub_observation_and_local_opt_in() {
+    fn hub_codex_account_falls_back_to_credits_only_on_a_fresh_hub_observation_and_opt_in() {
         let now = 10_000_000;
         let gateway = Gateway { provider: "openai-codex".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
         let credits = |observed_at: i64, available: bool| aam_protocol::CreditsState { available, unlimited: false, balance: Some("10".into()), ordinary_usage_allowed: Some(false), observed_at };
         let hub = |credits: Option<aam_protocol::CreditsState>| vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits }];
-        let on = PaidPolicy { credits: true, fresh_ms: Some(900_000), stale_seconds: 900, ..PaidPolicy::default() };
-        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), &on, now), Some(900_000));
-        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), &PaidPolicy { credits: false, ..on.clone() }, now), None, "이 기기 옵트인이 꺼짐");
-        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 901_000, true)))), &on, now), None, "오래된 관측");
-        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, false)))), &on, now), None, "크레딧 없음");
-        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(None)), &on, now), None, "예전 허브");
+        let paid = PaidPolicy { api_fresh_ms: 900_000, stale_seconds: 900, ..PaidPolicy::default() };
+        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), true, &paid, now), Some(900_000));
+        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), false, &paid, now), None, "옵트인이 꺼짐");
+        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 901_000, true)))), true, &paid, now), None, "오래된 관측");
+        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, false)))), true, &paid, now), None, "크레딧 없음");
+        assert_eq!(hub_credit_fallback(&gateway, Some(&hub(None)), true, &paid, now), None, "예전 허브");
         let local = Gateway { provider: "openai-codex".into(), hub: None, ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
-        assert_eq!(hub_credit_fallback(&local, Some(&hub(Some(credits(now, true)))), &on, now), None, "허브 계정이 아님");
+        assert_eq!(hub_credit_fallback(&local, Some(&hub(Some(credits(now, true)))), true, &paid, now), None, "허브 계정이 아님");
         let body = json!({"accounts": [{"id": "acc-9", "provider": "openai-codex", "identityKey": "account:x", "credits": credits(now, true)}, {"id": "acc-8", "provider": "openai-codex", "identityKey": "account:y", "credits": "bad"}]});
         let parsed = hub::parse_hub_accounts(&body).unwrap();
         assert_eq!((parsed[0].credits.as_ref().map(|c| c.observed_at), parsed[1].credits.is_none()), (Some(now), true), "형식이 틀린 크레딧은 목록을 깨지 않고 무시");
+    }
+
+    /// 허브 Codex 계정의 크레딧·병행은 허브가 보낸 정책을 따른다. 이 기기 정책으로는 열거나 닫지 못하고, 예전 허브(정책 없음)일 때만 이 기기 정책을 쓴다.
+    #[test]
+    fn hub_codex_credits_follow_the_hub_policy_over_the_device_policy() {
+        let h = harness(Duration::from_secs(5));
+        let now = now_ms();
+        let gateway = Gateway { provider: "openai-codex".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
+        let credits = aam_protocol::CreditsState { available: true, unlimited: false, balance: Some("10".into()), ordinary_usage_allowed: Some(false), observed_at: now - 1000 };
+        h.bridge.state().hub_known = Some((hub_client("https://hub.example.com"), vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits: Some(credits) }]));
+        h.bridge.state().gateways.push(gateway);
+        let view = |policy: aam_protocol::Policy| -> Vec<(bool, bool)> {
+            let paid = PaidPolicy::of(&policy, scheduler::ApiLedger::default());
+            h.bridge.candidates("openai-codex", "gpt-6.3-astra", &[], &BTreeMap::new(), &paid, now).into_iter().map(|(candidate, _)| (candidate.paid_fallback.is_some(), candidate.parallel)).collect()
+        };
+        let off = aam_protocol::Policy::default();
+        let device_on = aam_protocol::Policy { use_credits_after_limit: true, codex_credits_parallel: true, ..off.clone() };
+        assert_eq!(view(off.clone()), [(false, false)], "예전 허브: 이 기기 정책(꺼짐)");
+        assert_eq!(view(device_on.clone()), [(true, true)], "예전 허브: 이 기기 정책(켜짐)");
+        h.bridge.state().hub_billing = hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": true, "codexCreditsParallel": true, "useApiCreditAfterLimit": false, "useOpenaiApiAfterLimit": false, "codexApiParallel": false}}));
+        assert_eq!(view(off.clone()), [(true, true)], "허브가 켜면 이 기기에서 꺼 둬도 열린다");
+        h.bridge.state().hub_billing = hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": false, "codexCreditsParallel": true, "useApiCreditAfterLimit": false, "useOpenaiApiAfterLimit": false, "codexApiParallel": false}}));
+        assert_eq!(view(device_on), [(false, false)], "허브가 끄면 이 기기에서 켜도 닫힌다(병행만 켜져 있어도 옵트인이 없으면 닫힘)");
+        assert_eq!(hub::parse_hub_billing(&json!({"billing": {"useCreditsAfterLimit": true}})), None, "값이 빠지면 예전 허브로 본다");
+        assert_eq!(hub::parse_hub_billing(&json!({})), None);
     }
 
     /// 기기에는 허브 계정의 계정 행(사용량 관측)이 없다. 그래도 꺼진 계정이나 소진된 계정으로 보지 않고 고른다.
@@ -8600,8 +8659,14 @@ mod tests {
         assert_eq!(view("anthropic", claude_on.clone()), [("anthropic|hub-api:0123456789ab".to_owned(), true, true, 0, true)]);
         // 요청 공급자 매핑은 기존 API 분기와 같다: Claude 요청에는 Claude 키만, Codex 요청에는 OpenAI 키만. 각자의 옵트인을 따른다.
         assert_eq!(view("openai-codex", claude_on), [("openai|hub-api:abcdefabcdef".to_owned(), false, true, 0, true)]);
-        let openai_on = aam_protocol::Policy { use_openai_api_after_limit: true, ..off };
-        assert_eq!(view("openai-codex", openai_on), [("openai|hub-api:abcdefabcdef".to_owned(), true, true, 0, true)]);
+        let openai_on = aam_protocol::Policy { use_openai_api_after_limit: true, ..off.clone() };
+        assert_eq!(view("openai-codex", openai_on.clone()), [("openai|hub-api:abcdefabcdef".to_owned(), true, true, 0, true)]);
+        // 허브가 정책을 보내면 허브 키는 이 기기 정책 대신 허브 정책을 따른다.
+        h.bridge.state().hub_billing = Some(HubBilling { openai_api: true, ..HubBilling::default() });
+        assert_eq!(view("openai-codex", off.clone()), [("openai|hub-api:abcdefabcdef".to_owned(), true, true, 0, true)], "허브가 켜면 열림");
+        h.bridge.state().hub_billing = Some(HubBilling::default());
+        assert_eq!(view("openai-codex", openai_on), [("openai|hub-api:abcdefabcdef".to_owned(), false, true, 0, true)], "허브가 끄면 닫힘");
+        h.bridge.state().hub_billing = None;
         // 허브에 닿지 못하는 동안은 건강하지 않다. 받아 둔 목록은 그대로다.
         h.bridge.state().hub_probe = Some(HubProbe { url: client.url.clone(), device_id: client.device_id.clone(), state: "unreachable", checked_at: now, failing_since: Some(now) });
         assert!(!view("anthropic", aam_protocol::Policy { use_api_credit_after_limit: true, ..Default::default() })[0].2);

@@ -118,8 +118,40 @@ fn read_limited(response: Response) -> Option<Vec<u8>> {
     (body.len() as u64 <= BODY_LIMIT).then_some(body)
 }
 
-/// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록. 구독 목록 해석은 API 계정 목록의 모양과 무관하다.
-pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubApiAccount>), HubFailure> {
+/// 허브 기기의 Codex·API 추가 과금 정책. 허브 계정(구독 계정의 크레딧, 허브 API 키)을 쓸지는 그 계정을 가진 허브가 정하고,
+/// 받는 기기는 자기 정책 대신 이 값을 따른다. 예전 허브라 값이 없거나 형식이 틀리면 `None`이고 받는 기기의 정책을 쓴다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct HubBilling {
+    /// `useCreditsAfterLimit`: 한도를 다 쓴 허브 Codex 계정의 크레딧으로 넘어가도 되는지.
+    pub credits: bool,
+    /// `codexCreditsParallel` && `useCreditsAfterLimit`: 한도가 남은 구독과 함께 크레딧 계정에 새 대화를 나눠 줘도 되는지.
+    pub credits_parallel: bool,
+    /// `useApiCreditAfterLimit`: 허브 Anthropic API 키로 넘어가도 되는지.
+    pub api: bool,
+    /// `useOpenaiApiAfterLimit`: 허브 OpenAI API 키로 넘어가도 되는지.
+    pub openai_api: bool,
+    /// `codexApiParallel` && `useOpenaiApiAfterLimit`: 한도가 남은 구독과 함께 허브 OpenAI API 키에 새 대화를 나눠 줘도 되는지.
+    pub openai_api_parallel: bool,
+}
+
+/// 허브 응답의 `billing`. 다섯 값이 모두 불리언일 때만 읽는다(하나라도 없으면 예전 허브로 보고 `None`).
+pub(super) fn parse_hub_billing(body: &Value) -> Option<HubBilling> {
+    let billing = body.get("billing")?;
+    let flag = |name: &str| billing.get(name).and_then(Value::as_bool);
+    let credits = flag("useCreditsAfterLimit")?;
+    let api = flag("useApiCreditAfterLimit")?;
+    let openai_api = flag("useOpenaiApiAfterLimit")?;
+    Some(HubBilling {
+        credits,
+        credits_parallel: flag("codexCreditsParallel")? && credits,
+        api,
+        openai_api,
+        openai_api_parallel: flag("codexApiParallel")? && openai_api,
+    })
+}
+
+/// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록, 허브의 추가 과금 정책. 구독 목록 해석은 나머지 모양과 무관하다.
+pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubApiAccount>, Option<HubBilling>), HubFailure> {
     let response = hub_request(hub, Method::GET, "/hub/v1/accounts")
         .ok_or(HubFailure::Unreachable)?
         .timeout(Duration::from_secs(10))
@@ -136,7 +168,7 @@ pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubA
     let body = read_limited(response).ok_or(HubFailure::Unreachable)?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?;
     let accounts = parse_hub_accounts(&value).ok_or(HubFailure::Unreachable)?;
-    Ok((accounts, parse_hub_api_accounts(&value)))
+    Ok((accounts, parse_hub_api_accounts(&value), parse_hub_billing(&value)))
 }
 
 /// 허브에 요청 하나를 보내고 허브가 직접 만든 200 응답의 JSON을 돌려준다(`hub_accounts`와 같은 해석 규칙).
