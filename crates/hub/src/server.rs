@@ -15,6 +15,7 @@
 //! `/native/<API 키 계정>`은 키를 내주므로, API 계정 ID가 이 경로로 들어오면 서비스에 닿기 전에 404로 막아요.
 //! 허브가 요청을 서비스에 쓰기 전에 거절한 응답에는 모두 `"submitted": false`가 있어요(기기가 다른 키로 안전하게 넘어가는 근거).
 
+use crate::usage;
 use crate::state::{normalize_code, validate_name, Auth, Collected, Store};
 use aam_protocol::{hub::MARKER_HEADER, now_ms, ApiError};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ use std::{
 pub const MAX_CONNECTIONS: usize = 64;
 const HEAD_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
+/// 사용량 업로드(`usage`)는 행 4000개까지라 본문이 커질 수 있어요.
+const USAGE_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// 인터넷에 열린 승인 요청 listener의 본문 한도.
 const CLAIM_BODY_LIMIT: usize = 4 * 1024;
 /// 승인하는 쪽이 `aam-hub approve`(이 기기의 허브 CLI)일 때의 승인자 이름. 기기 ID는 8자리 hex라 겹치지 않아요.
@@ -393,6 +396,9 @@ impl Hub {
         if route == "approvals" {
             return self.approvals(&mut stream, &mut request, &device, deadline);
         }
+        if route == "usage" {
+            return self.usage(&mut stream, &mut request, &device, deadline);
+        }
         if route == "accounts" {
             if request.method != "GET" {
                 return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요.");
@@ -525,6 +531,25 @@ impl Hub {
                 }
             }
             _ => respond_error(stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET과 POST만 받아요."),
+        }
+    }
+
+    /// `POST usage`: 이 기기의 응답 단위 사용량 행을 저장해요. 본문 전체를 먼저 검증하고, 하나라도 어긋나면 아무것도 저장하지 않아요.
+    fn usage(&self, stream: &mut TcpStream, request: &mut Request, device: &str, deadline: Instant) {
+        if request.method != "POST" {
+            return respond_error(stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요.");
+        }
+        let body = match read_body(stream, request, deadline) {
+            Ok(body) => body,
+            Err(Refusal::Reply(status, code, message)) => return respond_error(stream, status, code, message),
+            Err(Refusal::Drop) => return,
+        };
+        let Some(upload) = usage::parse_upload(&body) else {
+            return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"v\":1,\"reset\":…,\"rows\":[…]} 형식이고 행은 4000개 이하여야 해요.");
+        };
+        match usage::store(self.store.home(), device, &upload, now_ms()) {
+            Ok(stored) => respond(stream, 200, &json!({"ok": true, "stored": stored})),
+            Err(failure) => respond_error(stream, 503, &failure.code, &failure.message),
         }
     }
 
@@ -719,7 +744,13 @@ impl Hub {
 }
 
 fn device_body_limit(path: &str) -> usize {
-    if path.starts_with("/hub/v1/api/") { API_BODY_LIMIT } else { BODY_LIMIT }
+    if path.starts_with("/hub/v1/api/") {
+        API_BODY_LIMIT
+    } else if path == "/hub/v1/usage" {
+        USAGE_BODY_LIMIT
+    } else {
+        BODY_LIMIT
+    }
 }
 
 /// `api/` 경로의 동시 연결 자리. 놓으면 돌려줘요.
@@ -934,6 +965,51 @@ mod tests {
         assert_eq!(get(fixture.addr, "/hub/v1/accounts", Some("not-a-key")).status, 401);
         assert_eq!(get(fixture.addr, "/hub/v1/native/acct/v1/snapshot", Some("bad")).status, 401);
         assert_eq!(get(fixture.addr, "/hub/v1/unknown", Some("bad")).status, 401);
+    }
+
+    fn post_usage(addr: SocketAddr, key: Option<&str>, body: &str) -> Reply {
+        let auth = key.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
+        send(addr, &format!("POST /hub/v1/usage HTTP/1.1\r\nHost: hub\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    }
+
+    #[test]
+    fn usage_upload_needs_a_device_key_stores_rows_and_rejects_bad_batches_whole() {
+        let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
+        let good = json!({"v": 1, "reset": true, "rows": [[1, 1000, 1, "claude-sonnet", 10, 20, 0, 0, 0.25, 0], [2, 2000, 0, "m", 1, 2, 3, 4, null, 0]]}).to_string();
+        let reply = post_usage(fixture.addr, None, &good);
+        assert_eq!(reply.status, 401);
+        assert_eq!(reply.json()["error"]["code"], "HUB_DEVICE_UNAUTHORIZED");
+        assert_eq!(post_usage(fixture.addr, Some("not-a-key"), &good).status, 401);
+        assert!(!fixture.home.0.join(usage::USAGE_FILE).exists(), "인증 실패는 저장소를 만들지 않아요");
+
+        let (id, key) = pair_device(&fixture);
+        let reply = post_usage(fixture.addr, Some(&key), &good);
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        assert_eq!(reply.json(), json!({"ok": true, "stored": 2}));
+        assert_eq!(post_usage(fixture.addr, Some(&key), &good).json(), json!({"ok": true, "stored": 2}));
+        let stored = |home: &std::path::Path| -> i64 {
+            rusqlite::Connection::open(home.join(usage::USAGE_FILE)).unwrap().query_row("SELECT COUNT(*) FROM usage WHERE device = ?1", [&id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(stored(&fixture.home.0), 2);
+
+        // 행 하나가 틀리면 배치 전체가 거절되고, reset이어도 기존 행이 지워지지 않아요.
+        let bad = json!({"v": 1, "reset": true, "rows": [[3, 3000, 1, "m", 1, 1, 1, 1, null, 0], [4, 4000, 9, "m", 1, 1, 1, 1, null, 0]]}).to_string();
+        let reply = post_usage(fixture.addr, Some(&key), &bad);
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.json()["error"]["code"], "HUB_BAD_REQUEST");
+        assert_eq!(post_usage(fixture.addr, Some(&key), "not json").status, 400);
+        assert_eq!(stored(&fixture.home.0), 2);
+
+        let reply = get(fixture.addr, "/hub/v1/usage", Some(&key));
+        assert_eq!(reply.status, 405);
+        assert_eq!(reply.json()["error"]["code"], "HUB_METHOD_NOT_ALLOWED");
+    }
+
+    #[test]
+    fn usage_body_limit_is_four_mib_only_on_that_route() {
+        assert_eq!(device_body_limit("/hub/v1/usage"), 4 * 1024 * 1024);
+        assert_eq!(device_body_limit("/hub/v1/accounts"), BODY_LIMIT);
+        assert_eq!(device_body_limit("/hub/v1/api/x/y"), API_BODY_LIMIT);
     }
 
     #[test]

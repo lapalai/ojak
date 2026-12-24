@@ -1,0 +1,27 @@
+[package]
+name = "aam-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "aam_usage"
+
+[features]
+# 다른 crate의 시험이 색인에 기록을 직접 넣을 때만 켠다. 배포 빌드에는 들어가지 않는다.
+test-support = []
+
+[dependencies]
+aam-protocol = { path = "../protocol" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+memchr = "2"
+fs2 = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Threading"] }

@@ -16,6 +16,7 @@ pub mod supervisor;
 mod server;
 mod store;
 mod tool_versions;
+mod usage_sync;
 
 use aam_protocol::*;
 use process::Liveness;
@@ -2549,6 +2550,7 @@ impl Service {
     pub fn start_background(self: &Arc<Self>) {
         self.start_refresh();
         let _ = self.bridge.set(bridge::Bridge::start(self));
+        usage_sync::start(self.paths.clone());
         let service = Arc::clone(self);
         std::thread::spawn(move || {
             // 벽시계로 잰다. macOS의 Instant는 잠자기 동안 멈춰서, 노트북을 깨운 뒤에도

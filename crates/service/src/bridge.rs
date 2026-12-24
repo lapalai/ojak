@@ -11,7 +11,7 @@ mod admission;
 #[path = "bridge_api_key.rs"]
 mod api_key;
 #[path = "bridge_hub.rs"]
-mod hub;
+pub(crate) mod hub;
 #[path = "bridge_failover.rs"]
 mod failover;
 

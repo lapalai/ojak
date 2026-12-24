@@ -30,7 +30,7 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 /// 기기 허브 연결 하나(`AAM_HOME/hub-client.json`). 기기 키와 서비스 토큰은 로그·상태·오류에 넣지 않는다.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct HubClient {
+pub(crate) struct HubClient {
     pub url: String,
     pub device_id: String,
     pub token: String,
@@ -72,13 +72,13 @@ pub(super) enum HubFailure {
 }
 
 /// 이 기기가 허브인지: `aam-hub setup`이 쓴 `AAM_HOME/hub.json`이 있다. 내용은 `aam-hub`만 읽는다.
-pub(super) fn is_hub_host(paths: &Paths) -> bool {
+pub(crate) fn is_hub_host(paths: &Paths) -> bool {
     paths.home.join("hub.json").is_file()
 }
 
 /// `AAM_HOME/hub-client.json`. 없거나 형식이 틀리면 허브를 쓰지 않는다.
 /// 기기 키와 서비스 토큰은 요청 헤더에 그대로 들어가므로 줄바꿈 같은 제어 문자를 받지 않는다.
-pub(super) fn read_hub_client(paths: &Paths) -> Option<HubClient> {
+pub(crate) fn read_hub_client(paths: &Paths) -> Option<HubClient> {
     let value: Value = serde_json::from_slice(&fs::read(paths.home.join("hub-client.json")).ok()?).ok()?;
     let text = |name: &str| value.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
     let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")?, access_id: text("accessClientId")?, access_secret: text("accessClientSecret")?, joined_at: value.get("joinedAt").and_then(Value::as_i64) };
@@ -178,8 +178,18 @@ pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubA
 /// 허브에 요청 하나를 보내고 허브가 직접 만든 200 응답의 JSON을 돌려준다(`hub_accounts`와 같은 해석 규칙).
 /// 허브의 오류는 코드를 그대로 쓰고, 닿지 못하면 `HUB_UNREACHABLE`, Access 거절은 `HUB_ACCESS_DENIED`다.
 fn hub_call(hub: &HubClient, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    hub_call_within(hub, method, path, body, Duration::from_secs(10))
+}
+
+/// 기기 사용량 묶음 하나를 허브에 올린다(`POST /hub/v1/usage`). 본문이 수백 KB라 다른 호출보다 오래 기다린다.
+/// 허브가 직접 만든 200 응답만 성공이다. 형식 거절(`HUB_BAD_REQUEST`)도 실패로 돌려주므로 호출자는 묶음을 지우지 않는다.
+pub(crate) fn hub_post_usage(hub: &HubClient, body: &Value) -> Result<(), ApiError> {
+    hub_call_within(hub, Method::POST, "/hub/v1/usage", Some(body), Duration::from_secs(60)).map(|_| ())
+}
+
+fn hub_call_within(hub: &HubClient, method: Method, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, ApiError> {
     let unreachable = || ApiError::new("HUB_UNREACHABLE", "허브에 닿지 못했어요. 이 기기의 인터넷 연결과 허브 기기의 aam-hub serve, cloudflared가 켜져 있는지 확인해 주세요.");
-    let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(Duration::from_secs(10));
+    let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(timeout);
     if let Some(body) = body {
         request = request.header("Content-Type", "application/json").body(body.to_string());
     }

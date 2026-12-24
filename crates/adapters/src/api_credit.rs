@@ -433,11 +433,11 @@ pub struct Usage {
 }
 
 /// 모델 ID를 공개 단가표의 이름과 정확히 맞춘다. `anthropic/` 접두와 공식 날짜 접미(`-YYYYMMDD`)만 허용하고,
-/// 비슷한 미등록 버전(`claude-opus-5-6`)이나 다른 접두·접미는 모르는 모델로 본다(추정할 수 없으면 쓰지 않는다).
+/// 비슷한 미등록 버전(`claude-opus-5-7`)이나 다른 접두·접미는 모르는 모델로 본다(추정할 수 없으면 쓰지 않는다).
 fn base_model(model: &str) -> Option<&'static str> {
     const KNOWN: &[&str] = &[
         "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5", "claude-mythos-5",
-        "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
+        "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
         "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5",
         "claude-haiku-5-5", "claude-haiku-4-5",
     ];
@@ -475,7 +475,7 @@ fn rates(model: &str, prompt_tokens: u64) -> Option<Rates> {
         "claude-fable-5-2" | "claude-mythos-5-2" => (8.0, 16.0, 0.20, 40.0),
         "claude-fable-5-1" | "claude-mythos-5-1" => (10.0, 20.0, 0.25, 50.0),
         "claude-fable-5" | "claude-mythos-5" => (10.0, 20.0, 1.0, 50.0),
-        "claude-opus-5-5" => (4.0, 8.0, 0.20, 20.0),
+        "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 8.0, 0.20, 20.0),
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => (5.0, 10.0, 0.50, 25.0),
         "claude-sonnet-5-5" => (2.0, 4.0, 0.10, 10.0),
         "claude-sonnet-5" => (2.0, 4.0, 0.20, 10.0),
@@ -616,6 +616,8 @@ mod tests {
         let usage = Usage { input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000 };
         // Opus 5.5: 4 + 20 + 0.20 + 8 (1h write)
         assert!((cost_usd(Anthropic, "claude-opus-5-5", usage).unwrap() - 32.20).abs() < 1e-9);
+        // Opus 5.6(공식 단가표 2026-12)은 5.5와 단가가 같다.
+        assert!((cost_usd(Anthropic, "anthropic/claude-opus-5-6", usage).unwrap() - 32.20).abs() < 1e-9);
         assert!((cost_usd(Anthropic, "anthropic/claude-sonnet-5-5", usage).unwrap() - 16.10).abs() < 1e-9);
         // Fable 5.2 (공식 단가표 2026-11): 8 + 40 + 0.20 + 16 (1h write). 5.1과 단가가 다르다.
         assert!((cost_usd(Anthropic, "anthropic/claude-fable-5-2", usage).unwrap() - 64.20).abs() < 1e-9);
@@ -625,7 +627,7 @@ mod tests {
         assert_eq!(cost_usd(Anthropic, "claude-future-9", usage), None);
         assert!(!priced(Anthropic, "gpt-6-astra"));
         // 비슷한 미등록 버전·다른 접두/접미는 모르는 모델이다. 공식 날짜 접미와 `anthropic/` 접두만 허용한다.
-        for unknown in ["claude-opus-5-6", "claude-fable-5-10", "claude-sonnet-5-5-preview", "my-claude-opus-5-5", "claude-opus-5-5-2026", "Claude-Opus-5-5", "anthropic/claude-opus-5-5x"] {
+        for unknown in ["claude-opus-5-7", "claude-fable-5-10", "claude-sonnet-5-5-preview", "my-claude-opus-5-5", "claude-opus-5-5-2026", "Claude-Opus-5-5", "anthropic/claude-opus-5-5x"] {
             assert!(!priced(Anthropic, unknown), "{unknown}");
         }
         for known in ["claude-opus-5-5", "anthropic/claude-opus-5-5", "claude-sonnet-4-5-20250929", "claude-fable-5-1"] {

@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
 import { Info, RefreshCw } from "lucide-react";
 import { Busy, ErrorMessage } from "./components";
-import { localUsage, toApiError } from "./api";
+import { hubStatus, hubUsage, localUsage, toApiError } from "./api";
 import { KNOWN_WARNINGS, USAGE_FILTERS, boundedStart, costKind, formatCount, formatPercent, formatUsd, nextPoll, orderedModels, orderedTools, readingProgress, tokenParts, usageRange, usageState } from "./local-usage";
 import type { LocalUsageReport, UsageFilter, UsageRange, UsageTotals } from "./local-usage";
+import { orderedHubDevices, orderedHubWarnings } from "./hub-usage";
+import type { HubUsageSummary } from "./hub-usage";
 import { absoluteTime, relativeTime, toolNames, useCharacters, useWindowVisible } from "./state";
 import type { ApiError } from "./types";
 import { intlLocale, t } from "./i18n";
@@ -51,6 +53,77 @@ function useLocalUsage(filter: UsageFilter, reloadKey: number, visible: boolean)
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, [filter, reloadKey, visible]);
   return loaded?.filter === filter ? loaded : null;
+}
+
+interface HubLoaded { filter: UsageFilter; summary: HubUsageSummary | null; error: ApiError | null }
+
+/// 이 기기가 허브일 때만 "허브 + 모든 기기" 합계를 조회한다. 허브 여부는 서비스의 허브 상태(`host`)로 보고, 읽지 못하면 이 카드를 그냥 숨긴다(이 PC 화면은 그대로).
+/// 이 PC 색인이 읽는 중이면 끝난 뒤 한 번 더 조회한다. 필터가 바뀌거나 화면이 사라지면 늦게 온 응답은 버린다.
+function useHubUsage(filter: UsageFilter, reloadKey: number, visible: boolean, localSettled: boolean): HubLoaded | null {
+  const [host, setHost] = useState(false);
+  const [loaded, setLoaded] = useState<HubLoaded | null>(null);
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    hubStatus().then(status => { if (!cancelled) setHost(status.host); }, () => { if (!cancelled) setHost(false); });
+    return () => { cancelled = true; };
+  }, [reloadKey, visible]);
+  useEffect(() => {
+    if (!visible || !host || !localSettled) return;
+    let cancelled = false;
+    setLoaded(current => current?.filter === filter ? current : null);
+    hubUsage(usageRange(filter, Date.now())).then(
+      summary => { if (!cancelled) setLoaded({ filter, summary, error: null }); },
+      failure => { if (!cancelled) setLoaded(current => ({ filter, summary: current?.filter === filter ? current.summary : null, error: toApiError(failure) })); },
+    );
+    return () => { cancelled = true; };
+  }, [filter, reloadKey, visible, host, localSettled]);
+  return host && loaded?.filter === filter ? loaded : null;
+}
+
+/// 허브 합계 카드: 합계(중복 제거 후)와 기기별 표. 기기별 숫자는 중복 제거 전이다.
+function HubUsagePanel({ filter, range, loaded }: { filter: UsageFilter; range: UsageRange; loaded: HubLoaded }) {
+  const summary = loaded.summary;
+  const warnings = summary ? orderedHubWarnings(summary.warnings) : null;
+  return <div className="panel token-hub">
+    <header><h2>{t("tokens.hub.title")}</h2><span className="aside">{periodLabel(filter, range, summary?.coverageStart ?? null)}</span></header>
+    <div className="token-ledger">
+      <ErrorMessage error={loaded.error} />
+      {summary && <>
+        <div className="token-figures">
+          <div className="token-main">
+            <p className="token-label">{t("tokens.hub.sub")}</p>
+            <div className="token-number" aria-label={t("tokens.metric.aria", { count: count(summary.totals.totalTokens) })}>{count(summary.totals.totalTokens)}<small>{t("tokens.metric.unit")}</small></div>
+            {summary.overlapRecords > 0 && <div className="tools"><span className="tag">{t("tokens.hub.overlap", { count: count(summary.overlapRecords) })}</span></div>}
+          </div>
+          <div className="token-cost">
+            <p className="token-label">{t("tokens.cost.label")}</p>
+            {costKind(summary.totals) === "unpriced"
+              ? <div className="token-money unpriced">{t("tokens.cost.unpricedTag")}</div>
+              : <div className="token-money">{formatUsd(summary.totals.costUsd ?? 0, intlLocale)}{costKind(summary.totals) === "partial" && <small>{t("tokens.cost.partialTag")}</small>}</div>}
+            <p className="token-note">{t("tokens.cost.note")}</p>
+          </div>
+        </div>
+        <p className="token-status">{t("tokens.hub.note")}</p>
+      </>}
+    </div>
+    {summary && <>
+      <header><h2>{t("tokens.hub.devices")}</h2></header>
+      <div className="route-table-scroll"><table>
+        <thead><tr><th>{t("tokens.hub.col.device")}</th><th>{t("tokens.hub.col.lastSync")}</th><th className="num">{t("tokens.col.tokens")}</th><th className="num">{t("tokens.col.cost")}</th></tr></thead>
+        <tbody>{orderedHubDevices(summary.devices).map(device => <tr key={device.id}>
+          <td>{device.id === "hub" ? t("tokens.hub.hubName") : device.name}</td>
+          <td>{device.id === "hub" ? "—" : device.lastSyncAt === null ? t("tokens.hub.neverSynced") : relativeTime(device.lastSyncAt)}</td>
+          <td className="num">{count(device.totals.totalTokens)}</td>
+          <td className="num"><CostCell totals={device.totals} /></td>
+        </tr>)}</tbody>
+      </table></div>
+      <ul className="token-hub-notes">
+        <li><Info size={14} aria-hidden="true" /><span>{t("tokens.hub.deviceTotalsNote")}</span></li>
+        {warnings && [...warnings.known.map(code => <li key={code}><Info size={14} aria-hidden="true" /><span>{t(`tokens.hub.warning.${code}`)}</span></li>), ...warnings.unknown.map(code => <li key={code}><Info size={14} aria-hidden="true" /><span>{t("tokens.hub.warning.unknown", { code })}</span></li>)]}
+      </ul>
+    </>}
+  </div>;
 }
 
 const rangeFormat = new Intl.DateTimeFormat(intlLocale, { year: "numeric", month: "short", day: "numeric" });
@@ -118,6 +191,8 @@ export function TokenUsageView() {
   const [showAllModels, setShowAllModels] = useState(false);
   const loaded = useLocalUsage(filter, reloadKey, visible);
   const report = loaded?.report ?? null;
+  // 이 PC 색인이 한 번 조회되고 읽는 중이 아닐 때 허브 합계를 조회한다(허브 자신의 사용량도 같은 색인이라 읽는 중에는 계속 바뀐다).
+  const hubLoaded = useHubUsage(filter, reloadKey, visible, Boolean(loaded) && !report?.scanning);
   const state = report ? usageState(report) : null;
   const partial = Boolean(report && (report.scanning || report.truncated));
   const bounded = report && loaded ? boundedStart(report, loaded.range) : null;
@@ -135,6 +210,8 @@ export function TokenUsageView() {
         <button type="button" className="icon-button" onClick={() => setReloadKey(key => key + 1)} disabled={busy && !loaded?.error} title={t("tokens.refresh")} aria-label={t("tokens.refresh")}><RefreshCw size={14} className={busy && !loaded?.error ? "spinner" : undefined} /></button>
       </div>
     </div>
+
+    {hubLoaded && loaded && <HubUsagePanel filter={filter} range={loaded.range} loaded={hubLoaded} />}
 
     <div className="token-scroll">
       <Scene characters={characters && visible} reading={Boolean(report?.scanning) || !loaded} progress={report ? readingProgress(report) : 0} />

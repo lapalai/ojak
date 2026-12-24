@@ -44,6 +44,7 @@ flowchart LR
 | `aam-hub pair [--name-hint <메모>] [--json]` | 10분짜리 1회용 코드를 만들고 초대 문자열 한 줄을 출력. `setup` 전이면 `HUB_NOT_SET_UP`. `--json`은 stdout에 `{"invite":"…","expiresAt":<ms>}` 한 줄만(앱용) |
 | `aam-hub info [--json]` | 허브 주소와 기기 목록. `--json`은 `{"url":"…","devices":[{id,name,createdAt,lastSeenAt,revoked}]}` 한 줄. 서비스 토큰·키 해시는 내지 않는다. 설정이 없으면 `HUB_NOT_SET_UP` |
 | `aam-hub devices [--json]` | 번호·이름·등록·마지막 사용·폐기 여부 |
+| `aam-hub usage --json [--since <ms>] --until <ms>` | 허브 자기 색인(`local-usage.sqlite3`, 읽기 전용 ATTACH)과 기기가 올린 `hub-usage.sqlite3`를 합친 토큰 합계 한 줄 JSON(`totals`·`devices[]`·`tools`·`models`·`overlapRecords`·`warnings`). 같은 응답 키(rk)는 출력 토큰이 큰 행 하나만 센다(동률은 허브 먼저). 기기별 숫자는 중복 제거 전 |
 | `aam-hub revoke <기기 번호> [--json]` | 폐기. 실행 중인 `serve`는 요청마다 파일을 다시 읽어 재시작 없이 적용. `--json`은 `{"revoked":true\|false}`(이미 폐기돼 있으면 false) |
 
 `--json`을 준 `pair`·`info`·`revoke`·`approvals`·`approve`는 실패를 stderr에 `<메시지> (<CODE>)`로 낸다(`aam`과 같은 꼬리 형식, 앱이 코드를 되살린다). 그 밖의 호출은 메시지만 낸다. 앱은 sidecar `aam-hub`(번들에 포함, `scripts/build.mjs`·`tauri.conf.json`의 `externalBin`)를 먼저, 없으면 `~/.local/bin/aam-hub`을 부른다([desktop](desktop.md)).
@@ -67,6 +68,7 @@ flowchart LR
 | `GET /accounts` | 기기 키 | `{"accounts":[{id,provider,identityKey,accountKey,auth,credits?}],"apiAccounts":[{id,provider,accountKey}]}`. `accounts`는 구독 계정뿐이라 예전 기기(0.36.x)는 API 계정을 구독 계정으로 읽지 않는다. `apiAccounts`는 허브 정책이 그 공급자의 API 사용을 허용하고 월 상한 아래인 키만이고 키·지문·이메일은 없다. `credits`(0.39.1)는 허브가 조회한 Codex 크레딧 관측(`CreditsState`)이며 기기는 자기 `useCreditsAfterLimit`이 켜졌고 관측이 신선할 때만 크레딧 전환 근거로 쓴다(`bridge.rs::hub_credit_fallback`) |
 | `ANY /native/<accountId>/<rest>` | 기기 키 | `127.0.0.1:<nativePort>/native/<accountId>/<rest>?<쿼리>`로 전달. **구독 계정만 받는다.** 목록에 없는(API 키 계정 포함) 계정은 404 `HUB_ACCOUNT_UNAVAILABLE`, 서비스·listener 불가는 503 |
 | `POST /api/<API 키 계정 ID>/<gateway 경로>` | 기기 키 | 모델 요청 중계(0.37.0). `apiAccounts`에 있는 ID만 받는다(구독 ID·모르는 ID는 404). 본문 64 MiB(수신 마감 120초), 쿼리는 400. 서비스 `/relay/<id>/<경로>`로 `Authorization: Bearer <내부 토큰>`을 붙여 넘기고 요청 헤더는 `content-type`·`accept`·`user-agent`·`x-omp-*`만 넘긴다. 응답은 `native/`처럼 머리를 걸러 흘리되 서비스 읽기 대기는 300초(토큰 사이 간격), 기기 쪽 쓰기 대기도 300초. 동시 연결은 따로 32개(넘으면 503 `HUB_BUSY`) |
+| `POST /usage` | 기기 키 | 토큰 사용 기록 업로드(0.43.0). `{"v":1,"reset":bool,"rows":[[rk,ts,tool,model,inp,outp,cr,cw,cost\|null,flags],…]}`, 최대 4000행·본문 4 MiB. 하나라도 형식이 틀리면 400 `HUB_BAD_REQUEST`로 전부 거절. (기기, rk) 기준 덮어쓰기라 재전송해도 늘지 않고, `reset`이면 그 기기 행을 먼저 지운다. 저장 실패 503 `HUB_USAGE_STORE_FAILED` |
 | `GET /approvals` | 기기 키 | `{"claims":[{name,createdAt,expiresAt}]}`. 승인되지 않은 대기 요청만, 코드 없음 |
 | `POST /approvals` | 기기 키 | `{"code":"123456"}` → `{"name"}`. 코드가 맞는 대기 요청을 승인으로 표시. 없음·만료·형식 오류는 404 `HUB_CLAIM_NOT_FOUND`, 이 기기(기기 ID별)가 10분에 5번 틀리면 429 `HUB_CLAIM_LOCKED`(잠긴 동안은 맞는 코드도 받지 않음) |
 

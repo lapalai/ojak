@@ -230,6 +230,11 @@ impl Store {
         Self { home: home.to_path_buf(), guard: Mutex::new(()), claims_guard: Mutex::new(()), approve_failures: Mutex::new(HashMap::new()) }
     }
 
+    /// 앱 폴더(`AAM_HOME`). 사용량 저장소도 여기에 둬요.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     fn path(&self) -> PathBuf {
         self.home.join(STATE_FILE)
     }

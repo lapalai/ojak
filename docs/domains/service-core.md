@@ -130,6 +130,11 @@ SQLite `state.sqlite3`(`crates/protocol/src/lib.rs:107`), WAL·`synchronous=FULL
 ## 사용량 표시 요약 (0.39.0)
 - `Service::snapshot`이 `api_credit_estimates`(`scheduler::credit_estimates`, 풀별 `CreditEstimate::of_pool`)와 `model_routes`(`bridge.rs` `Bridge::model_routes`)를 계산해 앱·트레이에 준다. `model_routes`는 최근 15분 브릿지 대화와 관리 세션의 모델마다 브릿지가 실제 요청을 배정할 때와 같은 `choose`·`paid_cover` 규칙으로 경로(구독·유료 크레딧·API 크레딧·없음)와 받을 수 있는 구독 수·가장 적게/많이 남은 한도·막고 있는 한도를 정한다. 표시 쪽이 계정 한도를 다시 훑어 경고를 추정하지 않게 하려는 것이다.
 
+## 토큰 사용 기록 허브 전송 (0.43.0, `usage_sync.rs`)
+- 허브 클라이언트(`hub-client.json`)면 60초 뒤부터 5분마다 `aam_usage::refresh_until_idle`(최대 120초, 낮은 우선순위) 뒤 `sync_dirty` 행을 4000개씩 `POST /hub/v1/usage`(회차당 최대 60배치). 성공한 배치만 ack하고 실패하면 그 회차를 멈춘다. 허브 기기는 색인 갱신만 한다.
+- `sync_dirty`는 records INSERT/UPDATE 트리거가 채우고(`ver`로 업로드 중 바뀐 행은 남김), 색인이 INDEX_VERSION으로 다시 만들어지면 다시 전부 + `reset`.
+- 색인 갱신은 `AAM_HOME/local-usage.lock`(fs2) 잠금을 잡은 프로세스 하나만 한다(앱과 서비스 공유).
+
 ## 진단 (`diagnostics.rs:48-150`)
 `redact:false`는 거부. 허용 필드만 다시 조립하고 계정·세션은 임시 별칭으로 바꾼다.
 

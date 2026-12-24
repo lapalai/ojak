@@ -4,6 +4,8 @@ import { t } from "./i18n";
 import { parseLoginStatus, startArgs } from "./login";
 import { parseLocalUsageReport } from "./local-usage";
 import type { LocalUsageReport, UsageRange } from "./local-usage";
+import { parseHubUsageSummary } from "./hub-usage";
+import type { HubUsageSummary } from "./hub-usage";
 import type { LoginRequest, LoginStatus } from "./login";
 import { parseResetWebStatus } from "./resets";
 import { parseAllocation } from "./allocation";
@@ -137,6 +139,8 @@ export const hubRequestCancel = (requestId: string) => native<null>("hub_request
 export const hubApprovals = () => rpc<{ claims: HubClaim[] }>("hub.approvals");
 export const hubApprove = (code: string) => rpc<HubApproved>("hub.approve", { code });
 export const hubHostApprovals = () => native<{ claims: HubClaim[] }>("hub_host_approvals");
+/// 이 기기가 허브일 때 "허브 + 모든 기기" 토큰 합계(`aam-hub usage --json`). 같은 응답은 기기 사이에서도 한 번만 센다.
+export const hubUsage = async (range: UsageRange): Promise<HubUsageSummary> => parseHubUsageSummary(await native<unknown>("hub_usage", { sinceMs: range.sinceMs, untilMs: range.untilMs }));
 export const hubHostApprove = (code: string) => native<HubApproved>("hub_host_approve", { code });
 /// bridge.log에서 모은 (공급자, 모델, 계정)별 요청 시계열. `series`·`total`은 대화 요청, `auxiliary`는 judge 같은 보조 요청 수다. `series`는 오래된 구간부터 5분 단위다.
 export interface UsageBucket { provider: string; model: string; account: string; series: number[]; total: number; auxiliary: number; sessions: string[] }

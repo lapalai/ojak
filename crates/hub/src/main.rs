@@ -5,6 +5,7 @@
 
 mod server;
 mod state;
+mod usage;
 
 use aam_protocol::{
     call,
@@ -84,6 +85,15 @@ enum Action {
     Devices {
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "허브 + 모든 기기의 토큰 사용량 합계를 보여 줘요. 같은 응답은 기기 사이에서도 한 번만 세요.")]
+    Usage {
+        #[arg(long, help = "한 줄 JSON으로 출력해요. 오류는 `<메시지> (<코드>)`로 내요")]
+        json: bool,
+        #[arg(long, help = "이 시각(ms, 포함) 이후만 세요. 없으면 처음부터")]
+        since: Option<i64>,
+        #[arg(long, help = "이 시각(ms, 제외) 이전만 세요")]
+        until: i64,
     },
     #[command(about = "기기를 폐기해요. 이미 받은 access token은 만료될 때까지 쓸 수 있어요.")]
     Revoke {
@@ -303,6 +313,27 @@ fn approve(paths: &Paths, code: &str, as_json: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 허브 + 모든 기기 합계. 기기 이름은 등록된 기기 목록에서, 허브는 "허브"로 보여요.
+fn usage_value(paths: &Paths, since: Option<i64>, until: i64, now: i64) -> Result<serde_json::Value, ApiError> {
+    let mut labels = vec![usage::DeviceLabel { id: usage::HUB_DEVICE.into(), name: "허브".into(), revoked: false }];
+    labels.extend(Store::new(&paths.home).devices()?.into_iter().map(|device| usage::DeviceLabel { id: device.id, name: device.name, revoked: device.revoked }));
+    let summary = usage::summary(&paths.home, &labels, since, until, now)?;
+    serde_json::to_value(summary).map_err(|_| ApiError::new("HUB_USAGE_QUERY_FAILED", "사용량 합계를 만들지 못했어요."))
+}
+
+fn usage_command(paths: &Paths, since: Option<i64>, until: i64, as_json: bool) -> Result<(), ApiError> {
+    let value = usage_value(paths, since, until, now_ms())?;
+    if as_json {
+        println!("{value}");
+        return Ok(());
+    }
+    println!("허브 + 모든 기기 합계 토큰: {}", value["totals"]["totalTokens"]);
+    for device in value["devices"].as_array().into_iter().flatten() {
+        println!("{}  {}  /  {}토큰", device["id"].as_str().unwrap_or(""), device["name"].as_str().unwrap_or(""), device["totals"]["totalTokens"]);
+    }
+    Ok(())
+}
+
 /// `--json`을 준 명령만 코드를 함께 낸다(앱이 코드를 되살려 안내를 고른다). 사람이 읽는 출력은 문장만 둔다.
 fn failure_line(failure: &ApiError, as_json: bool) -> String {
     if as_json { format!("{} ({})", failure.message, failure.code) } else { failure.message.clone() }
@@ -315,7 +346,7 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
-    let as_json = matches!(cli.command, Action::Pair { json: true, .. } | Action::Info { json: true } | Action::Revoke { json: true, .. } | Action::Approvals { json: true } | Action::Approve { json: true, .. });
+    let as_json = matches!(cli.command, Action::Pair { json: true, .. } | Action::Info { json: true } | Action::Revoke { json: true, .. } | Action::Approvals { json: true } | Action::Approve { json: true, .. } | Action::Usage { json: true, .. });
     let result = Paths::discover()
         .map_err(|_| ApiError::new("PATHS_UNAVAILABLE", "앱 폴더를 확인하지 못했어요."))
         .and_then(|paths| match cli.command {
@@ -326,6 +357,7 @@ fn main() {
             Action::Approvals { json } => approvals(&paths, json),
             Action::Approve { code, json } => approve(&paths, &code, json),
             Action::Devices { json } => devices(&paths, json),
+            Action::Usage { json, since, until } => usage_command(&paths, since, until, json),
             Action::Revoke { device_id, json } => revoke(&paths, &device_id, json),
         });
     if let Err(failure) = result {
@@ -430,5 +462,26 @@ mod tests {
         assert!(failure_line(&missing, true).ends_with(" (HUB_CLAIM_NOT_FOUND)"));
         approve(&paths, &claim.code, true).unwrap();
         assert!(approvals_value(&paths, now_ms()).unwrap()["claims"].as_array().unwrap().is_empty());
+    }
+
+    /// `usage --json`: 기기 이름은 등록 목록에서, 허브는 "허브"로 나온다. 한 줄 JSON이고 키 해시·서비스 토큰은 없다.
+    #[test]
+    fn usage_json_names_devices_from_the_registry() {
+        let home = configured_home();
+        let store = Store::new(&home.0);
+        let code = state::normalize_code(&store.create_code(now_ms()).unwrap()).unwrap();
+        let (id, key) = store.redeem(&code, "맥북", now_ms()).unwrap().unwrap();
+        let body = json!({"v": 1, "reset": true, "rows": [[1, 1000, 1, "claude-sonnet", 10, 20, 0, 0, 0.5, 0]]}).to_string();
+        usage::store(&home.0, &id, &usage::parse_upload(body.as_bytes()).unwrap(), 5).unwrap();
+        let value = usage_value(&paths_for(&home), None, 2000, 6).unwrap();
+        assert!(!value.to_string().contains('\n'));
+        assert_eq!(value["totals"]["totalTokens"], 30);
+        assert_eq!(value["devices"][0]["name"], "허브");
+        assert_eq!(value["devices"][1]["id"], id.as_str());
+        assert_eq!(value["devices"][1]["name"], "맥북");
+        assert_eq!(value["devices"][1]["lastSyncAt"], 5);
+        assert_eq!(value["overlapRecords"], 0);
+        assert_eq!(value["warnings"], json!(["HUB_LOCAL_INDEX_MISSING", "PARTIAL_DEDUPE"]));
+        assert!(!value.to_string().contains(&key));
     }
 }
