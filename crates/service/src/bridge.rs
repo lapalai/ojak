@@ -646,8 +646,12 @@ fn api_gate(paid: &PaidPolicy, accounts: &[Account], native_account: Option<&str
     let grant_open = pool.as_ref().is_none_or(|(_, view)| view.state == scheduler::GrantState::Active);
     let usable = account.is_some_and(|account| match api {
         ApiProvider::Anthropic => paid.api && !missing_subscription && grant_open && api_key::usable(api, account, scheduler::api_credit_used(account, now), paid.api_limit_usd),
-        // OpenAI 상한은 모든 키의 합계이고, 금액을 읽지 못한 요청이 한 번이라도 있으면 이번 달은 더 쓰지 않는다. 풀에 속한 키는 그 풀이 진행 중일 때만 연다.
-        ApiProvider::OpenAi => paid.openai_api && !openai_unmetered && grant_open && api_key::usable(api, account, openai_total, paid.openai_api_limit_usd),
+        ApiProvider::OpenAi => paid.openai_api && match &pool {
+            // 풀에 든 키는 사용자가 확인한 잔액과 만료일을 따른다(월 상한·이번 달 미계량은 보지 않는다).
+            Some((_, view)) => view.openai_open() && api_key::usable(api, account, view.used, view.budget),
+            // 풀 밖 키의 상한은 모든 키의 합계이고, 금액을 읽지 못한 요청이 한 번이라도 있으면 이번 달은 더 쓰지 않는다.
+            None => !openai_unmetered && api_key::usable(api, account, openai_total, paid.openai_api_limit_usd),
+        },
     });
     ApiGate { usable, used: account.map_or(0.0, |account| scheduler::api_credit_used(account, now)), pool }
 }
@@ -8179,6 +8183,42 @@ mod tests {
         assert_eq!(view(true, now + 4 * DAY), [(true, true)]);
         assert_eq!(view(false, now + 4 * DAY), [(false, false)]);
         assert_eq!(view(true, now - DAY), [(false, false)]);
+    }
+
+    /// 풀에 든 OpenAI 키는 확인한 잔액을 따른다: 이번 달 미계량·월 상한이 막지 않고, 풀 잔액(풀에서 생긴 미계량은 건당 예약)과 만료일만 막는다.
+    /// 풀 밖 키는 예전처럼 월 상한과 미계량이 막는다.
+    #[test]
+    fn a_pooled_openai_key_follows_its_confirmed_balance_instead_of_the_monthly_rules() {
+        use aam_adapters::api_credit::ApiProvider;
+        let now = now_ms();
+        let mut key = Account { provider: "openai".into(), ..api_account("key-o", Some(60.0), now) };
+        key.api_credit.as_mut().unwrap().unmetered_requests = 1;
+        let accounts = [key];
+        let usable = |pooled: bool, used_usd: f64, unmetered: u64, expires_at: i64| {
+            let grant = aam_protocol::ApiCreditGrant {
+                id: "pool-o".into(), account_ids: vec!["key-o".into()], budget_usd: 164.21,
+                starts_at: now - DAY, expires_at, confirmed_at: now - DAY, source: "manual".into(),
+                expiry_source: aam_protocol::ExpirySource::Exact, billing_estimate: None,
+            };
+            let policy = aam_protocol::Policy {
+                use_openai_api_after_limit: true, openai_api_monthly_limit_usd: 50.0,
+                api_credit_grants: if pooled { vec![grant] } else { vec![] },
+                ..aam_protocol::Policy::default()
+            };
+            let ledger = scheduler::ApiLedger { grants: [("pool-o".to_owned(), scheduler::GrantUsage { used_usd, unmetered })].into(), ..Default::default() };
+            let total = scheduler::api_total_used(&accounts, ApiProvider::OpenAi, 0.0, now);
+            let month = scheduler::api_unmetered(&accounts, ApiProvider::OpenAi, 0, now);
+            assert!(month && total > 50.0);
+            api_gate(&PaidPolicy::of(&policy, ledger), &accounts, Some("key-o"), ApiProvider::OpenAi, false, total, month, now).usable
+        };
+        let later = now + 20 * DAY;
+        assert!(usable(true, 0.0, 0, later));
+        assert!(usable(true, 150.0, 0, later), "월 상한을 넘겨도 잔액이 남으면 쓴다");
+        assert!(usable(true, 100.0, 3, later), "풀에서 미계량이 생겨도 예약한 만큼 뺀 잔액이 남으면 쓴다");
+        assert!(!usable(true, 150.0, 3, later), "예약하면 남는 잔액이 없다");
+        assert!(!usable(true, 164.21, 0, later), "잔액 소진");
+        assert!(!usable(true, 0.0, 0, now - 1), "만료");
+        assert!(!usable(false, 0.0, 0, later), "풀 밖 키는 월 규칙 그대로");
     }
 
     /// 같은 공급자라도 플랜마다 내주는 모델이 다르다. gateway 목록에 없는 모델은 그 계정에 배정하지 않고, 목록을 아직 모르면 거르지 않는다.

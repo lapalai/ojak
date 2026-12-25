@@ -182,6 +182,9 @@ impl GrantState {
     }
 }
 
+/// OpenAI 풀에서 금액을 읽지 못한 요청 하나를 얼마로 볼지(USD). 실제 비용을 알 수 없어 보수적으로 잡는다.
+const OPENAI_UNMETERED_RESERVE_USD: f64 = 5.0;
+
 /// 사용자가 확인한 크레딧 풀을 `now` 기준으로 읽은 값. 저장하지 않고 매번 다시 계산한다.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GrantView {
@@ -219,6 +222,11 @@ impl GrantView {
             effective_start: grant.starts_at.max(grant.confirmed_at),
             unmetered: usage.unmetered,
         }
+    }
+    /// OpenAI 풀의 키를 지금 쓸 수 있는지. 풀에 든 OpenAI 키는 월 상한·이번 달 미계량 대신 사용자가 확인한 잔액과 만료일을 따른다.
+    /// 확인한 뒤 금액을 읽지 못한 요청은 건당 `OPENAI_UNMETERED_RESERVE_USD`를 쓴 것으로 보고, 그만큼 뺀 잔액이 남아야 연다.
+    pub(crate) fn openai_open(&self) -> bool {
+        self.state == GrantState::Active && self.remaining > self.unmetered as f64 * OPENAI_UNMETERED_RESERVE_USD
     }
     fn hours_left(&self, now: i64) -> f64 {
         ((self.expires_at - now) as f64 / 3_600_000.0).max(1.0 / 60.0)
@@ -314,10 +322,8 @@ pub(crate) fn billing_statuses(policy: &Policy, accounts: &[Account], now: i64) 
 
 /// 스냅샷의 풀별 상태. 키 유무·월 상한까지 합쳐 선제 사용 가능 여부를 설명한다.
 /// Claude 월 상한은 키마다 따로 적용한다: `monthly_limit_reached`는 풀에 쓸 수 있는 키가 있지만 모두 각자의 상한에 닿았다는 뜻이다.
-/// OpenAI 월 상한은 모든 OpenAI 키의 합계이고, 금액을 읽지 못한 OpenAI 사용이 이번 달에 있으면 그 풀도 `GRANT_UNMETERED`로 닫힌다.
+/// OpenAI 풀은 월 상한과 이번 달 미계량을 보지 않는다. 확인한 잔액·만료일과 그 풀에서 생긴 미계량만 본다(`GrantView::openai_open`).
 pub(crate) fn grant_statuses(policy: &Policy, ledger: &ApiLedger, accounts: &[Account], now: i64) -> Vec<aam_protocol::ApiCreditGrantStatus> {
-    let openai_open = api_total_used(accounts, ApiProvider::OpenAi, ledger.removed(ApiProvider::OpenAi), now) < policy.openai_api_monthly_limit_usd;
-    let openai_unmetered = api_unmetered(accounts, ApiProvider::OpenAi, ledger.openai_removed_unmetered, now);
     policy
         .api_credit_grants
         .iter()
@@ -332,13 +338,12 @@ pub(crate) fn grant_statuses(policy: &Policy, ledger: &ApiLedger, accounts: &[Ac
                 .fold((false, false), |(_, available), account| {
                     (true, available || match provider {
                         ApiProvider::Anthropic => api_key_under_cap(account, policy.api_credit_monthly_limit_usd, now),
-                        ApiProvider::OpenAi => openai_open,
+                        ApiProvider::OpenAi => true,
                     })
                 });
             let monthly_limit_reached = has_key && !has_available_key;
             let blocked = proactive_block(policy, provider, &view)
                 .or(if !has_key { Some("NO_KEY") } else { None })
-                .or(if provider == ApiProvider::OpenAi && openai_unmetered { Some("GRANT_UNMETERED") } else { None })
                 .or(if monthly_limit_reached { Some("MONTHLY_LIMIT") } else { None })
                 .or(if view.pace(now) < 1.0 { Some("AHEAD_OF_PACE") } else { None });
             let estimate_drift = grant.expiry_source == aam_protocol::ExpirySource::BillingEstimate
