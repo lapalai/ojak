@@ -30,10 +30,14 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-/// 해석 규칙이나 가격표(`PRICES`)가 바뀌면 올린다. 저장된 `cost`는 색인할 때 계산하므로, 올리지 않으면 이전 기록이 옛 가격(또는 ‘가격 모름’)으로 남는다.
+/// 해석 규칙이나 이미 있는 가격이 바뀌면 올린다. 올리면 색인을 비우고 원본 기록에서 다시 만들므로, 원본이 이미 지워진 기록은 사라진다.
+/// 새 모델 가격만 더할 때는 이것 대신 `PRICE_FILL`을 올린다.
 /// 3: Claude Fable·Mythos 5.2, OpenAI gpt-6.2-astra·gpt-6.2-sol 가격 추가.
 /// 4: Claude Opus 5.6 가격 추가.
 const INDEX_VERSION: i32 = 4;
+/// 새 모델 가격을 `PRICES`에 더하면 올린다. 색인은 그대로 두고 금액이 비어 있던 기록만 한 번 채운다.
+/// 1: OpenAI gpt-6.3-astra 가격 추가.
+const PRICE_FILL: i64 = 1;
 /// 기록 파일을 여는 규칙의 판. 바꾸면 이전 규칙으로 '읽을 수 없음' 표시된 파일을 한 번 다시 읽는다.
 /// 2: Windows에서 하드 링크(링크 수 2 이상) 기록도 연다.
 const OPEN_RULES: i64 = 2;
@@ -403,6 +407,7 @@ static PRICES: &[Price] = &[
     pl("gpt-5.6-terra", 2.0, 12.0, 0.2, 2.5, 272_000, false, (4.0, 18.0, 0.4, 5.0)),
     pl("gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25, 272_000, false, (0.4, 1.8, 0.04, 0.5)),
     pl("gpt-6-astra", 10.0, 50.0, 1.0, 12.5, 272_000, false, (20.0, 75.0, 2.0, 25.0)),
+    pl("gpt-6.3-astra", 8.0, 40.0, 0.4, 10.0, 272_000, false, (16.0, 60.0, 0.8, 20.0)),
     pl("gpt-6.2-astra", 8.0, 40.0, 0.4, 10.0, 272_000, false, (16.0, 60.0, 0.8, 20.0)),
     pl("gpt-6.2-sol", 2.0, 10.0, 0.1, 2.5, 272_000, false, (4.0, 15.0, 0.2, 5.0)),
     p("gpt-6-luna", 0.1, 0.5, 0.01, 0.125),
@@ -1061,6 +1066,31 @@ fn init_sync(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// 가격이 없어 금액이 빈 기록을 지금 가격표로 채운다. 색인에는 요청의 문맥 크기와 1시간 캐시 쓰기 구분이 없어서
+/// 문맥 크기는 입력·캐시 토큰의 합으로, 캐시 쓰기는 기본 쓰기 단가로 센다.
+fn fill_missing_costs(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT r.rk, m.name, r.inp, r.outp, r.cr, r.cw FROM records r JOIN models m ON m.id = r.model_id WHERE r.cost IS NULL",
+        )?;
+        let mut update = tx.prepare("UPDATE records SET cost = ?2 WHERE rk = ?1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (key, model): (i64, String) = (row.get(0)?, row.get(1)?);
+            let part = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+            let (inp, out, cr, cw) = (part(2)?, part(3)?, part(4)?, part(5)?);
+            let ctx = inp.saturating_add(cr).saturating_add(cw);
+            let rec = Rec { key, ts: 0, tool: 0, model: String::new(), session: 0, inp, out, cr, cw, cw1h: 0, ctx, recorded_cost: None, flags: 0, cost: None };
+            if let Some(cost) = price_cost(&model, &rec) {
+                update.execute(rusqlite::params![key, cost])?;
+            }
+        }
+    }
+    set_meta(&tx, "price_fill", PRICE_FILL)?;
+    tx.commit()
+}
+
 fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_millis(3000))?;
     conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
@@ -1084,6 +1114,9 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     if get_meta(conn, "open_rules") != OPEN_RULES {
         conn.execute("UPDATE files SET state=0, fail_size=-1, fail_mtime=-1 WHERE state=1", [])?;
         set_meta(conn, "open_rules", OPEN_RULES)?;
+    }
+    if get_meta(conn, "price_fill") != PRICE_FILL {
+        fill_missing_costs(conn)?;
     }
     Ok(())
 }
@@ -2607,6 +2640,33 @@ mod tests {
         let r = report(&index, None, now());
         assert_eq!(r.totals.unpriced_tokens, 0);
         assert!((r.totals.cost_usd.unwrap() - 4.0).abs() < 1e-9, "{:?}", r.totals.cost_usd);
+    }
+
+    /// 새 모델 가격이 더해지면 원본 기록이 이미 지워졌어도 색인을 비우지 않고 빈 금액만 채운다.
+    #[test]
+    fn new_prices_fill_missing_costs_without_dropping_records_whose_source_is_gone() {
+        let dir = Temp::new();
+        let root = dir.join("projects");
+        let file = root.join("p/a.jsonl");
+        let known = claude_msg("msg_1", "2026-08-04T00:00:01Z", (100_000, 0, 0, 0), 0).replace("claude-opus-5", "gpt-6.3-astra");
+        let long = claude_msg("msg_2", "2026-08-04T00:00:02Z", (1_000_000, 0, 0, 0), 0).replace("claude-opus-5", "gpt-6.3-astra");
+        let unknown = claude_msg("msg_3", "2026-08-04T00:00:03Z", (7, 0, 0, 0), 0).replace("claude-opus-5", "no-such-model");
+        write_lines(&file, &[known, long, unknown]);
+        {
+            let mut index = open(&dir);
+            drain(&mut index, &set_of(TOOL_CLAUDE, &root));
+        }
+        fs::remove_file(&file).unwrap();
+        let db = dir.join("index.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("UPDATE records SET cost = NULL; DELETE FROM meta WHERE k = 'price_fill'; DELETE FROM sync_dirty;").unwrap();
+        drop(conn);
+        let index = open(&dir);
+        let r = report(&index, None, now());
+        assert_eq!(r.totals.unpriced_tokens, 7);
+        assert!((r.totals.cost_usd.unwrap() - (0.8 + 16.0)).abs() < 1e-9, "{:?}", r.totals.cost_usd);
+        // 채운 두 기록만 허브로 다시 보낸다.
+        assert_eq!(dirty_rks(&db).len(), 2);
     }
 
     fn dirty_rks(db: &Path) -> Vec<i64> {

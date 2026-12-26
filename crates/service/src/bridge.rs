@@ -4979,7 +4979,9 @@ mod tests {
         let no_api = [key(false), justice.clone()];
         assert_eq!(choose(&no_api, "openai-codex", priced, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
         let unpriced = [key(true), justice.clone()];
-        assert_eq!(choose(&unpriced, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+        assert_eq!(choose(&unpriced, "openai-codex", "gpt-unpriced", None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+        // gpt-6.3-astra는 단가가 있으므로 API 병행을 받는다.
+        assert_eq!(choose(&unpriced, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
     }
 
     /// 구독 전용(`X-Ojak-Billing: subscription-only`): 한도가 확인된 여유 있는 구독만 받는다. 크레딧 fallback·크레딧 병행·API 키(기기·허브)·

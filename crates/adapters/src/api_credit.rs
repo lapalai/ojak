@@ -453,7 +453,7 @@ fn base_model(model: &str) -> Option<&'static str> {
 /// 변형은 단가표에 따로 있거나 없으므로 모르는 모델로 본다(추정할 수 없으면 쓰지 않는다).
 fn openai_base_model(model: &str) -> Option<&'static str> {
     const KNOWN: &[&str] = &[
-        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol",
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol",
         "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4",
     ];
     let m = model.strip_prefix("openai/").unwrap_or(model);
@@ -496,7 +496,7 @@ fn openai_rates(model: &str, prompt_tokens: u64) -> Option<Rates> {
     let long = prompt_tokens > LONG_CONTEXT_TOKENS;
     // (short input, short output, short cached, short 12h write), (long input, long output, long cached, long 12h write)
     let (short, long_rates): ((f64, f64, f64, f64), (f64, f64, f64, f64)) = match openai_base_model(model)? {
-        "gpt-6.2-astra" => ((8.0, 40.0, 0.40, 20.0), (16.0, 60.0, 0.80, 40.0)),
+        "gpt-6.3-astra" | "gpt-6.2-astra" => ((8.0, 40.0, 0.40, 20.0), (16.0, 60.0, 0.80, 40.0)),
         "gpt-6.2-sol" => ((2.0, 10.0, 0.10, 5.0), (4.0, 15.0, 0.20, 10.0)),
         "gpt-6-astra" => ((10.0, 50.0, 1.00, 25.0), (20.0, 75.0, 2.00, 50.0)),
         "gpt-6.1-sol" => ((2.0, 10.0, 0.10, 5.0), (4.0, 15.0, 0.20, 10.0)),
@@ -646,6 +646,9 @@ mod tests {
         assert!(near(cost_usd(OpenAi, "gpt-6.1-sol", usage).unwrap(), 29.20));
         // gpt-6.2-astra(2026-11-19 단가표) 긴 문맥: 16 + 60 + 0.80 + 40. gpt-6-astra와 단가가 다르다.
         assert!(near(cost_usd(OpenAi, "openai/gpt-6.2-astra", usage).unwrap(), 116.80));
+        // gpt-6.3-astra(2026-12-26 단가표)는 짧은·긴 문맥 모두 gpt-6.2-astra와 같다.
+        assert!(near(cost_usd(OpenAi, "gpt-6.3-astra", usage).unwrap(), 116.80));
+        assert!(near(cost_usd(OpenAi, "gpt-6.3-astra", edge_short()).unwrap(), 200_000.0 * 8.0 / 1e6 + 40.0));
         assert!(near(cost_usd(OpenAi, "gpt-6.2-sol", edge_short()).unwrap(), 200_000.0 * 2.0 / 1e6 + 10.0));
         // 272,000토큰 정확히는 짧은 문맥, 272,001부터 긴 문맥(요청 전체에 적용).
         let edge = |input: u64| Usage { input, output: 1_000_000, cache_read: 0, cache_write: 0 };
