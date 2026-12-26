@@ -19,4 +19,5 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 libc.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
 clap = { version = "4.5", features = ["derive"] }

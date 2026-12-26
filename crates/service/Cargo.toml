@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 aam-protocol = { path = "../protocol" }
 aam-adapters = { path = "../adapters" }
+aam-usage = { path = "../usage" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -28,3 +29,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+aam-usage = { path = "../usage", features = ["test-support"] }

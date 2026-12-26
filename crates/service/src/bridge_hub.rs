@@ -8,7 +8,7 @@
 use super::{finish, respond, ForwardFailure, Request};
 use aam_protocol::{
     hub::{access_value, normalize_url, ACCESS_ID_HEADER, ACCESS_SECRET_HEADER, MARKER_HEADER},
-    ApiError, Paths,
+    ApiError, CreditsState, Paths,
 };
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
@@ -30,7 +30,7 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 /// 기기 허브 연결 하나(`AAM_HOME/hub-client.json`). 기기 키와 서비스 토큰은 로그·상태·오류에 넣지 않는다.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct HubClient {
+pub(crate) struct HubClient {
     pub url: String,
     pub device_id: String,
     pub token: String,
@@ -49,6 +49,8 @@ pub(super) struct HubAccount {
     /// 허브가 알려 준 로그인 상태: `ok` · `unknown` · `failing`. 예전 허브라 값이 없거나 모르는 값이면 `unknown`.
     /// gateway를 다시 띄울지 정하는 연결 정보(`HubBinding`)에는 넣지 않는다.
     pub auth: String,
+    /// 허브 기기가 조회한 Codex 크레딧 관측. 예전 허브이거나 형식이 틀리면 `None`(크레딧으로 넘어가지 않는다).
+    pub credits: Option<CreditsState>,
 }
 
 /// 허브가 알려 준 API 키 계정 하나. 키·지문·이메일은 오지 않는다. `account_key`는 허브가 계산한 비식별 별칭이다.
@@ -70,13 +72,13 @@ pub(super) enum HubFailure {
 }
 
 /// 이 기기가 허브인지: `aam-hub setup`이 쓴 `AAM_HOME/hub.json`이 있다. 내용은 `aam-hub`만 읽는다.
-pub(super) fn is_hub_host(paths: &Paths) -> bool {
+pub(crate) fn is_hub_host(paths: &Paths) -> bool {
     paths.home.join("hub.json").is_file()
 }
 
 /// `AAM_HOME/hub-client.json`. 없거나 형식이 틀리면 허브를 쓰지 않는다.
 /// 기기 키와 서비스 토큰은 요청 헤더에 그대로 들어가므로 줄바꿈 같은 제어 문자를 받지 않는다.
-pub(super) fn read_hub_client(paths: &Paths) -> Option<HubClient> {
+pub(crate) fn read_hub_client(paths: &Paths) -> Option<HubClient> {
     let value: Value = serde_json::from_slice(&fs::read(paths.home.join("hub-client.json")).ok()?).ok()?;
     let text = |name: &str| value.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned);
     let client = HubClient { url: text("url")?, device_id: text("deviceId")?, token: text("token")?, access_id: text("accessClientId")?, access_secret: text("accessClientSecret")?, joined_at: value.get("joinedAt").and_then(Value::as_i64) };
@@ -116,8 +118,44 @@ fn read_limited(response: Response) -> Option<Vec<u8>> {
     (body.len() as u64 <= BODY_LIMIT).then_some(body)
 }
 
-/// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록. 구독 목록 해석은 API 계정 목록의 모양과 무관하다.
-pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubApiAccount>), HubFailure> {
+/// 허브 기기의 Codex·API 추가 과금 정책. 허브 계정(구독 계정의 크레딧, 허브 API 키)을 쓸지는 그 계정을 가진 허브가 정하고,
+/// 받는 기기는 자기 정책 대신 이 값을 따른다. 예전 허브라 값이 없거나 형식이 틀리면 `None`이고 받는 기기의 정책을 쓴다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct HubBilling {
+    /// `useCreditsAfterLimit`: 한도를 다 쓴 허브 Codex 계정의 크레딧으로 넘어가도 되는지.
+    pub credits: bool,
+    /// `codexCreditsParallel` && `useCreditsAfterLimit`: 한도가 남은 구독과 함께 크레딧 계정에 새 대화를 나눠 줘도 되는지.
+    pub credits_parallel: bool,
+    /// `useApiCreditAfterLimit`: 허브 Anthropic API 키로 넘어가도 되는지.
+    pub api: bool,
+    /// `useOpenaiApiAfterLimit`: 허브 OpenAI API 키로 넘어가도 되는지.
+    pub openai_api: bool,
+    /// `codexApiParallel` && `useOpenaiApiAfterLimit`: 한도가 남은 구독과 함께 허브 OpenAI API 키에 새 대화를 나눠 줘도 되는지.
+    pub openai_api_parallel: bool,
+}
+
+/// 허브 응답의 `billing`. 키가 없을 때만 예전 허브로 보고 `None`(받는 기기 정책)이다.
+/// 키는 있는데 형식이 틀렸거나 값이 빠졌으면 현행 허브의 읽기·전달 실패로 보고 모두 꺼짐(fail closed)이다.
+pub(super) fn parse_hub_billing(body: &Value) -> Option<HubBilling> {
+    let billing = body.get("billing")?;
+    let flag = |name: &str| billing.get(name).and_then(Value::as_bool);
+    let parsed = (|| {
+        let credits = flag("useCreditsAfterLimit")?;
+        let api = flag("useApiCreditAfterLimit")?;
+        let openai_api = flag("useOpenaiApiAfterLimit")?;
+        Some(HubBilling {
+            credits,
+            credits_parallel: flag("codexCreditsParallel")? && credits,
+            api,
+            openai_api,
+            openai_api_parallel: flag("codexApiParallel")? && openai_api,
+        })
+    })();
+    Some(parsed.unwrap_or_default())
+}
+
+/// 허브가 지금 내줄 수 있는 구독 계정과 API 키 계정 목록, 허브의 추가 과금 정책. 구독 목록 해석은 나머지 모양과 무관하다.
+pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubApiAccount>, Option<HubBilling>), HubFailure> {
     let response = hub_request(hub, Method::GET, "/hub/v1/accounts")
         .ok_or(HubFailure::Unreachable)?
         .timeout(Duration::from_secs(10))
@@ -134,14 +172,24 @@ pub(super) fn hub_accounts(hub: &HubClient) -> Result<(Vec<HubAccount>, Vec<HubA
     let body = read_limited(response).ok_or(HubFailure::Unreachable)?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| HubFailure::Unreachable)?;
     let accounts = parse_hub_accounts(&value).ok_or(HubFailure::Unreachable)?;
-    Ok((accounts, parse_hub_api_accounts(&value)))
+    Ok((accounts, parse_hub_api_accounts(&value), parse_hub_billing(&value)))
 }
 
 /// 허브에 요청 하나를 보내고 허브가 직접 만든 200 응답의 JSON을 돌려준다(`hub_accounts`와 같은 해석 규칙).
 /// 허브의 오류는 코드를 그대로 쓰고, 닿지 못하면 `HUB_UNREACHABLE`, Access 거절은 `HUB_ACCESS_DENIED`다.
 fn hub_call(hub: &HubClient, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    hub_call_within(hub, method, path, body, Duration::from_secs(10))
+}
+
+/// 기기 사용량 묶음 하나를 허브에 올린다(`POST /hub/v1/usage`). 본문이 수백 KB라 다른 호출보다 오래 기다린다.
+/// 허브가 직접 만든 200 응답만 성공이다. 형식 거절(`HUB_BAD_REQUEST`)도 실패로 돌려주므로 호출자는 묶음을 지우지 않는다.
+pub(crate) fn hub_post_usage(hub: &HubClient, body: &Value) -> Result<(), ApiError> {
+    hub_call_within(hub, Method::POST, "/hub/v1/usage", Some(body), Duration::from_secs(60)).map(|_| ())
+}
+
+fn hub_call_within(hub: &HubClient, method: Method, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, ApiError> {
     let unreachable = || ApiError::new("HUB_UNREACHABLE", "허브에 닿지 못했어요. 이 기기의 인터넷 연결과 허브 기기의 aam-hub serve, cloudflared가 켜져 있는지 확인해 주세요.");
-    let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(Duration::from_secs(10));
+    let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(timeout);
     if let Some(body) = body {
         request = request.header("Content-Type", "application/json").body(body.to_string());
     }
@@ -218,7 +266,7 @@ fn not_joined() -> ApiError {
 }
 
 /// 형식이 맞지 않는 응답은 빈 목록이 아니라 실패다(빈 목록으로 보면 떠 있는 gateway를 모두 내린다).
-fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
+pub(super) fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
     body.get("accounts")?.as_array()?.iter().map(|row| {
         let text = |name: &str| row.get(name).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)).map(str::to_owned);
         let id = text("id")?;
@@ -229,7 +277,8 @@ fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
             Some(state @ ("ok" | "unknown" | "failing")) => state,
             _ => "unknown",
         };
-        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned() })
+        let credits = row.get("credits").and_then(|value| serde_json::from_value(value.clone()).ok());
+        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned(), credits })
     }).collect()
 }
 

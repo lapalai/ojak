@@ -57,7 +57,7 @@ function name(value: unknown, path: string): string {
   if (typeof value !== "string" || value.length === 0) fail(path);
   return value;
 }
-function totals(value: UsageTotals, path: string): UsageTotals {
+export function totals(value: UsageTotals, path: string): UsageTotals {
   const cost: unknown = value.costUsd;
   if (cost !== null && (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0)) fail(`${path}.costUsd`);
   return {

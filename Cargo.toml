@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launcher", "crates/hub", "apps/desktop/src-tauri"]
-default-members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launcher", "crates/hub"]
+members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launcher", "crates/hub", "crates/usage", "apps/desktop/src-tauri"]
+default-members = ["crates/protocol", "crates/adapters", "crates/service", "crates/launcher", "crates/hub", "crates/usage"]
 
 [workspace.package]
-version = "0.39.0"
+version = "0.43.3"
 edition = "2021"
 license = "MIT"
 authors = ["lapal"]

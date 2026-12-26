@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aam-adapters"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "aam-protocol",
  "base64 0.22.1",
@@ -22,11 +22,12 @@ dependencies = [
 
 [[package]]
 name = "aam-hub"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "aam-protocol",
  "clap",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -35,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "aam-launcher"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "aam-adapters",
  "aam-protocol",
@@ -53,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aam-protocol"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "libc",
  "serde",
@@ -64,10 +65,11 @@ dependencies = [
 
 [[package]]
 name = "aam-service"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "aam-adapters",
  "aam-protocol",
+ "aam-usage",
  "chrono",
  "fs2",
  "libc",
@@ -78,6 +80,19 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "aam-usage"
+version = "0.43.3"
+dependencies = [
+ "aam-protocol",
+ "fs2",
+ "memchr",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 
@@ -110,15 +125,14 @@ dependencies = [
 
 [[package]]
 name = "ai-account-manager"
-version = "0.39.0"
+version = "0.43.3"
 dependencies = [
  "aam-launcher",
  "aam-protocol",
+ "aam-usage",
  "libc",
- "memchr",
  "parking_lot",
  "rfd",
- "rusqlite",
  "serde",
  "serde_json",
  "tauri",

@@ -201,6 +201,10 @@ export interface Policy {
   useOpenaiApiAfterLimit?: boolean;
   /// OpenAI API 월(UTC 달력월) 추정 사용액 상한(USD). Ojak의 보조 장치이며 OpenAI가 강제하는 상한이 아니다. 기본 50, 1~100000.
   openaiApiMonthlyLimitUsd?: number;
+  /// Codex 크레딧 병행: 한도를 다 썼지만 크레딧이 남은 Codex 계정을 한도가 남은 구독 계정과 함께 새 omp 대화에 쓴다. `useCreditsAfterLimit`도 켜져 있어야 한다. 기본 꺼짐.
+  codexCreditsParallel?: boolean;
+  /// OpenAI API 병행: OpenAI API 키를 Codex 구독 계정과 함께 새 omp 대화에 쓴다. `useOpenaiApiAfterLimit`도 켜져 있어야 하고 월 상한은 그대로다. 기본 꺼짐.
+  codexApiParallel?: boolean;
   /// `expiry-balanced` 모드에서 곧 사라질 API 크레딧을 새 omp 세션에 미리 쓰도록 허용한다. 기본 꺼짐. `useApiCreditAfterLimit`도 켜져 있어야 한다.
   balanceApiCredit?: boolean;
   /// 사용자가 직접 확인해 입력한 API 크레딧 풀 목록(풀마다 같은 Console 조직 잔액을 쓰는 키 묶음 + 금액·기간). Console 잔액을 읽은 값이 아니다. 없으면 빈 목록이다.

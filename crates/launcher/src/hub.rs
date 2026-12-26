@@ -613,8 +613,31 @@ struct StatusReport {
     /// 허브가 중계해 주는 API 키 수(공급자별). 예전 허브는 `apiAccounts`를 주지 않아 `None`이다.
     #[serde(skip_serializing_if = "Option::is_none")]
     api_accounts: Option<BTreeMap<String, u64>>,
+    /// 허브가 알려 준 추가 과금 옵트인(허브 계정의 크레딧·API 키에 적용). 예전 허브는 주지 않아 `None`이고, 그때 기기는 자기 설정을 쓴다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billing: Option<BTreeMap<String, bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// 허브 응답의 `billing` 중 불리언 값만. 없거나 객체가 아니면 `None`.
+fn hub_billing(body: &Value) -> Option<BTreeMap<String, bool>> {
+    let flags: BTreeMap<String, bool> = body.get("billing")?.as_object()?.iter().filter_map(|(name, value)| Some((name.clone(), value.as_bool()?))).collect();
+    (!flags.is_empty()).then_some(flags)
+}
+
+/// `hub status` 사람용 줄. 받는 기기가 허브 계정에 적용하는 값만 보여 준다.
+fn billing_line(flags: &BTreeMap<String, bool>) -> String {
+    let on = |name: &str| if flags.get(name).copied().unwrap_or(false) { "켜짐" } else { "꺼짐" };
+    let both = |opt_in: &str, parallel: &str| if flags.get(opt_in).copied().unwrap_or(false) && flags.get(parallel).copied().unwrap_or(false) { "켜짐" } else { "꺼짐" };
+    format!(
+        "허브 추가 과금(허브 계정에 적용): Codex 크레딧 {} · 크레딧 병행 {} · OpenAI API {} · API 병행 {} · Claude API {}",
+        on("useCreditsAfterLimit"),
+        both("useCreditsAfterLimit", "codexCreditsParallel"),
+        on("useOpenaiApiAfterLimit"),
+        both("useOpenaiApiAfterLimit", "codexApiParallel"),
+        on("useApiCreditAfterLimit"),
+    )
 }
 
 fn count_by_provider(body: &Value) -> Option<BTreeMap<String, u64>> {
@@ -665,6 +688,9 @@ fn format_status(report: &StatusReport) -> String {
             let parts: Vec<String> = api.iter().map(|(provider, count)| format!("{} {count}개", api_provider_label(provider))).collect();
             lines.push(format!("허브 API 키: {total}개 ({})", parts.join(", ")));
         }
+        if let Some(flags) = &report.billing {
+            lines.push(billing_line(flags));
+        }
     }
     if let Some(message) = &report.error {
         lines.push(message.clone());
@@ -674,7 +700,7 @@ fn format_status(report: &StatusReport) -> String {
 
 fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
     let Some(record) = read_client(paths)? else {
-        return Ok(StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, error: None });
+        return Ok(StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, billing: None, error: None });
     };
     let mut report = StatusReport {
         joined: true,
@@ -685,6 +711,7 @@ fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
         revoked: false,
         accounts: None,
         api_accounts: None,
+        billing: None,
         error: None,
     };
     let client = http_client()?;
@@ -699,6 +726,7 @@ fn build_status(paths: &Paths) -> Result<StatusReport, ApiError> {
             Some(counts) => {
                 report.accounts = Some(counts);
                 report.api_accounts = reply.json().as_ref().and_then(count_api_by_provider);
+                report.billing = reply.json().as_ref().and_then(hub_billing);
             }
             None => report.error = Some("허브 계정 목록 형식이 맞지 않아요.".into()),
         },
@@ -768,7 +796,7 @@ mod tests {
 
     #[test]
     fn status_text_never_contains_token_and_explains_states() {
-        let not_joined = StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, error: None };
+        let not_joined = StatusReport { joined: false, url: None, device_id: None, joined_at: None, reachable: false, revoked: false, accounts: None, api_accounts: None, billing: None, error: None };
         assert!(format_status(&not_joined).contains("연결돼 있지 않아요"));
         let mut accounts = BTreeMap::new();
         accounts.insert("anthropic".to_string(), 2);
@@ -782,6 +810,7 @@ mod tests {
             revoked: false,
             accounts: Some(accounts),
             api_accounts: Some(BTreeMap::from([("anthropic".to_string(), 2), ("openai".to_string(), 1)])),
+            billing: None,
             error: None,
         };
         let text = format_status(&ok);
@@ -790,6 +819,12 @@ mod tests {
         // 예전 허브(apiAccounts 없음)나 0개면 줄이 없다.
         assert!(!format_status(&StatusReport { api_accounts: None, ..ok.clone() }).contains("허브 API 키"));
         assert!(!format_status(&StatusReport { api_accounts: Some(BTreeMap::new()), ..ok.clone() }).contains("허브 API 키"));
+        assert!(!text.contains("허브 추가 과금"), "예전 허브는 과금 줄이 없다");
+        // 병행은 기존 옵트인과 함께 켜져야 켜짐이다.
+        let billing = hub_billing(&json!({"billing": {"useCreditsAfterLimit": true, "codexCreditsParallel": true, "useOpenaiApiAfterLimit": false, "codexApiParallel": true, "useApiCreditAfterLimit": false}}));
+        let with_billing = format_status(&StatusReport { billing, ..ok.clone() });
+        assert!(with_billing.contains("Codex 크레딧 켜짐 · 크레딧 병행 켜짐 · OpenAI API 꺼짐 · API 병행 꺼짐 · Claude API 꺼짐"), "{with_billing}");
+        assert!(hub_billing(&json!({})).is_none());
         let revoked = StatusReport { revoked: true, accounts: None, api_accounts: None, ..ok };
         assert!(format_status(&revoked).contains("폐기됐어요"));
         let value = serde_json::to_value(&revoked).unwrap();

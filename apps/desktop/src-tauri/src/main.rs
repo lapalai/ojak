@@ -957,6 +957,23 @@ async fn hub_host_info() -> Result<Value, ApiError> {
     .map_err(|_| ApiError::new("INTERNAL_ERROR", "허브 정보 처리 중 오류가 발생했어요."))?
 }
 
+/// 이 기기가 허브일 때 "허브 + 모든 기기" 토큰 사용량 합계(`aam-hub usage --json`). 기간은 `since_ms` 포함, `until_ms` 제외다.
+#[tauri::command]
+async fn hub_usage(since_ms: Option<i64>, until_ms: i64) -> Result<Value, ApiError> {
+    let exe = hub_host_binary()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["usage".to_owned(), "--json".to_owned()];
+        if let Some(since) = since_ms {
+            args.push(format!("--since={since}"));
+        }
+        args.push(format!("--until={until_ms}"));
+        let text = run_hub_program(exe, args, None)?;
+        hub_output(&text, |value| value.get("totals").is_some_and(Value::is_object) && value.get("devices").is_some_and(Value::is_array) && value.get("warnings").is_some_and(Value::is_array))
+    })
+    .await
+    .map_err(|_| ApiError::new("INTERNAL_ERROR", "허브 사용량 처리 중 오류가 발생했어요."))?
+}
+
 /// 새 기기용 초대 문자열(10분·1회용). 서비스 토큰이 들어 있어 화면이 복사용으로만 쓰고 남기지 않는다.
 #[tauri::command]
 async fn hub_pair() -> Result<Value, ApiError> {
@@ -2863,6 +2880,7 @@ fn main() {
             hub_join,
             hub_leave,
             hub_host_info,
+            hub_usage,
             hub_pair,
             hub_revoke,
             hub_request_start,

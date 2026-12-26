@@ -140,8 +140,17 @@ fn credits_of(members: &[&Account], policy: &Policy, now: i64) -> Option<Credits
 /// `used_usd`는 이 키의 사용액이다. Claude 키의 상한 도달은 묶음의 모든 키가 각자의 사용액으로 상한에 닿았을 때뿐이다(키마다 따로 적용하므로 다른 키·지운 키의 사용액은 보지 않는다).
 /// OpenAI 키는 같은 공급자로 등록한 **모든 키의 합계**(`total`)와 그 공급자의 상한으로 본다. 다른 공급자의 키는 섞지 않는다.
 /// `unmetered_any`는 같은 공급자 전체(지운 키 포함)에 이번 달 금액을 읽지 못한 요청이 있는지다. OpenAI 키는 이때 더는 쓰지 않으므로 상한에 닿은 것처럼 쉬는 상태로 보인다.
+/// 크레딧 풀에 든 OpenAI 키(`pool`)는 월 규칙 대신 그 풀의 확인한 잔액으로 본다.
 /// "지금 배정 중"(`api-credit`)인지는 구독 묶음 전체를 본 뒤에 `summaries`가 정한다.
-fn api_credit_of(members: &[&Account], provider: ApiProvider, policy: &Policy, now: i64, total: f64, unmetered_any: bool, mut result: AccountQuotaSummary) -> AccountQuotaSummary {
+#[allow(clippy::too_many_arguments)]
+fn api_credit_of(members: &[&Account], provider: ApiProvider, policy: &Policy, now: i64, total: f64, unmetered_any: bool, pool: Option<crate::scheduler::GrantView>, mut result: AccountQuotaSummary) -> AccountQuotaSummary {
+    let usable = members.iter().any(|a| a.enabled && a.auth_status == "authenticated");
+    if let (ApiProvider::OpenAi, Some(view)) = (provider, pool) {
+        let limit_reached = !view.openai_open();
+        result.api_credit = Some(ApiCreditSummary { provider: provider.id().into(), active: false, used_usd: view.used, limit_usd: view.budget, limit_reached, unmetered: view.unmetered > 0 });
+        result.kind = if !usable { "excluded" } else if limit_reached { "resting" } else { "available" }.into();
+        return result;
+    }
     let limit_usd = match provider {
         ApiProvider::Anthropic => policy.api_credit_monthly_limit_usd,
         ApiProvider::OpenAi => policy.openai_api_monthly_limit_usd,
@@ -156,7 +165,6 @@ fn api_credit_of(members: &[&Account], provider: ApiProvider, policy: &Policy, n
     let period = aam_adapters::api_credit::period_start(now);
     let unmetered = stopped || members.iter().any(|a| a.api_credit.as_ref().is_some_and(|state| state.period_start == period && state.unmetered_requests > 0));
     result.api_credit = Some(ApiCreditSummary { provider: provider.id().into(), active: false, used_usd: used, limit_usd, limit_reached, unmetered });
-    let usable = members.iter().any(|a| a.enabled && a.auth_status == "authenticated");
     result.kind = if !usable { "excluded" } else if limit_reached { "resting" } else { "available" }.into();
     result
 }
@@ -183,7 +191,8 @@ pub(crate) fn summaries_with(accounts: &[Account], policy: &Policy, blocks: &[Bl
         if members.iter().all(|a| a.tool == aam_adapters::api_credit::API_TOOL) {
             let provider = members.first().and_then(|a| ApiProvider::of(&a.provider)).unwrap_or(ApiProvider::Anthropic);
             let removed_unmetered = if provider == ApiProvider::OpenAi { ledger.openai_removed_unmetered } else { 0 };
-            return api_credit_of(members, provider, policy, now, totals(provider), crate::scheduler::api_unmetered(accounts, provider, removed_unmetered, now), result);
+            let pool = members.iter().find_map(|a| crate::scheduler::pool_of(policy, &a.id)).map(|grant| crate::scheduler::GrantView::of(grant, ledger, now));
+            return api_credit_of(members, provider, policy, now, totals(provider), crate::scheduler::api_unmetered(accounts, provider, removed_unmetered, now), pool, result);
         }
         result.credits = credits_of(members, policy, now);
         result.extra_usage = extra_usage_of(members, policy, now);

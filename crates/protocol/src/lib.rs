@@ -638,6 +638,16 @@ pub struct Policy {
     /// OpenAI API 키 fallback의 월(UTC 달력월) 추정 사용액 상한(USD). Ojak의 보조 장치이며 OpenAI가 강제하는 청구 상한이 아니다.
     #[serde(default = "default_openai_api_monthly_limit_usd")]
     pub openai_api_monthly_limit_usd: f64,
+    /// Codex 크레딧 병행 사용. 기본 꺼짐. `use_credits_after_limit`도 켜져 있어야 효과가 있다.
+    /// 켜면 omp 브릿지(`ojak-codex`)가 한도를 다 썼지만 신선한 크레딧 관측이 있는 Codex 계정을, 한도가 남은 구독 계정과 함께
+    /// 새 대화 후보로 올린다. 새 대화는 진행 중인 대화가 적은 쪽이 받고, 같으면 구독 → 크레딧 → API 순이다.
+    /// 구독 후보가 하나도 없으면 지금처럼 구독 → 크레딧 → API 순서로 넘어간다. 비대화형 `codex` 실행의 배정은 바꾸지 않는다.
+    #[serde(default)]
+    pub codex_credits_parallel: bool,
+    /// OpenAI API 키 병행 사용. 기본 꺼짐. `use_openai_api_after_limit`도 켜져 있어야 효과가 있고, 월 상한·차단·모델 단가 조건은 그대로다.
+    /// 켜면 omp 브릿지(`ojak-codex`)가 OpenAI API 키를 구독 계정과 함께 새 대화 후보로 올린다(순위는 `codex_credits_parallel`과 같다).
+    #[serde(default)]
+    pub codex_api_parallel: bool,
 }
 fn default_api_credit_monthly_limit_usd() -> f64 {
     200.0
@@ -676,6 +686,8 @@ impl Default for Policy {
             balance_api_credit: false,
             use_openai_api_after_limit: false,
             openai_api_monthly_limit_usd: default_openai_api_monthly_limit_usd(),
+            codex_credits_parallel: false,
+            codex_api_parallel: false,
         }
     }
 }

@@ -40,9 +40,11 @@ export function CreditSettings({ snapshot, online, masked, onReload, onClose }: 
   const [openaiEnabled, setOpenaiEnabled] = useState(Boolean(policy.useOpenaiApiAfterLimit));
   const openaiBaseLimit = base.openaiApiMonthlyLimitUsd ?? DEFAULT_OPENAI_API_LIMIT_USD;
   const [openaiLimit, setOpenaiLimit] = useState(String(openaiBaseLimit));
+  const [creditsParallel, setCreditsParallel] = useState(Boolean(policy.codexCreditsParallel));
+  const [apiParallel, setApiParallel] = useState(Boolean(policy.codexApiParallel));
   const stale = base.revision !== policy.revision;
   const apiLimitValue = Number(apiLimit);
-  const { apiLimitValid, openaiLimitValid, changed, patch } = paidPolicyPatch(base, { credits: creditsEnabled, extra: extraEnabled, apiEnabled, apiLimit, openaiEnabled, openaiLimit });
+  const { apiLimitValid, openaiLimitValid, changed, patch } = paidPolicyPatch(base, { credits: creditsEnabled, extra: extraEnabled, apiEnabled, apiLimit, openaiEnabled, openaiLimit, creditsParallel, apiParallel });
   const codex = groupAccounts(snapshot.accounts.filter(account => account.tool === "codex"));
   // 두 공급자의 키와 합계는 섞지 않는다. Claude 항목은 Claude 키만, OpenAI 항목은 OpenAI 키만 본다.
   const keys = apiAccounts(snapshot.accounts, "anthropic");
@@ -65,6 +67,7 @@ export function CreditSettings({ snapshot, online, masked, onReload, onClose }: 
     <div className="modal-body">
     <div className="rules paid-rules">
       <div className="rule"><div className="t">{t("policy.credits")}</div><div className="d">{t("policy.creditsDesc")} <strong>{t("policy.creditsWarn")}</strong></div><div className="ctl"><Switch checked={creditsEnabled} disabled={!online || action.pending} label={t("policy.credits")} onChange={setCreditsEnabled} /></div></div>
+      <div className="rule"><div className="t">{t("policy.creditsParallel")}</div><div className="d">{t("policy.creditsParallelDesc")}</div><div className="ctl"><Switch checked={creditsParallel} disabled={!online || action.pending || (!creditsEnabled && !creditsParallel)} label={t("policy.creditsParallel")} onChange={setCreditsParallel} /></div></div>
       <div className="rule"><div className="t">{t("policy.extraUsage")}</div><div className="d">{t("policy.extraUsageDesc")} <strong>{t("policy.extraUsageWarn")}</strong></div><div className="ctl"><Switch checked={extraEnabled} disabled={!online || action.pending} label={t("policy.extraUsage")} onChange={setExtraEnabled} /></div></div>
       <div className="rule"><div className="t">{t("policy.apiCredit")}</div><div className="d">{t("policy.apiCreditDesc")} <strong>{t("policy.apiCreditWarn")}</strong></div><div className="ctl"><Switch checked={apiEnabled} disabled={!online || action.pending || (keys.length === 0 && !apiEnabled)} label={t("policy.apiCredit")} onChange={setApiEnabled} /></div></div>
     </div>
@@ -84,6 +87,7 @@ export function CreditSettings({ snapshot, online, masked, onReload, onClose }: 
     </div>
     <div className="rules paid-rules">
       <div className="rule"><div className="t">{t("policy.openaiApi")}</div><div className="d">{t("policy.openaiApiDesc")} <strong>{t("policy.openaiApiWarn")}</strong></div><div className="ctl"><Switch checked={openaiEnabled} disabled={!online || action.pending || (openaiKeys.length === 0 && !openaiEnabled)} label={t("policy.openaiApi")} onChange={setOpenaiEnabled} /></div></div>
+      <div className="rule"><div className="t">{t("policy.apiParallel")}</div><div className="d">{t("policy.apiParallelDesc")}</div><div className="ctl"><Switch checked={apiParallel} disabled={!online || action.pending || (!openaiEnabled && !apiParallel)} label={t("policy.apiParallel")} onChange={setApiParallel} /></div></div>
     </div>
     <div className="api-credit-settings">
       <label className="api-credit-limit">{t("policy.openaiApiLimit")} <input type="number" min={MIN_OPENAI_API_LIMIT_USD} max={MAX_OPENAI_API_LIMIT_USD} step={1} value={openaiLimit} aria-label={t("policy.openaiApiLimitAria")} aria-invalid={!openaiLimitValid} disabled={!online || action.pending} onChange={event => setOpenaiLimit(event.target.value)} />USD</label>
