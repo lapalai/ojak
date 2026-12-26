@@ -2452,10 +2452,9 @@ mod tests {
         })
         .join()
         .unwrap();
-        // THREAD_MODE_BACKGROUND_BEGIN lowers CPU, I/O and memory priority; GetThreadPriority then reports -4
-        // (below THREAD_PRIORITY_LOWEST). Without it the thread stays at THREAD_PRIORITY_NORMAL (0).
-        assert_eq!(priority, -4);
-        assert!(priority < THREAD_PRIORITY_NORMAL);
+        // THREAD_MODE_BACKGROUND_BEGIN lowers CPU, I/O and memory priority. The reported value depends on the
+        // machine (-4 on a desktop PC, -2 on a CI runner); without it the thread stays at THREAD_PRIORITY_NORMAL (0).
+        assert!(priority < THREAD_PRIORITY_NORMAL, "{priority}");
     }
 
     #[cfg(target_os = "macos")]
