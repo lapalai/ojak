@@ -4937,51 +4937,51 @@ mod tests {
         let now = 1_000_000_000_000;
         let fresh = 900_000;
         let none = HashMap::new();
-        // 사고 상황: justice 82%(구독 여유), liopark12 100% 소진 + 신선한 크레딧 관측.
-        let justice = candidate("justice", vec![bucket("7d", None, 82.0, 5 * DAY, now)]);
-        let credits = |parallel: bool| Candidate { paid_fallback: Some(fresh), parallel, ..candidate("liopark12", vec![bucket("7d", None, 100.0, DAY, now)]) };
+        // plan은 82%(구독 여유), credit은 100% 소진 + 신선한 크레딧 관측.
+        let plan = candidate("plan", vec![bucket("7d", None, 82.0, 5 * DAY, now)]);
+        let credits = |parallel: bool| Candidate { paid_fallback: Some(fresh), parallel, ..candidate("credit", vec![bucket("7d", None, 100.0, DAY, now)]) };
         let model = "gpt-6.3-astra";
         // 병행이 꺼져 있으면 지금처럼 구독 계정만 받는다.
-        let off = [justice.clone(), credits(false)];
+        let off = [plan.clone(), credits(false)];
         assert_eq!(choose(&off, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
-        let busy_justice = HashMap::from([("other".to_owned(), Sticky { key: "justice".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
-        assert_eq!(choose(&off, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
+        let busy_plan = HashMap::from([("other".to_owned(), Sticky { key: "plan".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
+        assert_eq!(choose(&off, "openai-codex", model, None, true, &busy_plan, &[], &[], 5.0, now), Some(0));
         // 켜면 두 계정 모두 새 대화를 받는다: 진행 중인 대화가 같으면 구독이 먼저, 구독 쪽이 더 바쁘면 크레딧.
-        let on = [justice.clone(), credits(true)];
+        let on = [plan.clone(), credits(true)];
         assert_eq!(choose(&on, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
-        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
-        let busy_credits = HashMap::from([("other".to_owned(), Sticky { key: "liopark12".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_plan, &[], &[], 5.0, now), Some(1));
+        let busy_credits = HashMap::from([("other".to_owned(), Sticky { key: "credit".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
         assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_credits, &[], &[], 5.0, now), Some(0));
         // 5시간 과열인 구독 계정이어도 대화 수가 우선이다(번갈아 받는다).
-        let hot = [candidate("justice", vec![bucket("5h", None, 90.0, 3_600_000, now), bucket("7d", None, 82.0, 5 * DAY, now)]), credits(true)];
+        let hot = [candidate("plan", vec![bucket("5h", None, 90.0, 3_600_000, now), bucket("7d", None, 82.0, 5 * DAY, now)]), credits(true)];
         assert_eq!(choose(&hot, "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(0));
         // 크레딧 계정에 붙은 대화는 쉬었다 와도 그 계정에 남는다(여유량 이동 대상이 아니다).
-        let idle = HashMap::from([("s".to_owned(), Sticky { key: "liopark12".into(), model: model.into(), cwd: None, last_used: now - STICKY_MOVE_IDLE_MS, requests: 4 })]);
+        let idle = HashMap::from([("s".to_owned(), Sticky { key: "credit".into(), model: model.into(), cwd: None, last_used: now - STICKY_MOVE_IDLE_MS, requests: 4 })]);
         assert_eq!(choose(&on, "openai-codex", model, Some("s"), true, &idle, &[], &[], 5.0, now), Some(1));
         // 크레딧 관측이 낡았거나(paid_cover 실패) 크레딧 계정이 차단됐으면 병행하지 않는다.
         let mut old = bucket("7d", None, 100.0, DAY, now - 2 * fresh);
         old.observed_at = now - 2 * fresh;
-        let stale = [justice.clone(), Candidate { paid_fallback: Some(fresh), parallel: true, ..candidate("liopark12", vec![old]) }];
-        assert_eq!(choose(&stale, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
-        let blocks = [Block { key: "liopark12".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
-        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_justice, &blocks, &[], 5.0, now), Some(0));
+        let stale = [plan.clone(), Candidate { paid_fallback: Some(fresh), parallel: true, ..candidate("credit", vec![old]) }];
+        assert_eq!(choose(&stale, "openai-codex", model, None, true, &busy_plan, &[], &[], 5.0, now), Some(0));
+        let blocks = [Block { key: "credit".into(), scope: None, until: now + 60_000, observed_at: now, reason: "test".into(), quota: false, estimate: false }];
+        assert_eq!(choose(&on, "openai-codex", model, None, true, &busy_plan, &blocks, &[], 5.0, now), Some(0));
         // 구독 후보가 하나도 없으면 병행과 무관하게 기존 순서(크레딧 → API)다.
         let key = |parallel: bool| Candidate { parallel, ..api_key_candidate("openai|openai-apikey:aaaaaaaaaaaa", Some(fresh)) };
         let priced = "gpt-6.2-astra";
         assert_eq!(choose(&[key(true), credits(true)], "openai-codex", priced, None, true, &none, &[], &[], 5.0, now), Some(1));
         // API 병행: 구독·크레딧·API 셋이 같은 대화 수면 구독 → 크레딧 → API, 나머지가 바쁘면 API도 받는다.
-        let all = [key(true), credits(true), justice.clone()];
+        let all = [key(true), credits(true), plan.clone()];
         assert_eq!(choose(&all, "openai-codex", priced, None, true, &none, &[], &[], 5.0, now), Some(2));
-        let mut both_busy = busy_justice.clone();
-        both_busy.insert("third".to_owned(), Sticky { key: "liopark12".into(), model: priced.into(), cwd: None, last_used: now, requests: 1 });
+        let mut both_busy = busy_plan.clone();
+        both_busy.insert("third".to_owned(), Sticky { key: "credit".into(), model: priced.into(), cwd: None, last_used: now, requests: 1 });
         assert_eq!(choose(&all, "openai-codex", priced, None, true, &both_busy, &[], &[], 5.0, now), Some(0));
         // API 병행이 꺼진 키는 구독이 있으면 받지 않고, 단가를 모르는 모델에도 쓰지 않는다.
-        let no_api = [key(false), justice.clone()];
-        assert_eq!(choose(&no_api, "openai-codex", priced, None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
-        let unpriced = [key(true), justice.clone()];
-        assert_eq!(choose(&unpriced, "openai-codex", "gpt-unpriced", None, true, &busy_justice, &[], &[], 5.0, now), Some(1));
+        let no_api = [key(false), plan.clone()];
+        assert_eq!(choose(&no_api, "openai-codex", priced, None, true, &busy_plan, &[], &[], 5.0, now), Some(1));
+        let unpriced = [key(true), plan.clone()];
+        assert_eq!(choose(&unpriced, "openai-codex", "gpt-unpriced", None, true, &busy_plan, &[], &[], 5.0, now), Some(1));
         // gpt-6.3-astra는 단가가 있으므로 API 병행을 받는다.
-        assert_eq!(choose(&unpriced, "openai-codex", model, None, true, &busy_justice, &[], &[], 5.0, now), Some(0));
+        assert_eq!(choose(&unpriced, "openai-codex", model, None, true, &busy_plan, &[], &[], 5.0, now), Some(0));
     }
 
     /// 구독 전용(`X-Ojak-Billing: subscription-only`): 한도가 확인된 여유 있는 구독만 받는다. 크레딧 fallback·크레딧 병행·API 키(기기·허브)·
@@ -4998,16 +4998,16 @@ mod tests {
             let pool: Vec<Candidate> = rows.into_iter().map(|(candidate, _)| candidate).collect();
             choose(&pool, "openai-codex", model, Some("s"), true, stickies, &[], &[], reserve, now).map(|index| pool[index].key.clone())
         };
-        let roomy = candidate("justice", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
-        let credits = Candidate { paid_fallback: Some(fresh), parallel: true, ..candidate("liopark12", vec![bucket("7d", None, 100.0, DAY, now)]) };
+        let roomy = candidate("plan", vec![bucket("7d", None, 40.0, 5 * DAY, now)]);
+        let credits = Candidate { paid_fallback: Some(fresh), parallel: true, ..candidate("credit", vec![bucket("7d", None, 100.0, DAY, now)]) };
         let device_key = Candidate { parallel: true, ..api_key_candidate("openai|openai-apikey:aaaaaaaaaaaa", Some(fresh)) };
         let hub_key = Candidate { key: "openai|hub-api:bbbbbbbbbbbb".into(), ..device_key.clone() };
         let proactive = Candidate { proactive: Some(Proactive { pool: "p".into(), pace: 9.0, remaining_usd: 100.0 }), balanced: true, ..device_key.clone() };
         // 허용: 여유 있고 신선한 구독 계정. 크레딧·API가 함께 있어도 구독만 받는다(병행이 켜져 있어도).
-        assert_eq!(pick(&[credits.clone(), device_key.clone(), hub_key.clone(), proactive.clone(), roomy.clone()], 0.0, &none).as_deref(), Some("justice"));
+        assert_eq!(pick(&[credits.clone(), device_key.clone(), hub_key.clone(), proactive.clone(), roomy.clone()], 0.0, &none).as_deref(), Some("plan"));
         // 진행 중 대화가 크레딧 계정에 붙어 있어도 구독 전용 요청은 그 계정을 쓰지 않는다.
-        let stuck = HashMap::from([("s".to_owned(), Sticky { key: "liopark12".into(), model: model.into(), cwd: None, last_used: now, requests: 3 })]);
-        assert_eq!(pick(&[credits.clone(), roomy.clone()], 0.0, &stuck).as_deref(), Some("justice"));
+        let stuck = HashMap::from([("s".to_owned(), Sticky { key: "credit".into(), model: model.into(), cwd: None, last_used: now, requests: 3 })]);
+        assert_eq!(pick(&[credits.clone(), roomy.clone()], 0.0, &stuck).as_deref(), Some("plan"));
         // 거절: 구독이 모두 소진이면 크레딧·기기 API·허브 API·선제 API 어느 것으로도 넘어가지 않는다.
         assert_eq!(pick(&[credits.clone(), device_key.clone(), hub_key.clone(), proactive.clone()], 0.0, &none), None);
         assert_eq!(pick(&[credits.clone()], 0.0, &stuck), None);
