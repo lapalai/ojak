@@ -3072,9 +3072,9 @@ impl Bridge {
     }
 
     /// 초기화권 자동 사용 결과 한 줄. 비식별 계정 별칭과 고정 코드만 남긴다.
-    pub(crate) fn log_coupon(&self, account: &Account, reason: &str, state: &str, code: &str) {
+    pub(crate) fn log_coupon(&self, account: &Account, state: &str, code: &str) {
         let key = native::identity(account).map_or_else(|| "-".to_owned(), |(_, identity)| account_key(&identity));
-        self.write_log_line(&format!("{} bridge/coupon account={key} reason={reason} outcome={state} code={code}", now_ms()));
+        self.write_log_line(&format!("{} bridge/coupon account={key} outcome={state} code={code}", now_ms()));
     }
 
     fn write_log_line(&self, line: &str) {
