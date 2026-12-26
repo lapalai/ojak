@@ -42,9 +42,10 @@ export function CreditSettings({ snapshot, online, masked, onReload, onClose }: 
   const [openaiLimit, setOpenaiLimit] = useState(String(openaiBaseLimit));
   const [creditsParallel, setCreditsParallel] = useState(Boolean(policy.codexCreditsParallel));
   const [apiParallel, setApiParallel] = useState(Boolean(policy.codexApiParallel));
+  const [autoReset, setAutoReset] = useState(Boolean(policy.codexAutoReset));
   const stale = base.revision !== policy.revision;
   const apiLimitValue = Number(apiLimit);
-  const { apiLimitValid, openaiLimitValid, changed, patch } = paidPolicyPatch(base, { credits: creditsEnabled, extra: extraEnabled, apiEnabled, apiLimit, openaiEnabled, openaiLimit, creditsParallel, apiParallel });
+  const { apiLimitValid, openaiLimitValid, changed, patch } = paidPolicyPatch(base, { credits: creditsEnabled, extra: extraEnabled, apiEnabled, apiLimit, openaiEnabled, openaiLimit, creditsParallel, apiParallel, autoReset });
   const codex = groupAccounts(snapshot.accounts.filter(account => account.tool === "codex"));
   // 두 공급자의 키와 합계는 섞지 않는다. Claude 항목은 Claude 키만, OpenAI 항목은 OpenAI 키만 본다.
   const keys = apiAccounts(snapshot.accounts, "anthropic");
@@ -66,6 +67,7 @@ export function CreditSettings({ snapshot, online, masked, onReload, onClose }: 
     <form onSubmit={event => { event.preventDefault(); save(); }}>
     <div className="modal-body">
     <div className="rules paid-rules">
+      <div className="rule"><div className="t">{t("policy.autoReset")}</div><div className="d">{t("policy.autoResetDesc")}</div><div className="ctl"><Switch checked={autoReset} disabled={!online || action.pending} label={t("policy.autoReset")} onChange={setAutoReset} /></div></div>
       <div className="rule"><div className="t">{t("policy.credits")}</div><div className="d">{t("policy.creditsDesc")} <strong>{t("policy.creditsWarn")}</strong></div><div className="ctl"><Switch checked={creditsEnabled} disabled={!online || action.pending} label={t("policy.credits")} onChange={setCreditsEnabled} /></div></div>
       <div className="rule"><div className="t">{t("policy.creditsParallel")}</div><div className="d">{t("policy.creditsParallelDesc")}</div><div className="ctl"><Switch checked={creditsParallel} disabled={!online || action.pending || (!creditsEnabled && !creditsParallel)} label={t("policy.creditsParallel")} onChange={setCreditsParallel} /></div></div>
       <div className="rule"><div className="t">{t("policy.extraUsage")}</div><div className="d">{t("policy.extraUsageDesc")} <strong>{t("policy.extraUsageWarn")}</strong></div><div className="ctl"><Switch checked={extraEnabled} disabled={!online || action.pending} label={t("policy.extraUsage")} onChange={setExtraEnabled} /></div></div>

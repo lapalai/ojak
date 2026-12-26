@@ -220,7 +220,14 @@ pub(crate) struct Candidate {
     /// 병행 사용 옵트인(Codex 전용, `codexCreditsParallel`·`codexApiParallel`)이 이 후보의 추가 과금 경로를 열었는지.
     /// 켜져 있으면 한도가 남은 구독 후보가 있을 때도 `choose`가 이 후보를 새 대화 후보에 함께 올린다(`parallel_pool`).
     pub parallel: bool,
+    /// 이 계정에서 곧 만료되는 초기화권의 만료 시각(`codexAutoReset`). 있으면 만료 전에 한도를 쓰도록 새 대화를 먼저 받는다.
+    pub coupon_expires_at: Option<i64>,
 }
+
+/// 초기화권 만료가 이 시간 안이면 그 계정을 먼저 쓴다(주간 한도 한 주기).
+const COUPON_WINDOW_MS: i64 = 7 * 86_400_000;
+/// 초기화권 우선 배정으로 한 계정에 몰아 주는 진행 중 대화 수. 넘으면 기존 순서로 나눠 요청 속도 제한을 피한다.
+const COUPON_ACTIVE_MAX: usize = 4;
 
 /// 선제 사용이 열린 API 크레딧 후보의 판정 입력. 그 키가 속한 풀 기준의 값이며 Console 잔액이 아니다.
 #[derive(Debug, Clone, PartialEq)]
@@ -851,10 +858,14 @@ pub(crate) fn choose(
         scheduler::use_before_reset(candidate.buckets.iter().filter(|bucket| scheduler::applies(bucket, model)), reserve, candidate.use_before_reset_ms, now)
     };
     // 병행 후보는 한도를 이미 다 썼거나(크레딧) 한도가 없어서(API) 여유량으로 거르지 않는다.
+    // 곧 만료되는 초기화권이 있는 구독 계정. 한도를 다 써야 초기화권이 값을 하므로 안전 여유량 안쪽까지 쓴다.
+    let coupon = |index: usize| -> Option<i64> {
+        candidates[index].coupon_expires_at.filter(|at| !parallel.contains(&index) && *at > now && *at - now <= COUPON_WINDOW_MS)
+    };
     let roomy: Vec<usize> = eligible
         .iter()
         .copied()
-        .filter(|index| !in_reserve(&candidates[*index].buckets, model, reserve) || rush(*index).is_some() || parallel.contains(index))
+        .filter(|index| !in_reserve(&candidates[*index].buckets, model, reserve) || rush(*index).is_some() || coupon(*index).is_some() || parallel.contains(index))
         .collect();
     if let Some(sticky) = session.and_then(|id| stickies.get(id)) {
         if now - sticky.last_used < STICKY_MS {
@@ -869,6 +880,7 @@ pub(crate) fn choose(
                     && !parallel.contains(&index)
                     && in_reserve(&candidates[index].buckets, model, reserve)
                     && rush(index).is_none()
+                    && coupon(index).is_none()
                     && roomy.iter().any(|other| *other != index && !candidates[*other].api_credit);
                 if !movable {
                     return Some(index);
@@ -886,6 +898,15 @@ pub(crate) fn choose(
     // 공급자 수동 배정: 진행 중인 대화(위 sticky)는 그대로 두고, 새 대화는 고정 계정이 받을 수 있으면 그 계정으로.
     // 고정 계정이 소진·차단·여유량 부족이면 pool에 없으므로 아래 자동 선택으로 넘어간다.
     if let Some(index) = pool.iter().copied().find(|index| candidates[*index].pinned) {
+        return Some(index);
+    }
+    // 초기화권이 먼저 만료되는 계정부터 새 대화를 준다. 5시간 한도가 과열됐거나 이미 대화가 몰려 있으면 아래 기존 순서로 나눈다.
+    if let Some(index) = pool
+        .iter()
+        .copied()
+        .filter(|index| coupon(*index).is_some() && primary_used(&candidates[*index].buckets, model) < HOT_PRIMARY_PERCENT && active(&candidates[*index].key) < COUPON_ACTIVE_MAX)
+        .min_by_key(|index| coupon(*index))
+    {
         return Some(index);
     }
     let balanced = pool.iter().any(|index| candidates[*index].balanced);
@@ -1098,6 +1119,8 @@ struct State {
     broker_known: Option<BrokerIdentities>,
     /// 허브에서 마지막으로 받은 계정 목록과 그때의 연결. 허브에 잠깐 닿지 못해도 떠 있는 gateway를 유지하는 데 쓴다.
     hub_known: Option<(HubClient, Vec<HubAccount>)>,
+    /// 이 기기 로그인별(계정 ID) 가장 이른 초기화권 만료 시각. `codexAutoReset`이 켜진 동안만 채운다.
+    coupons: HashMap<String, i64>,
     /// 허브가 마지막으로 알려 준 API 키 계정과 그때의 연결. 이 기기에는 gateway도 키도 없고, 요청마다 후보로만 올린다(`candidates`).
     /// 허브에 잠깐 닿지 못해도 유지하고, 허브가 이 기기를 거절하거나 허브를 떠나면 비운다.
     hub_api: Option<(HubClient, Vec<HubApiAccount>)>,
@@ -2493,6 +2516,7 @@ impl Bridge {
         let missing_subscription = provider == "anthropic" && missing_claude_gateway(accounts, &state.gateways);
         let state = &mut *state;
         let hub_known = state.hub_known.as_ref().map(|(_, accounts)| accounts);
+        let coupons = &state.coupons;
         // 허브 계정의 추가 과금(크레딧·API 키)은 그 계정을 가진 허브의 정책을 따른다. 예전 허브면 이 기기 정책을 쓴다.
         let hub_billing = state.hub_billing;
         let mut found: Vec<(Candidate, u16)> = state
@@ -2517,7 +2541,7 @@ impl Bridge {
                         .filter(|(_, view)| balance && usable && view.state == scheduler::GrantState::Active && view.unmetered == 0)
                         .map(|(pool, view)| Proactive { pool, pace: view.pace(now), remaining_usd: view.remaining });
                     let parallel = usable && api == ApiProvider::OpenAi && paid.openai_api_parallel;
-                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel }
+                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel, coupon_expires_at: None }
                 } else {
                     let (buckets, enabled, pinned, paid_fallback) = account_view(gateway, accounts, pin, paid, now);
                     // 허브 Codex 계정의 크레딧은 허브 정책만 본다(이 기기의 같은 계정 관측·정책으로 열거나 닫지 않는다).
@@ -2528,8 +2552,12 @@ impl Bridge {
                     // 이 계정 플랜이 요청 모델을 내주지 않으면 이 요청에서는 배정하지 않는다(배정 제외와 같게 다룬다).
                     let serves = gateway.models.as_ref().is_none_or(|models| models.contains(model));
                     // Codex 크레딧만 병행 대상이다(Claude 추가 사용량은 아니다).
+                    let coupon_expires_at = match &gateway.hub {
+                        Some(binding) => hub_known.and_then(|known| known.iter().find(|account| account.id == binding.account)).and_then(|account| account.coupon_expires_at),
+                        None => gateway.native_account.as_ref().and_then(|id| coupons.get(id)).copied(),
+                    };
                     let parallel = credits_parallel && gateway.provider == "openai-codex" && paid_fallback.is_some();
-                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel }
+                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel, coupon_expires_at }
                 };
                 (candidate, gateway.port)
             })
@@ -2554,7 +2582,7 @@ impl Bridge {
                 };
                 let healthy = reached && state.hub_api_unhealthy.get(&key).is_none_or(|until| *until <= now);
                 found.push((
-                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && openai_parallel },
+                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && openai_parallel, coupon_expires_at: None },
                     0,
                 ));
             }
@@ -3038,6 +3066,17 @@ impl Bridge {
 
 
     /// 요청 요약 한 줄. 이메일·조직·프롬프트·토큰은 기록하지 않는다.
+    /// 초기화권 자동 사용이 켜진 이 기기 계정의 가장 이른 만료 시각을 통째로 바꾼다.
+    pub(crate) fn set_coupons(&self, coupons: HashMap<String, i64>) {
+        self.state().coupons = coupons;
+    }
+
+    /// 초기화권 자동 사용 결과 한 줄. 비식별 계정 별칭과 고정 코드만 남긴다.
+    pub(crate) fn log_coupon(&self, account: &Account, reason: &str, state: &str, code: &str) {
+        let key = native::identity(account).map_or_else(|| "-".to_owned(), |(_, identity)| account_key(&identity));
+        self.write_log_line(&format!("{} bridge/coupon account={key} reason={reason} outcome={state} code={code}", now_ms()));
+    }
+
     fn write_log_line(&self, line: &str) {
         append_log_line(&self.paths.home, line);
     }
@@ -4592,6 +4631,7 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
     let stored = bridge.service.lock().and_then(|store| accounts(&store.connection)).unwrap_or_default();
     let billing = bridge.service.lock().and_then(|store| policy(&store.connection)).ok();
     let billing = hub_billing_json(billing.as_ref());
+    let coupons = bridge.state().coupons.clone();
     let mut accounts: Vec<Value> = bridge.native_sources.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .map(|(id, source)| {
             let mut row = json!({
@@ -4600,6 +4640,9 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
             });
             if let Some(credits) = stored.iter().find(|account| &account.id == id).and_then(|account| account.credits.as_ref()) {
                 row["credits"] = json!(credits);
+            }
+            if let Some(expires_at) = coupons.get(id) {
+                row["couponExpiresAt"] = json!(expires_at);
             }
             row
         })
@@ -4834,7 +4877,7 @@ mod tests {
         }
     }
     fn candidate(key: &str, buckets: Vec<QuotaBucket>) -> Candidate {
-        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0, parallel: false }
+        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0, parallel: false, coupon_expires_at: None }
     }
     const DAY: i64 = 86_400_000;
 
@@ -4930,6 +4973,32 @@ mod tests {
         // 모델 전용 한도 소진은 공용 크레딧이 대신 받지 않는다.
         let model_only = Candidate { paid_fallback: Some(fresh), ..candidate("paid", vec![bucket("7d", None, 20.0, 5 * DAY, now), bucket("spark", Some("fable"), 100.0, DAY, now)]) };
         assert_eq!(choose(&[model_only], "anthropic", "claude-fable-5-1", None, true, &none, &[], &[], 0.0, now), None);
+    }
+
+    #[test]
+    fn an_expiring_coupon_pulls_new_conversations_until_it_is_busy_hot_or_exhausted() {
+        let now = 1_000_000_000_000;
+        let model = "gpt-6.3-astra";
+        let coupon = |used: f64, after: i64| Candidate { coupon_expires_at: Some(now + after), ..candidate("z-coupon", vec![bucket("7d", None, used, 5 * DAY, now)]) };
+        let plan = candidate("plan", vec![bucket("7d", None, 10.0, 2 * DAY, now)]);
+        let pick = |candidates: &[Candidate], session: Option<&str>, stickies: &HashMap<String, Sticky>| choose(candidates, "openai-codex", model, session, true, stickies, &[], &[], 5.0, now);
+        let none = HashMap::new();
+        assert_eq!(pick(&[plan.clone(), coupon(60.0, 2 * DAY)], None, &none), Some(1));
+        assert_eq!(pick(&[plan.clone(), coupon(97.0, 2 * DAY)], None, &none), Some(1), "안전 여유량 안쪽까지 쓴다");
+        assert_eq!(pick(&[plan.clone(), coupon(60.0, 8 * DAY)], None, &none), Some(0), "만료가 멀다");
+        assert_eq!(pick(&[plan.clone(), coupon(60.0, -1)], None, &none), Some(0), "이미 만료됐다");
+        assert_eq!(pick(&[plan.clone(), coupon(100.0, 2 * DAY)], None, &none), Some(0), "한도를 다 썼다");
+        let hot = Candidate { coupon_expires_at: Some(now + DAY), ..candidate("z-coupon", vec![bucket("5h", None, 95.0, 3_600_000, now), bucket("7d", None, 60.0, 5 * DAY, now)]) };
+        assert_eq!(pick(&[plan.clone(), hot], None, &none), Some(0), "5시간 한도 과열");
+        let sticky = |key: &str, idle: i64| Sticky { key: key.into(), model: model.into(), cwd: None, last_used: now - idle, requests: 1 };
+        let busy: HashMap<String, Sticky> = (0..COUPON_ACTIVE_MAX).map(|n| (n.to_string(), sticky("z-coupon", 0))).collect();
+        assert_eq!(pick(&[plan.clone(), coupon(60.0, 2 * DAY)], None, &busy), Some(0), "한 계정에 몰리지 않는다");
+        let running = HashMap::from([("s".to_owned(), sticky("plan", 0))]);
+        assert_eq!(pick(&[plan.clone(), coupon(60.0, 2 * DAY)], Some("s"), &running), Some(0), "진행 중 대화는 옮기지 않는다");
+        let idle = HashMap::from([("s".to_owned(), sticky("z-coupon", STICKY_MOVE_IDLE_MS))]);
+        assert_eq!(pick(&[plan, coupon(97.0, 2 * DAY)], Some("s"), &idle), Some(1), "여유량 안쪽이라고 옮기지 않는다");
+        let parsed = hub::parse_hub_accounts(&json!({"accounts": [{"id": "a", "provider": "openai-codex", "identityKey": "x", "couponExpiresAt": 42}, {"id": "b", "provider": "openai-codex", "identityKey": "y"}]})).unwrap();
+        assert_eq!((parsed[0].coupon_expires_at, parsed[1].coupon_expires_at), (Some(42), None));
     }
 
     #[test]
@@ -6078,7 +6147,7 @@ mod tests {
         let body = r#"{"accounts":[{"id":"acc-9","provider":"anthropic","identityKey":"email:a@example.test|org:a","accountKey":"000000000000"}]}"#;
         let (url, served) = fake_hub(vec![hub_reply("200 OK", true, "", body)]);
         let accounts = hub_accounts(&hub_client(&url)).ok().unwrap().0;
-        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), auth: "unknown".into(), credits: None }]);
+        assert!(accounts == vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:a@example.test|org:a".into(), auth: "unknown".into(), credits: None, coupon_expires_at: None }]);
         let request = served.join().unwrap().remove(0).to_ascii_lowercase();
         assert!(request.starts_with("get /hub/v1/accounts http/1.1\r\n"), "{request}");
         for header in ["authorization: bearer device-key\r\n", "cf-access-client-id: 0a1b.access\r\n", "cf-access-client-secret: cfast_secret9\r\n"] {
@@ -6263,7 +6332,7 @@ mod tests {
         let now = 10_000_000;
         let gateway = Gateway { provider: "openai-codex".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
         let credits = |observed_at: i64, available: bool| aam_protocol::CreditsState { available, unlimited: false, balance: Some("10".into()), ordinary_usage_allowed: Some(false), observed_at };
-        let hub = |credits: Option<aam_protocol::CreditsState>| vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits }];
+        let hub = |credits: Option<aam_protocol::CreditsState>| vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits, coupon_expires_at: None }];
         let paid = PaidPolicy { api_fresh_ms: 900_000, stale_seconds: 900, ..PaidPolicy::default() };
         assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), true, &paid, now), Some(900_000));
         assert_eq!(hub_credit_fallback(&gateway, Some(&hub(Some(credits(now - 1000, true)))), false, &paid, now), None, "옵트인이 꺼짐");
@@ -6284,7 +6353,7 @@ mod tests {
         let now = now_ms();
         let gateway = Gateway { provider: "openai-codex".into(), ..hub_gateway("https://hub.example.com", "acc-9", 5000) };
         let credits = aam_protocol::CreditsState { available: true, unlimited: false, balance: Some("10".into()), ordinary_usage_allowed: Some(false), observed_at: now - 1000 };
-        h.bridge.state().hub_known = Some((hub_client("https://hub.example.com"), vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits: Some(credits) }]));
+        h.bridge.state().hub_known = Some((hub_client("https://hub.example.com"), vec![HubAccount { id: "acc-9".into(), provider: "openai-codex".into(), identity: gateway.identity.clone(), auth: "ok".into(), credits: Some(credits), coupon_expires_at: None }]));
         h.bridge.state().gateways.push(gateway);
         let view = |policy: aam_protocol::Policy| -> Vec<(bool, bool)> {
             let paid = PaidPolicy::of(&policy, scheduler::ApiLedger::default());
@@ -6414,7 +6483,7 @@ mod tests {
         served.join().unwrap();
 
         // 같은 (공급자, identity)의 로그인이 이 기기에 있으면 local이다. 허브 gateway가 떠 있지 않으면 running도 아니다.
-        h.bridge.state().hub_known = Some((hub_client(&url), vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:acc-9@example.test|org:o".into(), auth: "ok".into(), credits: None }, HubAccount { id: "acc-x".into(), provider: "google-antigravity-unlisted".into(), identity: "x".into(), auth: "ok".into(), credits: None }]));
+        h.bridge.state().hub_known = Some((hub_client(&url), vec![HubAccount { id: "acc-9".into(), provider: "anthropic".into(), identity: "email:acc-9@example.test|org:o".into(), auth: "ok".into(), credits: None, coupon_expires_at: None }, HubAccount { id: "acc-x".into(), provider: "google-antigravity-unlisted".into(), identity: "x".into(), auth: "ok".into(), credits: None, coupon_expires_at: None }]));
         h.bridge.state().gateways.push(Gateway { hub: None, native_account: Some("n1".into()), ..hub_gateway(&url, "acc-9", 5000) });
         let local = hub_status(Some(&h.bridge), &h.bridge.paths);
         assert_eq!(local["accounts"].as_array().map(Vec::len), Some(1), "ALIASES에 없는 공급자는 목록에서 뺀다");

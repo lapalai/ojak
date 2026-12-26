@@ -648,6 +648,10 @@ pub struct Policy {
     /// 켜면 omp 브릿지(`ojak-codex`)가 OpenAI API 키를 구독 계정과 함께 새 대화 후보로 올린다(순위는 `codex_credits_parallel`과 같다).
     #[serde(default)]
     pub codex_api_parallel: bool,
+    /// Codex 초기화권 자동 사용. 기본 꺼짐. 이 기기의 공식 Codex 로그인에만 적용하며, 여러 기기 중 허브 한 곳에서만 켠다.
+    /// 켜면 만료가 가까운 초기화권이 있는 계정에 새 대화를 먼저 주고, 주간 한도를 다 쓰면 초기화권을 쓴다.
+    #[serde(default)]
+    pub codex_auto_reset: bool,
 }
 fn default_api_credit_monthly_limit_usd() -> f64 {
     200.0
@@ -688,6 +692,7 @@ impl Default for Policy {
             openai_api_monthly_limit_usd: default_openai_api_monthly_limit_usd(),
             codex_credits_parallel: false,
             codex_api_parallel: false,
+            codex_auto_reset: false,
         }
     }
 }

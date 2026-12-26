@@ -260,6 +260,9 @@ impl Service {
     }
 }
 
+#[path = "reset_auto.rs"]
+pub(crate) mod auto;
+
 #[cfg(test)]
 #[path = "reset_credits_tests.rs"]
 mod tests;

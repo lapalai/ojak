@@ -51,6 +51,8 @@ pub(super) struct HubAccount {
     pub auth: String,
     /// 허브 기기가 조회한 Codex 크레딧 관측. 예전 허브이거나 형식이 틀리면 `None`(크레딧으로 넘어가지 않는다).
     pub credits: Option<CreditsState>,
+    /// 허브가 자동으로 쓸 초기화권 중 가장 이른 만료 시각. 허브가 자동 사용을 껐거나 예전 허브면 `None`.
+    pub coupon_expires_at: Option<i64>,
 }
 
 /// 허브가 알려 준 API 키 계정 하나. 키·지문·이메일은 오지 않는다. `account_key`는 허브가 계산한 비식별 별칭이다.
@@ -278,7 +280,8 @@ pub(super) fn parse_hub_accounts(body: &Value) -> Option<Vec<HubAccount>> {
             _ => "unknown",
         };
         let credits = row.get("credits").and_then(|value| serde_json::from_value(value.clone()).ok());
-        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned(), credits })
+        let coupon_expires_at = row.get("couponExpiresAt").and_then(Value::as_i64);
+        Some(HubAccount { id, provider: text("provider")?, identity: text("identityKey")?, auth: auth.to_owned(), credits, coupon_expires_at })
     }).collect()
 }
 

@@ -154,7 +154,7 @@ export function apiCreditNotes(snapshot: Pick<Snapshot, "accounts" | "quotaSumma
   return notes;
 }
 
-export interface PaidForm { credits: boolean; extra: boolean; apiEnabled: boolean; apiLimit: string; openaiEnabled: boolean; openaiLimit: string; creditsParallel?: boolean; apiParallel?: boolean }
+export interface PaidForm { credits: boolean; extra: boolean; apiEnabled: boolean; apiLimit: string; openaiEnabled: boolean; openaiLimit: string; creditsParallel?: boolean; apiParallel?: boolean; autoReset?: boolean }
 
 /// 크레딧 설정 대화상자의 저장 값. Claude(`useApiCreditAfterLimit`·`apiCreditMonthlyLimitUsd`)와 OpenAI(`useOpenaiApiAfterLimit`·`openaiApiMonthlyLimitUsd`)는 서로 독립이다.
 /// 각 API 항목은 바꾼 경우에만 담는다. 그 항목을 모르는 이전 서비스에 기존 항목 저장이 막히지 않게 한다.
@@ -176,6 +176,8 @@ export function paidPolicyPatch(base: Policy, form: PaidForm): { apiLimitValid: 
   const apiParallelChanged = form.apiParallel !== undefined && form.apiParallel !== Boolean(base.codexApiParallel);
   if (creditsParallelChanged) patch.codexCreditsParallel = form.creditsParallel;
   if (apiParallelChanged) patch.codexApiParallel = form.apiParallel;
-  const changed = form.credits !== Boolean(base.useCreditsAfterLimit) || form.extra !== Boolean(base.useExtraUsageAfterLimit) || apiChanged || openaiChanged || creditsParallelChanged || apiParallelChanged;
+  const autoResetChanged = form.autoReset !== undefined && form.autoReset !== Boolean(base.codexAutoReset);
+  if (autoResetChanged) patch.codexAutoReset = form.autoReset;
+  const changed = form.credits !== Boolean(base.useCreditsAfterLimit) || form.extra !== Boolean(base.useExtraUsageAfterLimit) || apiChanged || openaiChanged || creditsParallelChanged || apiParallelChanged || autoResetChanged;
   return { apiLimitValid, openaiLimitValid, changed, patch };
 }

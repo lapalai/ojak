@@ -107,6 +107,8 @@ test("parallel switches are sent only when they change", () => {
   const on = paidPolicyPatch(base, form({ credits: true, openaiEnabled: true, creditsParallel: true, apiParallel: true }));
   assert.equal(on.patch.codexCreditsParallel, true);
   assert.equal(on.patch.codexApiParallel, true);
+  assert.equal("codexAutoReset" in on.patch, false);
+  assert.equal(paidPolicyPatch(base, form({ autoReset: true })).patch.codexAutoReset, true);
   const off = paidPolicyPatch({ revision: 3, codexApiParallel: true } as Policy, form({ apiParallel: false }));
   assert.equal(off.changed, true);
   assert.deepEqual(off.patch, { useCreditsAfterLimit: false, useExtraUsageAfterLimit: false, codexApiParallel: false });

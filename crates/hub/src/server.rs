@@ -71,6 +71,9 @@ pub struct HubAccount {
     /// 이 기기가 조회한 Codex 크레딧 관측. 받는 기기의 크레딧 전환 판단에 쓴다. 예전 서비스는 주지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<aam_protocol::CreditsState>,
+    /// 자동으로 쓸 초기화권 중 가장 이른 만료 시각. 받는 기기의 우선 배정에 쓴다. 자동 사용이 꺼졌거나 예전 서비스면 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupon_expires_at: Option<i64>,
 }
 
 fn unknown_auth() -> String {
@@ -882,7 +885,7 @@ mod tests {
     }
 
     fn account(id: &str) -> HubAccount {
-        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into(), auth: "ok".into(), credits: None }
+        HubAccount { id: id.into(), provider: "anthropic".into(), identity_key: "email:a@b.c".into(), account_key: "0123456789ab".into(), auth: "ok".into(), credits: None, coupon_expires_at: None }
     }
 
     struct Fixture {
@@ -1039,6 +1042,8 @@ mod tests {
         let new: Listing = serde_json::from_value(json!({"nativePort": 4999, "accounts": [
             {"id":"acct-1","provider":"anthropic","identityKey":"email:a@b.c","accountKey":"0123456789ab","email":"a@b.c","auth":"failing"}]})).unwrap();
         assert_eq!(new.accounts[0].auth, "failing");
+        let coupon: HubAccount = serde_json::from_value(json!({"id": "a", "provider": "openai-codex", "identityKey": "x", "accountKey": "k", "couponExpiresAt": 42})).unwrap();
+        assert_eq!(serde_json::to_value(&coupon).unwrap()["couponExpiresAt"], 42);
     }
 
     /// 예전 서비스(0.36.x)는 `apiAccounts`를 주지 않는다. 구독 목록은 그대로 읽고 API 계정은 0개다.
