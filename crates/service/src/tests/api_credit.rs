@@ -606,3 +606,85 @@ fn saving_an_api_account_never_touches_the_ledger() {
     record_api_credit(&mut fixture.service.lock().unwrap().connection, "api", None, Some(1.0), now).unwrap();
     assert_eq!(account(&fixture.service.lock().unwrap().connection, "api").unwrap().api_credit.unwrap().used_usd, 5.0);
 }
+
+/// 강제 종료 시험의 자식. `OJAK_CRASH_DB`가 있을 때만 일하고, 지정한 지점에서 부모가 SIGKILL할 때까지 멈춘다.
+#[cfg(unix)]
+#[test]
+fn api_request_crash_child() {
+    let (Ok(db), Ok(point)) = (std::env::var("OJAK_CRASH_DB"), std::env::var("OJAK_CRASH_POINT")) else { return };
+    let mut store = crate::store::Store::open(std::path::Path::new(&db)).unwrap();
+    crate::store::open_api_request(&store.connection, "r1", "dead:1", "api-1", None, now_ms()).unwrap();
+    match point.as_str() {
+        // 보냈지만 끝을 보지 못했다.
+        "sent" => {}
+        // 확정하는 중(커밋 전)이다.
+        "settling" => store.connection.execute_batch("BEGIN IMMEDIATE; UPDATE api_credit_requests SET settled_at=1 WHERE id='r1'; UPDATE api_credit_usage SET used_usd=used_usd+2.5;").unwrap(),
+        // 커밋했지만 호출자는 성공했는지 모른다.
+        "committed" => assert!(crate::store::settle_api_request(&mut store.connection, "r1", crate::store::ApiCharge::Spent(Some(2.5)), now_ms()).unwrap()),
+        other => panic!("{other}"),
+    }
+    std::fs::write(format!("{db}.ready"), b"1").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+
+/// 요청을 처리하던 서비스가 어느 지점에서 죽어도 금액은 빠지지도 두 번 더해지지도 않는다.
+#[cfg(unix)]
+#[test]
+fn a_killed_service_never_loses_or_doubles_an_api_charge() {
+    use crate::store::{account, settle_abandoned_api_requests, settle_api_request, ApiCharge, Store};
+    for (point, retry_applies, used, unmetered) in [("sent", false, 0.0, 1), ("settling", false, 0.0, 1), ("committed", false, 2.5, 0)] {
+        let dir = std::env::temp_dir().join(format!("ojak-crash-{}", aam_protocol::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        {
+            let store = Store::open(&db).unwrap();
+            let key = aam_protocol::Account { id: "api-1".into(), tool: "api".into(), provider: "anthropic".into(), enabled: true, auth_status: "authenticated".into(), ..Default::default() };
+            crate::store::save_account(&store.connection, &key).unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["api_request_crash_child", "--test-threads=1"])
+            .env("OJAK_CRASH_DB", &db)
+            .env("OJAK_CRASH_POINT", point)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = dir.join("state.db.ready");
+        for _ in 0..200 {
+            if ready.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready.exists(), "{point}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut store = Store::open(&db).unwrap();
+        // 두 번 시작해도 결과가 같다.
+        for _ in 0..2 {
+            settle_abandoned_api_requests(&mut store.connection, &|owner| owner == "alive:1", now_ms()).unwrap();
+        }
+        // 답을 못 받은 호출자가 뒤늦게 다시 확정하려 해도 더해지지 않는다.
+        assert_eq!(settle_api_request(&mut store.connection, "r1", ApiCharge::Spent(Some(2.5)), now_ms()).unwrap(), retry_applies, "{point}");
+        let state = account(&store.connection, "api-1").unwrap().api_credit.unwrap();
+        assert_eq!((state.used_usd, state.unmetered_requests), (used, unmetered), "{point}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_request_still_owned_by_a_live_service_is_left_open_and_an_uncharged_one_adds_nothing() {
+    use crate::store::{account, open_api_request, settle_abandoned_api_requests, settle_api_request, ApiCharge, Store};
+    let dir = std::env::temp_dir().join(format!("ojak-open-{}", aam_protocol::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(&dir.join("state.db")).unwrap();
+    let key = aam_protocol::Account { id: "api-1".into(), tool: "api".into(), provider: "anthropic".into(), enabled: true, auth_status: "authenticated".into(), ..Default::default() };
+    crate::store::save_account(&store.connection, &key).unwrap();
+    let now = now_ms();
+    open_api_request(&store.connection, "live", "alive:1", "api-1", None, now).unwrap();
+    open_api_request(&store.connection, "refused", "alive:1", "api-1", None, now).unwrap();
+    assert_eq!(settle_abandoned_api_requests(&mut store.connection, &|owner| owner == "alive:1", now).unwrap(), 0);
+    assert!(settle_api_request(&mut store.connection, "refused", ApiCharge::NotCharged, now).unwrap());
+    // 예전 서비스가 하던 응답을 마치면 그때 금액이 더해진다.
+    assert!(settle_api_request(&mut store.connection, "live", ApiCharge::Spent(Some(1.25)), now).unwrap());
+    let state = account(&store.connection, "api-1").unwrap().api_credit.unwrap();
+    assert_eq!((state.used_usd, state.unmetered_requests), (1.25, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}

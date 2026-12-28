@@ -365,7 +365,7 @@ fn route_name(candidate: &Candidate, model: &str, reserve: f64, now: i64) -> &'s
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Sticky {
     pub key: String,
     pub model: String,
@@ -375,7 +375,7 @@ pub(crate) struct Sticky {
     pub requests: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Block {
     pub key: String,
     /// `None`이면 계정 전체, `Some`이면 그 모델 계열만 막는다.
@@ -1081,6 +1081,10 @@ const HUB_DISABLED_KEY: &str = "hubDisabledAccounts";
 /// `hub_known`은 서비스가 다시 시작하거나 허브 주소가 바뀌면 사라지므로, 그것만 보면 장애 중에 묻지 않고 로컬로 넘어간다.
 /// 허브가 이 기기를 폐기했거나(`unauthorized`) 사용자가 허브를 떠나면(`hub-client.json` 없음) 지운다.
 const HUB_COVERED_KEY: &str = "hubCoveredAccounts";
+/// 한도·속도 제한 차단. 서비스가 다시 시작해도 막힌 계정을 다시 두드리지 않게 저장한다.
+const BLOCKS_KEY: &str = "bridgeBlocks";
+/// 계정은 그대로이고 마지막 사용 시각만 바뀐 대화는 이 간격으로만 다시 쓴다.
+const SESSION_SAVE_MS: i64 = 10_000;
 
 /// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
 #[derive(Clone, PartialEq, Eq)]
@@ -1151,6 +1155,41 @@ struct State {
     fenced_until: i64,
     /// 떠 있는 gateway가 쓰는 omp 실행 파일(`follow_omp_replacement`). `None`이면 아직 보지 않았다.
     omp_stamp: Option<OmpStamp>,
+    /// 저장소에 있는 `sessions`·`blocks`의 사본. 바뀐 것만 쓰는 데 쓴다.
+    saved_sessions: HashMap<String, Sticky>,
+    saved_blocks: Vec<Block>,
+}
+
+/// 보내기 전에 저장소에 열어 둔 API 키 요청. 결과를 정하지 않고 사라지면(조기 반환·패닉) '금액 미확인'으로 확정한다.
+struct ApiRequest<'a> {
+    bridge: &'a Bridge,
+    id: String,
+    api: Option<aam_adapters::api_credit::ApiProvider>,
+    settled: bool,
+}
+impl ApiRequest<'_> {
+    fn settle(&mut self, charge: crate::store::ApiCharge) {
+        self.settled = true;
+        // 저장하지 못하면 행이 열린 채 남고, 다음 시작이 '금액 미확인'으로 확정한다.
+        if let Ok(mut store) = self.bridge.service.lock() {
+            let _ = crate::store::settle_api_request(&mut store.connection, &self.id, charge, now_ms());
+        }
+    }
+    fn not_charged(mut self) {
+        self.settle(crate::store::ApiCharge::NotCharged);
+    }
+    /// 성공 응답의 usage로 금액을 정한다. usage를 못 읽었거나 단가를 모르면 미확인이다. 다른 공급자의 단가는 쓰지 않는다.
+    fn spent(mut self, model: &str, usage: Option<aam_adapters::api_credit::Usage>) {
+        let cost = self.api.and_then(|api| usage.and_then(|usage| aam_adapters::api_credit::cost_usd(api, model, usage)));
+        self.settle(crate::store::ApiCharge::Spent(cost));
+    }
+}
+impl Drop for ApiRequest<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(crate::store::ApiCharge::Spent(None));
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1356,6 +1395,7 @@ impl Bridge {
         let worker = Arc::clone(&bridge);
         std::thread::spawn(move || loop {
             worker.tick();
+            worker.save_runtime();
             std::thread::sleep(Duration::from_secs(2));
         });
         bridge
@@ -1368,10 +1408,11 @@ impl Bridge {
 
     /// listener도 감독 스레드도 띄우지 않은 Bridge. `serve`로 listener를 붙인다. `guard`는 새 모델 요청 admission이 읽는 시스템 메모리 상태다.
     fn with_guard(service: &Arc<Service>, request_timeout: Duration, config: admission::Config, gateway_token_path: Option<PathBuf>, guard: Arc<ResourceGuard>) -> Arc<Self> {
+        let state = restored_state(service, now_ms());
         Arc::new(Self {
             service: Arc::clone(service),
             paths: service.paths.clone(),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             enabled: AtomicBool::new(false),
             hub_only: AtomicBool::new(false),
             listening: AtomicBool::new(false),
@@ -1385,6 +1426,46 @@ impl Bridge {
             api_sources: Mutex::new(HashMap::new()),
             gateway_token_path,
         })
+    }
+
+    /// 대화별 계정 고정과 차단을 저장한다. 바뀐 것이 없으면 디스크에 쓰지 않는다. 상태 잠금과 DB 잠금을 함께 잡지 않는다.
+    fn save_runtime(&self) {
+        let now = now_ms();
+        let (changed, removed, blocks) = {
+            let state = self.state();
+            let changed: Vec<(String, Sticky)> = state
+                .sessions
+                .iter()
+                .filter(|(id, sticky)| {
+                    state.saved_sessions.get(*id).is_none_or(|saved| saved.key != sticky.key || saved.model != sticky.model || sticky.last_used - saved.last_used >= SESSION_SAVE_MS)
+                })
+                .map(|(id, sticky)| (id.clone(), sticky.clone()))
+                .collect();
+            let removed: Vec<String> = state.saved_sessions.keys().filter(|id| !state.sessions.contains_key(*id)).cloned().collect();
+            let blocks: Vec<Block> = state.blocks.iter().filter(|block| block.until > now).cloned().collect();
+            let blocks = (blocks != state.saved_blocks).then_some(blocks);
+            (changed, removed, blocks)
+        };
+        if changed.is_empty() && removed.is_empty() && blocks.is_none() {
+            return;
+        }
+        let saved = self.service.lock().and_then(|mut store| {
+            if let Some(blocks) = &blocks {
+                set_metadata(&store.connection, BLOCKS_KEY, blocks)?;
+            }
+            crate::store::save_bridge_sessions(&mut store.connection, &changed, &removed)
+        });
+        if saved.is_err() {
+            return;
+        }
+        let mut state = self.state();
+        for id in &removed {
+            state.saved_sessions.remove(id);
+        }
+        state.saved_sessions.extend(changed);
+        if let Some(blocks) = blocks {
+            state.saved_blocks = blocks;
+        }
     }
 
     fn gateway_token(&self) -> Option<String> {
@@ -2437,10 +2518,14 @@ impl Bridge {
             return refuse(client, 409, "HUB_API_UNAVAILABLE", "허브의 omp 로그인 연결 토큰이 없어요.");
         };
         let gateway_request = Request { path: format!("/{suffix}"), query: String::new(), ..request };
+        let Ok(charge) = self.open_api_request(&api.key, &api.id, api.pool.as_deref()) else {
+            return refuse(client, 409, "HUB_API_UNAVAILABLE", "허브가 이 요청의 사용액을 기록할 수 없어 보내지 않았어요.");
+        };
         let mut upstream = match forward(api.port, &gateway_token, &gateway_request, &body) {
             Ok(stream) => stream,
             Err(failure) => {
                 self.mark_unhealthy(&api.key, now);
+                if matches!(failure, ForwardFailure::NotSent) { charge.not_charged(); }
                 return match failure {
                     ForwardFailure::NotSent => refuse(client, 409, "HUB_API_UNAVAILABLE", "허브의 API 키 연결에 닿지 못했어요."),
                     ForwardFailure::Unknown => respond_execution_unknown(client),
@@ -2459,6 +2544,7 @@ impl Bridge {
         let decoded = peek_body(&head, &peek);
         let first = first_event_frame(&decoded).unwrap_or(&decoded);
         if self.block_rejected_api(&api.key, &head, first, req_provider, &model, "-", now) {
+            charge.not_charged();
             // 키 거절·잔액 소진 응답은 그대로 돌려준다. 기기가 같은 응답으로 자기 쪽 차단을 건다.
             let mut bytes = head;
             bytes.extend_from_slice(&peek);
@@ -2467,7 +2553,7 @@ impl Bridge {
             return finish(client);
         }
         self.write_log_line(&format_usage_line(now_ms(), req_provider, &model, "-", head_info.turn, 0, &account_key(&api.identity), false, true));
-        self.pass_api_stream(client, &mut upstream, &head, &peek, &api.key, api.pool.as_deref(), &model);
+        self.pass_api_stream(client, &mut upstream, &head, &peek, Some(charge), &model);
     }
 
     fn models(&self, client: &mut TcpStream) {
@@ -2815,6 +2901,13 @@ impl Bridge {
             let api = if candidate.api_credit { aam_adapters::api_credit::ApiProvider::of(key_provider(&candidate.key)) } else { None };
             let rewritten = api.filter(|api| api.id() != provider).map(|api| rewrite_provider(&upstream_body, api.id(), &model));
             let payload = rewritten.as_deref().unwrap_or(&upstream_body);
+            // 이 기기의 API 키는 보내기 전에 돈이 나갈 계정을 저장한다. 저장하지 못하면 이 키로 보내지 않는다. 허브 API 키는 허브가 기록한다.
+            let mut charge = None;
+            if candidate.api_credit && !is_hub_api_key(&candidate.key) {
+                let opened = self.api_account_id(&candidate.key).and_then(|id| self.open_api_request(&candidate.key, &id, candidate.api_pool.as_deref()).ok());
+                if opened.is_none() { continue; }
+                charge = opened;
+            }
             // 허브 API 키는 이 기기에 gateway가 없다. 허브로 보낸다(`bridge_hub::relay_api`): 보내기 전 실패와 허브가 "보내지 않았다"고 보장한 거절만 `NotSent`다.
             let sent = if is_hub_api_key(&candidate.key) {
                 match self.hub_api_target(&candidate.key) {
@@ -2828,7 +2921,10 @@ impl Bridge {
                 Ok(stream) => stream,
                 Err(failure) => {
                     self.mark_unhealthy(&candidate.key, now);
-                    if matches!(failure, ForwardFailure::NotSent) { continue; }
+                    if matches!(failure, ForwardFailure::NotSent) {
+                        if let Some(charge) = charge { charge.not_charged(); }
+                        continue;
+                    }
                     return respond_execution_unknown(client);
                 }
             };
@@ -2847,6 +2943,7 @@ impl Bridge {
                 // (그 전에 사용자가 새 크레딧 금액·기간을 확인해 저장하면 `credit_confirmed`가 푼다).
                 // 어느 쪽이든 구독 계정으로 돌아가지 않고(구독이 회복됐으면 다음 요청 때 `choose`가 알아서 구독을 고른다) 다른 키만 본다.
                 if self.block_rejected_api(&candidate.key, &head, body, &provider, &model, session.as_deref().map_or("-", tail), now) {
+                    if let Some(charge) = charge { charge.not_charged(); }
                     let mut bytes = head;
                     bytes.extend_from_slice(&peek);
                     let _ = upstream.take(PEEK_LIMIT as u64).read_to_end(&mut bytes);
@@ -2855,6 +2952,7 @@ impl Bridge {
                 }
             }
             if let Some(Limit { quota, retry_ms }) = limit_signal(&head, body) {
+                if let Some(charge) = charge { charge.not_charged(); }
                 // 응답이 알려 준 대기가 관측 리셋보다 길면 그 시각까지 막는다(최대 8일).
                 let hinted = retry_ms.map(|ms| now + ms.min(8 * 24 * 60 * 60_000));
                 let (until, estimate) = block_until(&candidate.buckets, &model, quota, hinted, now);
@@ -2915,7 +3013,7 @@ impl Bridge {
             if candidate.api_credit {
                 // API 크레딧 응답은 그대로 넘기면서 마지막 종료 이벤트의 usage만 읽어 월 누적 추정액에 더한다(프롬프트는 보관하지 않는다).
                 // 허브 API 키는 이 기기에 계정이 없어 기록이 일어나지 않는다(금액 정본은 허브다).
-                self.pass_api_stream(client, &mut upstream, &head, &peek, &candidate.key, candidate.api_pool.as_deref(), &model);
+                self.pass_api_stream(client, &mut upstream, &head, &peek, charge, &model);
                 return;
             }
             if client.write_all(&head).and_then(|_| client.write_all(&peek)).is_ok() {
@@ -2946,6 +3044,9 @@ impl Bridge {
             .map(|gateway| gateway.key())
             .collect();
         blocks.retain(|block| !(block.reason == CREDIT_EXHAUSTED_REASON && keys.contains(&block.key)));
+        drop(state);
+        // 푼 차단이 저장소에 남아 재시작 뒤 되살아나지 않게 바로 쓴다.
+        self.save_runtime();
     }
 
     /// 이 gateway 키(`provider|identity`)가 가리키는 API 키 계정 ID.
@@ -2953,14 +3054,17 @@ impl Bridge {
         self.state().gateways.iter().find(|gateway| gateway.api_credit && gateway.key() == key).and_then(|gateway| gateway.native_account.clone())
     }
 
-    /// 한 요청의 추정 비용을 월 누적과, 후보를 만들 때(입장 시점) 캡처한 풀(`pool`)에 더한다. usage를 못 읽었거나 단가를 모르면 "미확인 요청"으로 센다.
-    /// 단가표는 키의 공급자(gateway 키 `<공급자>|…`)로 고른다. 다른 공급자의 단가는 쓰지 않는다. 비용·계정 외 값은 기록하지 않는다.
+    /// API 키 요청을 보내기 전에 돈이 나갈 계정과 후보를 만들 때(입장 시점) 캡처한 풀(`pool`)을 저장한다. 끝날 때는 gateway 목록이
+    /// 바뀌었어도 여기서 정한 계정에 더한다. 저장하지 못하면 오류이고 호출자는 보내지 않는다.
+    fn open_api_request(&self, key: &str, account_id: &str, pool: Option<&str>) -> Result<ApiRequest<'_>, ApiError> {
+        let id = aam_protocol::new_id();
+        crate::store::open_api_request(&self.service.lock()?.connection, &id, &self.service.instance_owner(), account_id, pool, now_ms())?;
+        Ok(ApiRequest { bridge: self, id, api: aam_adapters::api_credit::ApiProvider::of(key_provider(key)), settled: false })
+    }
+    #[cfg(test)]
     fn record_api_usage(&self, key: &str, pool: Option<&str>, model: &str, usage: Option<aam_adapters::api_credit::Usage>) {
         let Some(id) = self.api_account_id(key) else { return };
-        let cost = aam_adapters::api_credit::ApiProvider::of(key_provider(key)).and_then(|api| usage.and_then(|usage| aam_adapters::api_credit::cost_usd(api, model, usage)));
-        if let Ok(mut store) = self.service.lock() {
-            let _ = crate::store::record_api_credit(&mut store.connection, &id, pool, cost, now_ms());
-        }
+        self.open_api_request(key, &id, pool).unwrap().spent(model, usage);
     }
 
     /// API 키 gateway가 키를 거절했거나(401) 조직 크레딧 잔액이 바닥났다고(400/429) 답했으면 그 키에 차단을 걸고 참을 돌려준다.
@@ -3007,9 +3111,9 @@ impl Bridge {
     }
 
     /// 받아 둔 API 크레딧 응답(머리 `head`, 미리 읽은 `peek`)을 클라이언트에 그대로 넘기면서 마지막 종료 이벤트의 usage만 읽고,
-    /// 성공 응답이면 그 키 계정의 월 누적에 더한다(`record_api_usage`). 클라이언트가 떠나면 upstream 읽기를 멈춘다.
+    /// 성공 응답이면 열어 둔 요청(`request`)을 그 금액으로 확정한다. 허브 API 키는 허브가 기록하므로 `None`이다. 클라이언트가 떠나면 upstream 읽기를 멈춘다.
     #[allow(clippy::too_many_arguments)]
-    fn pass_api_stream(&self, client: &mut TcpStream, upstream: &mut TcpStream, head: &[u8], peek: &[u8], key: &str, pool: Option<&str>, model: &str) {
+    fn pass_api_stream(&self, client: &mut TcpStream, upstream: &mut TcpStream, head: &[u8], peek: &[u8], request: Option<ApiRequest<'_>>, model: &str) {
         let mut scanner = api_key::UsageScanner::new(api_key::UsageScanner::is_chunked(head));
         scanner.feed(peek);
         let usage = if client.write_all(head).and_then(|_| client.write_all(peek)).is_ok() {
@@ -3019,8 +3123,8 @@ impl Bridge {
         };
         finish(client);
         // 오류 응답(4xx·5xx)은 과금되지 않았으므로 요청 수에도 넣지 않는다.
-        if api_key::succeeded(head) {
-            self.record_api_usage(key, pool, model, usage);
+        if let Some(request) = request {
+            if api_key::succeeded(head) { request.spent(model, usage) } else { request.not_charged() }
         }
     }
 
@@ -3689,6 +3793,24 @@ fn parse_usage_line(line: &str) -> Option<(i64, &str, &str, &str, &str, bool)> {
         return None;
     }
     Some((at, provider, model, account, session, turn))
+}
+
+/// 이전 서비스가 저장한 대화별 계정 고정과 아직 끝나지 않은 차단. 읽지 못하면 빈 상태로 시작한다.
+fn restored_state(service: &Service, now: i64) -> State {
+    let (mut sessions, blocks) = service
+        .lock()
+        .and_then(|store| {
+            Ok((
+                crate::store::bridge_sessions::<Sticky>(&store.connection)?.into_iter().collect::<HashMap<_, _>>(),
+                metadata::<Vec<Block>>(&store.connection, BLOCKS_KEY)?.unwrap_or_default(),
+            ))
+        })
+        .unwrap_or_default();
+    let saved_sessions = sessions.clone();
+    retain_sessions(&mut sessions, now);
+    let saved_blocks = blocks.clone();
+    let blocks = blocks.into_iter().filter(|block| block.until > now).collect();
+    State { sessions, blocks, saved_sessions, saved_blocks, ..State::default() }
 }
 
 fn retain_sessions(sessions: &mut HashMap<String, Sticky>, now: i64) {
@@ -7412,6 +7534,34 @@ mod tests {
         let state = crate::store::account(&h.bridge.service.lock().unwrap().connection, "api-e").unwrap().api_credit.unwrap();
         assert!((state.used_usd - 6.40).abs() < 1e-9, "{}", state.used_usd);
         assert_eq!(state.unmetered_requests, 0);
+    }
+
+    /// 서비스가 다시 시작해도 대화는 쓰던 계정을 이어 쓰고, 아직 안 끝난 차단만 남는다. 바뀐 것이 없으면 쓰지 않는다.
+    #[test]
+    fn conversations_and_live_blocks_survive_a_restart() {
+        let h = harness(Duration::from_secs(5));
+        let now = now_ms();
+        let sticky = |key: &str, last_used: i64| Sticky { key: key.into(), model: "m".into(), cwd: None, last_used, requests: 3 };
+        let blocked = |key: &str, until: i64, reason: &str| Block { key: key.into(), scope: None, until, observed_at: now, reason: reason.into(), quota: true, estimate: false };
+        {
+            let mut state = h.bridge.state();
+            state.sessions.insert("s1".into(), sticky("acct-b", now));
+            state.sessions.insert("gone".into(), sticky("acct-a", now));
+            state.blocks = vec![blocked("acct-a", now + 60_000, "한도"), blocked("acct-c", now - 1, "끝남")];
+        }
+        h.bridge.save_runtime();
+        h.bridge.state().sessions.remove("gone");
+        h.bridge.save_runtime();
+        let changes = || h.bridge.service.lock().unwrap().connection.total_changes();
+        let before = changes();
+        h.bridge.save_runtime();
+        assert_eq!(changes(), before, "바뀐 것이 없으면 디스크에 쓰지 않는다");
+        // 같은 저장소로 새 브릿지를 만든다.
+        let next = Bridge::with_config(&h.bridge.service, Duration::from_secs(5), admission::Config::default(), None);
+        let state = next.state();
+        assert_eq!(state.sessions.keys().collect::<Vec<_>>(), ["s1"]);
+        assert_eq!(state.sessions["s1"], sticky("acct-b", now));
+        assert_eq!(state.blocks, [blocked("acct-a", now + 60_000, "한도")]);
     }
 
     fn stream_request(token: &str, session: usize) -> String {

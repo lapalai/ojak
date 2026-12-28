@@ -575,6 +575,10 @@ impl Service {
             jobs: Mutex::new(std::collections::HashMap::new()),
         }))
     }
+    /// 이 서비스 프로세스의 이름. API 요청을 연 프로세스가 아직 살아 있는지 가르는 데 쓴다.
+    pub(crate) fn instance_owner(&self) -> String {
+        format!("{}:{}", std::process::id(), self.reset_instance_id)
+    }
     fn lock(&self) -> Result<MutexGuard<'_, Store>, ApiError> {
         self.store.lock().map_err(|_| {
             ApiError::new(
@@ -2553,6 +2557,12 @@ impl Service {
     }
     pub fn start_background(self: &Arc<Self>) {
         self.start_refresh();
+        // 수명 잠금을 쥐었으므로 이 프로세스가 아닌 소유자는 모두 죽었다. 새 요청을 받기 전에 확정한다.
+        let owner = self.instance_owner();
+        let settled = self.lock().and_then(|mut store| store::settle_abandoned_api_requests(&mut store.connection, &|other| other == owner, now_ms()));
+        if let Err(error) = settled {
+            eprintln!("{}: {}", error.code, error.message);
+        }
         let _ = self.bridge.set(bridge::Bridge::start(self));
         usage_sync::start(self.paths.clone());
         let resets = Arc::clone(self);

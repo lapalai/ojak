@@ -133,6 +133,25 @@ impl Store {
                 ) WITHOUT ROWID;",
             )
             .map_err(db_error)?;
+        connection
+            .execute_batch(
+                "-- API 키 요청 하나의 과금 상태. 보내기 전에 열고(`settled_at` NULL) 끝날 때 한 번만 확정한다. 프로세스가 죽어 확정하지 못한 행은
+                -- 다음 시작에서 '금액 미확인'으로 확정한다. 프롬프트·모델·대화 ID는 담지 않는다.
+                CREATE TABLE IF NOT EXISTS api_credit_requests (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    grant_id TEXT,
+                    started_at INTEGER NOT NULL,
+                    settled_at INTEGER
+                ) WITHOUT ROWID;
+                -- 브릿지의 대화별 계정 고정. 서비스가 다시 시작해도 같은 계정을 이어 써 프롬프트 캐시를 지킨다.
+                CREATE TABLE IF NOT EXISTS bridge_sessions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    body TEXT NOT NULL
+                ) WITHOUT ROWID;",
+            )
+            .map_err(db_error)?;
         // 공급자 열이 생기기 전 원장: 그때 키는 Claude 키뿐이라 기본값 `anthropic`으로 채워진다.
         let has_provider: bool = connection
             .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_credit_usage') WHERE name='provider')", [], |row| row.get(0))
@@ -424,12 +443,11 @@ pub(crate) fn retain_api_credit_ledger(connection: &Connection, account: &Accoun
 /// 이미 지운 키 계정(원장에 행이 있는 ID)의 늦은 기록도 받는다. 모르는 ID는 `ACCOUNT_NOT_FOUND`, API 키가 아닌 계정은 기록하지 않는다.
 /// `pool`은 요청이 **입장할 때** 그 키가 속했던 풀 id다(호출자가 캡처). 공급자와 무관하게 그 풀의 원장에 더한다.
 /// 요청 도중 키를 다른 풀로 옮기거나 풀에서 빼도 시작한 풀에 쌓는다. 그 풀이 지금 없으면(삭제) 기간 원장에는 더하지 않는다.
-pub(crate) fn record_api_credit(connection: &mut Connection, account_id: &str, pool: Option<&str>, cost: Option<f64>, now: i64) -> Result<(), ApiError> {
-    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
-    let provider = match account(&tx, account_id) {
+fn add_api_credit(tx: &rusqlite::Transaction<'_>, account_id: &str, pool: Option<&str>, cost: Option<f64>, now: i64) -> Result<(), ApiError> {
+    let provider = match account(tx, account_id) {
         Ok(found) if found.tool != aam_adapters::api_credit::API_TOOL => return Ok(()),
         Ok(found) => found.provider,
-        Err(error) if error.code == "ACCOUNT_NOT_FOUND" => match ledger_provider(&tx, account_id)? {
+        Err(error) if error.code == "ACCOUNT_NOT_FOUND" => match ledger_provider(tx, account_id)? {
             Some(provider) => provider,
             None => return Err(error),
         },
@@ -451,7 +469,7 @@ pub(crate) fn record_api_credit(connection: &mut Connection, account_id: &str, p
     // 입장 때의 풀이 아직 있고 요청이 그 풀의 기간 안에 끝났으면 같은 금액을 그 풀의 원장에도 더한다(같은 트랜잭션).
     // 기간 밖(시작 전·만료 뒤) 사용은 풀 예산에 넣지 않는다. 월 상한 합계에는 위에서 이미 들어갔다.
     if let Some(pool) = pool {
-        let policy = policy(&tx)?;
+        let policy = policy(tx)?;
         if let Some(grant) = policy.api_credit_grants.iter().find(|grant| grant.id == pool).filter(|grant| (grant.starts_at..grant.expires_at).contains(&now)) {
             tx.execute(
                 "INSERT INTO api_credit_grant_usage(grant_id,used_usd,unmetered_requests,updated_at) VALUES (?1,?2,?3,?4)
@@ -463,6 +481,86 @@ pub(crate) fn record_api_credit(connection: &mut Connection, account_id: &str, p
             )
             .map_err(db_error)?;
         }
+    }
+    Ok(())
+}
+
+/// 브릿지를 거치지 않는 한 번짜리 호출(키 확인)의 금액을 더한다. 브릿지 요청은 `settle_api_request`를 쓴다.
+pub(crate) fn record_api_credit(connection: &mut Connection, account_id: &str, pool: Option<&str>, cost: Option<f64>, now: i64) -> Result<(), ApiError> {
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+    add_api_credit(&tx, account_id, pool, cost, now)?;
+    tx.commit().map_err(db_error)
+}
+
+/// 끝난 API 키 요청의 과금 결과.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ApiCharge {
+    /// 과금됐거나 과금됐을 수 있다. `None`이면 금액을 모른다("미확인 요청"으로 센다).
+    Spent(Option<f64>),
+    /// 보내지 않았거나 공급자가 오류로 거절해 과금되지 않았다.
+    NotCharged,
+}
+
+/// 보내기 전에 요청을 연다. 저장하지 못하면 호출자는 요청을 보내지 않는다.
+pub(crate) fn open_api_request(connection: &Connection, id: &str, owner: &str, account_id: &str, pool: Option<&str>, now: i64) -> Result<(), ApiError> {
+    connection
+        .execute("INSERT INTO api_credit_requests(id,owner,account_id,grant_id,started_at) VALUES (?1,?2,?3,?4,?5)", params![id, owner, account_id, pool, now])
+        .map_err(db_error)?;
+    Ok(())
+}
+
+/// 요청을 확정하고 금액을 더한다. 두 일이 한 트랜잭션이라 커밋 여부를 모르고 다시 불러도 금액은 한 번만 더해진다.
+/// 이미 확정됐거나 연 적이 없으면 거짓을 돌려주고 아무것도 바꾸지 않는다.
+pub(crate) fn settle_api_request(connection: &mut Connection, id: &str, charge: ApiCharge, now: i64) -> Result<bool, ApiError> {
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+    let opened: Option<(String, Option<String>)> = tx
+        .query_row("UPDATE api_credit_requests SET settled_at=?2 WHERE id=?1 AND settled_at IS NULL RETURNING account_id,grant_id", params![id, now], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(db_error)?;
+    let Some((account_id, pool)) = opened else { return Ok(false) };
+    if let ApiCharge::Spent(cost) = charge {
+        match add_api_credit(&tx, &account_id, pool.as_deref(), cost, now) {
+            // 원장 행도 없이 지워진 계정에는 더할 곳이 없다. 확정만 한다.
+            Err(error) if error.code == "ACCOUNT_NOT_FOUND" => {}
+            other => other?,
+        }
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(true)
+}
+
+/// 죽은 서비스가 열어 둔 요청을 '금액 미확인'으로 확정한다. 기간은 보낸 때를 따른다. 오래된 확정 행은 지운다.
+pub(crate) fn settle_abandoned_api_requests(connection: &mut Connection, alive: &dyn Fn(&str) -> bool, now: i64) -> Result<usize, ApiError> {
+    connection
+        .execute("DELETE FROM api_credit_requests WHERE settled_at IS NOT NULL AND started_at<?1", [now - 7 * 86_400_000])
+        .map_err(db_error)?;
+    let open: Vec<(String, String, i64)> = {
+        let mut statement = connection.prepare("SELECT id,owner,started_at FROM api_credit_requests WHERE settled_at IS NULL").map_err(db_error)?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)?
+    };
+    let mut settled = 0;
+    for (id, _, started_at) in open.into_iter().filter(|(_, owner, _)| !alive(owner)) {
+        settled += usize::from(settle_api_request(connection, &id, ApiCharge::Spent(None), started_at)?);
+    }
+    Ok(settled)
+}
+
+/// 저장된 대화별 계정 고정. 읽지 못하는 행은 건너뛴다(그 대화는 새로 배정된다).
+pub(crate) fn bridge_sessions<T: DeserializeOwned>(connection: &Connection) -> Result<Vec<(String, T)>, ApiError> {
+    let mut statement = connection.prepare("SELECT id,body FROM bridge_sessions").map_err(db_error)?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(db_error)?;
+    let rows: Vec<_> = rows.collect::<Result<_, _>>().map_err(db_error)?;
+    Ok(rows.into_iter().filter_map(|(id, body)| Some((id, decode(&body).ok()?))).collect())
+}
+/// 바뀐 대화만 쓰고 사라진 대화는 지운다.
+pub(crate) fn save_bridge_sessions<T: Serialize>(connection: &mut Connection, changed: &[(String, T)], removed: &[String]) -> Result<(), ApiError> {
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+    for (id, value) in changed {
+        tx.execute("INSERT INTO bridge_sessions(id,body) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body", params![id, encode(value)?]).map_err(db_error)?;
+    }
+    for id in removed {
+        tx.execute("DELETE FROM bridge_sessions WHERE id=?1", [id]).map_err(db_error)?;
     }
     tx.commit().map_err(db_error)
 }
