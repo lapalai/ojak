@@ -55,7 +55,7 @@ struct Integration {
     native_binaries: BTreeMap<String, String>,
     shims: Vec<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceInstall {
     owner: String,
@@ -723,7 +723,7 @@ pub fn service_install(paths: &Paths) -> Result<String, ApiError> {
             .map_err(io_error)?;
     }
     let path = std::ffi::OsString::from(service_path(&home)?);
-    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n", xml(&service.to_string_lossy()), xml(&home.to_string_lossy()), xml(&paths.home.to_string_lossy()), xml(&path.to_string_lossy()), xml(&logs.join("service.stdout.log").to_string_lossy()), xml(&logs.join("service.stderr.log").to_string_lossy()));
+    let contents = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Standard</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string><key>PATH</key><string>{}</string></dict>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n", xml(&service.to_string_lossy()), xml(&home.to_string_lossy()), xml(&paths.home.to_string_lossy()), xml(&path.to_string_lossy()), xml(&logs.join("service.stdout.log").to_string_lossy()), xml(&logs.join("service.stderr.log").to_string_lossy()));
     let record = ServiceInstall {
         owner: OWNER.into(),
         binary_path: service,
@@ -749,6 +749,84 @@ pub fn service_install(paths: &Paths) -> Result<String, ApiError> {
         thread::sleep(Duration::from_millis(200));
     }
     Err(error("SERVICE_NOT_READY", "자동 실행은 등록했지만 서비스 연결을 확인하지 못했어요. aam service status와 앱 로그를 확인해 주세요."))
+}
+
+/// 0.44.1까지의 등록 값. launchd가 서비스와 그 자식(계정 확인 CLI·omp gateway)을 최저 우선순위로 돌려, 기기가 바쁘면 계정 확인이
+/// 제한 시간 20초를 넘기고 요청이 거절됐다.
+#[cfg(target_os = "macos")]
+const BACKGROUND_TYPE: &str = "<key>ProcessType</key><string>Background</string>";
+
+/// 예전 우선순위로 등록된 plist면 고친 내용. 나머지 줄은 그대로 둔다.
+#[cfg(target_os = "macos")]
+pub fn standard_priority(plist: &str) -> Option<String> {
+    plist.contains(BACKGROUND_TYPE).then(|| plist.replace(BACKGROUND_TYPE, "<key>ProcessType</key><string>Standard</string>"))
+}
+
+/// 앱이 등록한 LaunchAgent가 예전 우선순위로 남아 있는지. `kickstart`는 plist를 다시 읽지 않아 재등록해야 바뀐다.
+/// 앱 기록과 다른(사용자가 바꾼) plist는 대상이 아니다.
+#[cfg(target_os = "macos")]
+pub(crate) fn service_registration_stale(paths: &Paths) -> bool {
+    let Ok(Some(record)) = read_owned::<ServiceInstall>(&paths.home.join("service-install.json")) else { return false };
+    record.owner == OWNER
+        && standard_priority(&record.plist_contents).is_some()
+        && fs::read_to_string(&record.plist_path).is_ok_and(|installed| installed == record.plist_contents)
+}
+
+/// plist와 소유 기록을 함께 바꾼다. 하나라도 못 쓰면 둘 다 이전 내용으로 되돌린다. 짝이 어긋나면 이후 설치·재시작이
+/// 사용자가 바꾼 등록으로 보고 거절하기 때문이다.
+#[cfg(target_os = "macos")]
+fn replace_registration(record_path: &Path, old: &ServiceInstall, new: &ServiceInstall) -> Result<(), ApiError> {
+    let written = atomic_write(&new.plist_path, new.plist_contents.as_bytes()).and_then(|()| save(record_path, new));
+    if written.is_err() {
+        atomic_write(&old.plist_path, old.plist_contents.as_bytes())?;
+        // 기록 쓰기가 실패했다면 이전 기록이 그대로 있다. 내용이 다를 때만 되돌린다.
+        if read_owned::<ServiceInstall>(record_path).ok().flatten().is_none_or(|kept| kept.plist_contents != old.plist_contents) {
+            save(record_path, old)?;
+        }
+    }
+    written
+}
+
+/// 등록이 받아들여질 때까지 10초 동안 다시 시도한다.
+#[cfg(target_os = "macos")]
+fn bootstrap_service(plist: &Path) -> Result<bool, ApiError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if launchctl(&["bootstrap".into(), domain(), plist.to_string_lossy().into_owned()])? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 등록을 내리고 고친 plist로 다시 올린다. 파일을 못 바꾸거나 새 등록이 거절되면 이전 등록으로 되돌려 서비스를 올린 뒤 오류를 알린다.
+#[cfg(target_os = "macos")]
+fn service_reregister(paths: &Paths, old: ServiceInstall, contents: String) -> Result<(), ApiError> {
+    if !launchctl(&["bootout".into(), target()])? {
+        return Err(error("SERVICE_BOOTOUT_FAILED", "이전 자동 실행을 끄지 못했어요. 서비스는 그대로 뒀어요."));
+    }
+    // bootout은 비동기다. 등록이 사라져야 다음 bootstrap이 성공한다.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && launchctl(&["print".into(), target()]).unwrap_or(true) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let record_path = paths.home.join("service-install.json");
+    let new = ServiceInstall { plist_contents: contents, ..old.clone() };
+    let failure = match replace_registration(&record_path, &old, &new) {
+        Ok(()) if bootstrap_service(&new.plist_path).unwrap_or(false) => return Ok(()),
+        Ok(()) => {
+            replace_registration(&record_path, &new, &old)?;
+            error("SERVICE_BOOTSTRAP_FAILED", "새 우선순위로 등록하지 못해 이전 등록으로 되돌렸어요.")
+        }
+        Err(failure) => failure,
+    };
+    if !bootstrap_service(&old.plist_path)? {
+        return Err(error("SERVICE_BOOTSTRAP_FAILED", "서비스를 다시 등록하지 못했어요. `aam service install`을 실행해 주세요."));
+    }
+    Err(failure)
 }
 
 #[cfg(target_os = "macos")]
@@ -792,6 +870,9 @@ pub(crate) fn service_kickstart(paths: &Paths) -> Result<(), ApiError> {
     }
     if !launchctl(&["print".into(), target()])? {
         return Err(error("SERVICE_NOT_LOADED", "자동 실행이 등록돼 있지 않아요. `aam service install`로 먼저 등록해 주세요."));
+    }
+    if let Some(contents) = standard_priority(&record.plist_contents) {
+        return service_reregister(paths, record, contents);
     }
     if !launchctl(&["kickstart".into(), "-k".into(), target()])? {
         return Err(error("SERVICE_RESTART_FAILED", "서비스를 다시 시작하지 못했어요. 서비스는 그대로 뒀어요. 잠시 뒤 다시 시도해 주세요."));
@@ -936,6 +1017,55 @@ pub use windows_install::{
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_an_app_owned_background_registration_is_stale() {
+        let dir = std::env::temp_dir().join(format!("aam-registration-{}", aam_protocol::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { home: dir.clone(), socket: dir.join("socket"), database: dir.join("db"), profiles: dir.join("profiles") };
+        let plist = dir.join("agent.plist");
+        let old = format!("<dict>\n<key>Label</key><string>x</string>\n{BACKGROUND_TYPE}\n<key>PATH</key></dict>");
+        let record = |contents: &str| {
+            let record = ServiceInstall { owner: OWNER.into(), binary_path: dir.join("aam-service"), plist_path: plist.clone(), plist_contents: contents.into(), uninstall_permit: None };
+            save(&dir.join("service-install.json"), &record).unwrap();
+        };
+        assert!(!service_registration_stale(&paths), "기록이 없으면 앱이 등록한 것이 아니다");
+        record(&old);
+        fs::write(&plist, &old).unwrap();
+        assert!(service_registration_stale(&paths));
+        fs::write(&plist, format!("{old}<!-- 사용자 수정 -->")).unwrap();
+        assert!(!service_registration_stale(&paths), "사용자가 바꾼 등록은 건드리지 않는다");
+        let fixed = standard_priority(&old).unwrap();
+        assert_eq!(fixed, old.replace("Background", "Standard"), "우선순위 말고는 그대로다");
+        record(&fixed);
+        fs::write(&plist, &fixed).unwrap();
+        assert!(!service_registration_stale(&paths), "고친 뒤에는 다시 고치지 않는다");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_record_write_restores_the_matching_old_registration() {
+        let dir = std::env::temp_dir().join(format!("aam-registration-{}", aam_protocol::new_id()));
+        let locked = dir.join("state");
+        fs::create_dir_all(&locked).unwrap();
+        let (plist, record_path) = (dir.join("agent.plist"), locked.join("service-install.json"));
+        let old = ServiceInstall { owner: OWNER.into(), binary_path: dir.join("aam-service"), plist_path: plist.clone(), plist_contents: BACKGROUND_TYPE.into(), uninstall_permit: None };
+        let new = ServiceInstall { plist_contents: standard_priority(BACKGROUND_TYPE).unwrap(), ..old.clone() };
+        save(&record_path, &old).unwrap();
+        fs::write(&plist, &old.plist_contents).unwrap();
+        // 기록 폴더에 쓸 수 없으면 plist만 바뀐 채로 끝나려 한다.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = replace_registration(&record_path, &old, &new);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        let pair = || (fs::read_to_string(&plist).unwrap(), read_owned::<ServiceInstall>(&record_path).unwrap().unwrap().plist_contents);
+        assert_eq!(pair(), (old.plist_contents.clone(), old.plist_contents.clone()));
+        replace_registration(&record_path, &old, &new).unwrap();
+        assert_eq!(pair(), (new.plist_contents.clone(), new.plist_contents.clone()));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn registered_native_resolves_entry_link_and_rejects_shim_or_relative_paths() {

@@ -202,7 +202,7 @@ export interface UpdateStatus { enabled: boolean; available: UpdateOffer | null;
 export const updatesStatus = (force = false) => native<UpdateStatus>("updates_status", { force });
 export const installUpdate = () => native<void>("install_update");
 export const restartAfterUpdate = () => native<void>("restart_after_update");
-export interface ServiceVersionReport { appVersion: string; serviceVersion: string | null; state: "current" | "older" | "newer" | "unknown"; mismatch: boolean }
+export interface ServiceVersionReport { appVersion: string; serviceVersion: string | null; state: "current" | "older" | "newer" | "unknown"; registrationStale: boolean; mismatch: boolean }
 /// 앱과 실행 중인 서비스의 버전 비교(읽기 전용). 서비스가 응답하지 않으면 오류.
 export const serviceVersionStatus = () => native<ServiceVersionReport>("service_version_status");
 export type { BusyReport, OmpBusy, RestartReport, RestartStatus, ToolBusy } from "./serviceRestart";

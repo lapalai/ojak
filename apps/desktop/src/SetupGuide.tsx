@@ -94,9 +94,10 @@ export function ServiceVersionNotice({ snapshot, onReload }: { snapshot: Snapsho
   }
   if (!report?.mismatch) return null;
   const guidance = confirm ? restartGuidance(confirm) : null;
+  const priorityOnly = report.registrationStale && report.state === "current";
   return <div className="update-box service-version-notice" role="status">
-    <p><strong>{t("serviceVersion.title")}</strong></p>
-    <p>{t(report.serviceVersion ? "serviceVersion.body" : "serviceVersion.bodyUnknown", { service: report.serviceVersion ?? "", app: report.appVersion })}</p>
+    <p><strong>{t(priorityOnly ? "serviceVersion.staleTitle" : "serviceVersion.title")}</strong></p>
+    <p>{t(priorityOnly ? "serviceVersion.staleBody" : report.serviceVersion ? "serviceVersion.body" : "serviceVersion.bodyUnknown", { service: report.serviceVersion ?? "", app: report.appVersion })}</p>
     <ActionFeedback error={action.error} message={null} />
     <div className="update-actions">
       <button type="button" className="primary" disabled={action.pending} onClick={() => restart(false)}>{action.pending ? <Loader2 size={14} className="spinner" /> : null}{t("serviceVersion.restart")}</button>

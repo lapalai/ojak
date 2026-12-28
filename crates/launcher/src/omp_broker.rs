@@ -413,7 +413,7 @@ fn agent_plist(paths: &Paths) -> Result<String, ApiError> {
     let ports = paths.omp_ports();
     let bind = if ports.is_default() { String::new() } else { format!("<string>--bind=127.0.0.1:{}</string>", ports.broker) };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>auth-broker</string><string>serve</string>{}</array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string></dict>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>auth-broker</string><string>serve</string>{}</array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Standard</string>\n<key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string><key>AAM_HOME</key><string>{}</string></dict>\n</dict></plist>\n",
         xml_escape(&omp.to_string_lossy()),
         bind,
         xml_escape(&home()?.to_string_lossy()),
@@ -436,6 +436,22 @@ enum AgentDisposition { Absent, Owned, Foreign }
 fn agent_disposition(installed: Option<&str>, generated: Option<&str>, recorded_digest: Option<&str>) -> AgentDisposition {
     let Some(text) = installed else { return AgentDisposition::Absent };
     if generated == Some(text) || recorded_digest == Some(digest(text.as_bytes()).as_str()) { AgentDisposition::Owned } else { AgentDisposition::Foreign }
+}
+
+/// 앱이 만든 broker LaunchAgent가 예전 우선순위로 남아 있는지.
+#[cfg(target_os = "macos")]
+fn agent_stale(paths: &Paths) -> bool {
+    let recorded = load_agent_receipt(paths).map(|receipt| receipt.plist_digest);
+    agent_plist_path().ok().and_then(|path| fs::read_to_string(path).ok()).is_some_and(|installed| {
+        aam_launcher::install::standard_priority(&installed).is_some()
+            && agent_disposition(Some(&installed), None, recorded.as_deref()) == AgentDisposition::Owned
+    })
+}
+
+/// 예전 우선순위의 broker를 다시 등록한다. 로그인·omp 설정은 바꾸지 않는다.
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_agent(paths: &Paths) -> Result<(), ApiError> {
+    if agent_stale(paths) { ensure_broker(paths) } else { Ok(()) }
 }
 
 /// LaunchAgent를 내리고 등록이 사라질 때까지 기다린다. bootout은 비동기라 기다려야 다음 bootstrap이 성공한다.

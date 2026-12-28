@@ -694,7 +694,13 @@ fn execute(paths: &Paths, action: Action) -> Result<(), ApiError> {
                     ServiceAction::Install => install::service_install(paths)?,
                     ServiceAction::Uninstall => install::service_uninstall(paths)?,
                     ServiceAction::Stop => install::service_stop(paths)?,
-                    ServiceAction::Restart { force } => aam_launcher::service_version::restart(paths, force)?.cli_text()?,
+                    ServiceAction::Restart { force } => {
+                        let text = aam_launcher::service_version::restart(paths, force)?.cli_text()?;
+                        // 로그인 연결 서비스도 예전 우선순위면 함께 다시 등록한다.
+                        #[cfg(target_os = "macos")]
+                        omp_broker::refresh_agent(paths)?;
+                        text
+                    }
                     ServiceAction::Status => {
                         let mut text = install::service_status(paths)?;
                         if let Some(version) = aam_launcher::service_version::status_text(paths) {

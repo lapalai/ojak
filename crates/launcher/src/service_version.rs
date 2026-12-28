@@ -55,6 +55,8 @@ pub struct VersionReport {
     pub app_version: String,
     pub service_version: Option<String>,
     pub state: ServiceVersion,
+    /// 자동 실행이 예전 우선순위로 등록돼 있다(macOS). 버전이 같아도 다시 등록해야 바뀐다.
+    pub registration_stale: bool,
     /// 다시 시작해야 앱과 맞는다.
     pub mismatch: bool,
 }
@@ -93,6 +95,7 @@ pub fn report(app: &str, service: Option<&str>) -> VersionReport {
         app_version: app.to_owned(),
         service_version: service.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned),
         state,
+        registration_stale: false,
         mismatch: state.needs_restart(),
     }
 }
@@ -100,7 +103,20 @@ pub fn report(app: &str, service: Option<&str>) -> VersionReport {
 /// 서비스가 응답할 때만 보고서를 만든다. 응답이 없으면 그 오류를 그대로 돌려준다.
 pub fn read_report(paths: &Paths) -> Result<VersionReport, ApiError> {
     let info = ServiceInfo::from_snapshot(&crate::read_snapshot(paths)?);
-    Ok(report(APP_VERSION, info.version.as_deref()))
+    let mut report = report(APP_VERSION, info.version.as_deref());
+    // 더 새 서비스는 되돌리지 않으므로 등록도 이 앱이 고치지 않는다.
+    report.registration_stale = report.state != ServiceVersion::Newer && registration_stale(paths);
+    report.mismatch |= report.registration_stale;
+    Ok(report)
+}
+
+#[cfg(target_os = "macos")]
+fn registration_stale(paths: &Paths) -> bool {
+    crate::install::service_registration_stale(paths)
+}
+#[cfg(not(target_os = "macos"))]
+fn registration_stale(_paths: &Paths) -> bool {
+    false
 }
 
 /// 이미 읽은 snapshot으로 만든 보고서.
@@ -113,7 +129,9 @@ pub fn status_text(paths: &Paths) -> Option<String> {
     let report = read_report(paths).ok()?;
     let service = report.service_version.as_deref().unwrap_or("알 수 없음");
     let mut text = format!("서비스 버전: {service} (앱 {})", report.app_version);
-    if report.mismatch {
+    if report.registration_stale {
+        text.push_str("\n자동 실행이 예전 우선순위로 등록돼 있어 기기가 바쁘면 멈출 수 있어요. `aam service restart`로 다시 등록해 주세요.");
+    } else if report.mismatch {
         text.push_str("\n서비스가 앱과 달라요. `aam service restart`로 다시 시작해 주세요.");
     }
     Some(text)
@@ -292,6 +310,8 @@ impl ServiceInfo {
 /// 재시작 순서의 플랫폼별 단계. 테스트에서는 기록용 가짜를 쓴다.
 pub trait RestartHost {
     fn info(&mut self) -> Result<ServiceInfo, ApiError>;
+    /// 버전이 같아도 자동 실행을 다시 등록해야 하는지.
+    fn registration_stale(&mut self) -> bool;
     /// 재시작이 끊을 작업을 읽는다(읽기 전용).
     fn busy(&mut self) -> Result<BusyReport, ApiError>;
     /// 새 배정을 닫는다. `interrupt`가 아니면 점유 lease가 없음도 함께 확인하고, 있으면 `SESSION_BUSY`(아무것도 바꾸지 않음).
@@ -308,7 +328,7 @@ pub trait RestartHost {
 pub fn restart_checked(host: &mut dyn RestartHost, app_version: &str, wait: Duration, force: bool) -> Result<RestartReport, ApiError> {
     let before = host.info()?;
     let state = compare(app_version, before.version.as_deref());
-    if state == ServiceVersion::Current {
+    if state == ServiceVersion::Current && !host.registration_stale() {
         return Ok(RestartReport::unchanged(format!("서비스가 이미 앱과 같은 버전({app_version})이라 다시 시작하지 않았어요.")));
     }
     if state == ServiceVersion::Newer {
@@ -389,6 +409,9 @@ struct SystemHost<'a>(&'a Paths);
 impl RestartHost for SystemHost<'_> {
     fn info(&mut self) -> Result<ServiceInfo, ApiError> {
         Ok(ServiceInfo::from_snapshot(&crate::read_snapshot(self.0)?))
+    }
+    fn registration_stale(&mut self) -> bool {
+        registration_stale(self.0)
     }
     fn busy(&mut self) -> Result<BusyReport, ApiError> {
         busy_preview(self.0)
@@ -563,6 +586,8 @@ mod tests {
         /// 예전 서비스: 동의한 닫기도 permit을 주지 못한다.
         old_service: bool,
         restart_fails: bool,
+        /// 자동 실행이 예전 우선순위로 등록돼 있다.
+        stale: bool,
         /// 재시작 뒤 서비스가 알리는 버전.
         new_version: Option<&'static str>,
         before: Option<&'static str>,
@@ -579,6 +604,7 @@ mod tests {
                 gate_refuses: false,
                 old_service: false,
                 restart_fails: false,
+                stale: false,
                 new_version: Some("0.2.0"),
                 before,
                 restarted: false,
@@ -597,6 +623,9 @@ mod tests {
             } else {
                 Ok(ServiceInfo { version: self.before.map(str::to_owned), started_at: 1 })
             }
+        }
+        fn registration_stale(&mut self) -> bool {
+            self.stale
         }
         fn busy(&mut self) -> Result<BusyReport, ApiError> {
             Ok(if self.reads.len() > 1 { self.reads.remove(0) } else { self.reads[0].clone() })
@@ -627,6 +656,19 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn a_stale_registration_restarts_a_current_service_but_never_a_newer_one() {
+        let idle = || busy_with(vec![], omp(0, 0));
+        let mut host = Fake { stale: true, ..Fake::with_busy(Some("0.2.0"), idle()) };
+        assert_eq!(restart_checked(&mut host, "0.2.0", SHORT, false).unwrap().status, RestartStatus::Restarted);
+        // 쓰는 작업이 있으면 다른 재시작과 똑같이 동의를 받는다.
+        let mut host = Fake { stale: true, ..Fake::with_busy(Some("0.2.0"), busy_with(vec![], omp(1, 0))) };
+        assert_eq!(restart_checked(&mut host, "0.2.0", SHORT, false).unwrap().status, RestartStatus::Busy);
+        assert!(host.calls.is_empty());
+        let mut host = Fake { stale: true, ..Fake::with_busy(Some("0.3.0"), idle()) };
+        assert_eq!(restart_checked(&mut host, "0.2.0", SHORT, true).unwrap().status, RestartStatus::Unchanged);
+    }
     const OLD: Option<&str> = Some("0.1.1");
 
     #[test]
