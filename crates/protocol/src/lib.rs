@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub mod handoff;
 mod ipc;
 mod process;
 mod reset;

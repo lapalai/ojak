@@ -12,11 +12,14 @@ use aam_protocol::{
     hub::{access_value, normalize_url, Invite},
     now_ms, secure, ApiError, Paths,
 };
+#[cfg(unix)]
+use aam_protocol::handoff::{into_fd, Generation, Link, Supervisor};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use server::{Backend, Hub, Listing, HOST_APPROVER};
 use state::{read_hub_config, write_hub_config, ClaimInfo, DeviceInfo, HubConfig, Store, CODE_TTL_MS};
 use std::{
+    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -56,6 +59,14 @@ enum Action {
         /// 시험과 이 기기 안 확인용. Cloudflare Access를 거치지 않은 요청도 받아요. 운영에서는 쓰지 않아요.
         #[arg(long, hide = true)]
         no_access_check: bool,
+        /// 관리자가 띄운 작업자. 직접 쓰지 않아요.
+        #[arg(long, hide = true)]
+        worker: bool,
+    },
+    #[command(about = "돌고 있는 허브를 지금 설치된 버전으로 바꿔요. 연결된 기기의 요청은 끊기지 않아요.")]
+    Reload {
+        #[arg(long, default_value_t = DEFAULT_PORT, help = "허브가 연 포트")]
+        port: u16,
     },
     #[command(about = "새 기기를 등록할 초대 문자열을 만들어요. 10분 안에 한 번만 쓸 수 있어요.")]
     Pair {
@@ -185,9 +196,84 @@ fn bind(port: u16, flag: &str) -> Result<TcpListener, ApiError> {
     })
 }
 
-fn serve(paths: &Paths, port: u16, claim_port: u16, access_check: bool) -> Result<(), ApiError> {
-    let listener = bind(port, "--port")?;
-    let claim_listener = bind(claim_port, "--claim-port")?;
+/// Unix에서는 먼저 관리자가 되어 두 포트를 쥐고, 실제 허브는 `--worker`로 띄운다(`aam_protocol::handoff`). 그래서 포트를 놓지 않고 버전을 바꾼다.
+#[cfg(unix)]
+fn listeners(port: u16, claim_port: u16, worker: bool) -> Result<(TcpListener, TcpListener, Option<Arc<Link>>), ApiError> {
+    if !worker {
+        Supervisor::new("--worker", || {
+            let (main, claims) = (bind(port, "--port")?, bind(claim_port, "--claim-port")?);
+            Ok((None, [("hub".to_owned(), into_fd(main)), ("claims".to_owned(), into_fd(claims))].into()))
+        })?
+        .run();
+    }
+    let lost = || ApiError::new("HUB_BIND_FAILED", "물려받을 허브 연결이 없어요. --worker 없이 실행해 주세요.");
+    let link = Link::from_env()?.ok_or_else(lost)?;
+    link.wait_activation()?;
+    let take = |name: &str| link.take(name).map(TcpListener::from).ok_or_else(lost);
+    let (main, claims) = (take("hub")?, take("claims")?);
+    for listener in [&main, &claims] {
+        listener.set_nonblocking(true).map_err(|_| lost())?;
+    }
+    Ok((main, claims, Some(link)))
+}
+
+#[cfg(unix)]
+struct Member(Arc<Hub>);
+#[cfg(unix)]
+impl Generation for Member {
+    // 허브는 파일 잠금 아래에서만 상태를 바꾸고 배경 작업이 없다. 연결 받기만 멈추면 된다.
+    fn drain(&self) -> bool {
+        self.0.gate().close();
+        true
+    }
+    fn resume(&self) {
+        self.0.gate().open();
+    }
+    fn idle(&self) -> bool {
+        self.0.idle()
+    }
+}
+
+/// launchd가 띄운 허브의 관리자에게 교대를 알린다. 교대를 모르는 예전 허브에 신호를 보내면 그냥 끝나므로 먼저 확인한다.
+fn reload(port: u16) -> Result<(), ApiError> {
+    let health = || -> Option<serde_json::Value> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream.write_all(b"GET /hub/v1/healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
+        let mut text = String::new();
+        stream.read_to_string(&mut text).ok()?;
+        serde_json::from_str(text.split_once("\r\n\r\n")?.1).ok()
+    };
+    let before = health().ok_or_else(|| ApiError::new("HUB_NOT_RUNNING", "이 포트에서 돌고 있는 허브를 찾지 못했어요."))?;
+    let Some(worker) = before["worker"].as_u64() else {
+        return Err(ApiError::new("HUB_RELOAD_UNSUPPORTED", "지금 도는 허브는 끊지 않고 바꿀 수 없는 버전이에요. 작업이 없을 때 자동 실행을 다시 시작해 주세요."));
+    };
+    #[cfg(target_os = "macos")]
+    let signalled = {
+        // SAFETY: 인자가 없고 실패하지 않는다.
+        let uid = unsafe { libc::geteuid() };
+        std::process::Command::new("/bin/launchctl").args(["kill", "SIGHUP", &format!("gui/{uid}/ai.aam.hub")]).status().is_ok_and(|status| status.success())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let signalled = false;
+    if !signalled {
+        return Err(ApiError::new("HUB_RELOAD_FAILED", "허브 자동 실행(ai.aam.hub)에 신호를 보내지 못했어요. 허브는 그대로예요. 직접 띄웠다면 관리자 프로세스에 SIGHUP을 보내 주세요."));
+    }
+    for _ in 0..300 {
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(now) = health().filter(|now| now["worker"].as_u64().is_some_and(|pid| pid != worker)) {
+            println!("연결을 끊지 않고 허브를 버전 {}으로 바꿨어요.", now["version"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
+    }
+    Err(ApiError::new("HUB_RELOAD_PENDING", "새 허브로 바꾸지 못해 예전 허브가 그대로 일하고 있어요. 끊긴 요청은 없어요."))
+}
+
+fn serve(paths: &Paths, port: u16, claim_port: u16, access_check: bool, #[cfg_attr(windows, allow(unused_variables))] worker: bool) -> Result<(), ApiError> {
+    #[cfg(unix)]
+    let (listener, claim_listener, link) = listeners(port, claim_port, worker)?;
+    #[cfg(not(unix))]
+    let (listener, claim_listener) = (bind(port, "--port")?, bind(claim_port, "--claim-port")?);
     let address = listener.local_addr().map_err(|_| ApiError::new("HUB_BIND_FAILED", "열린 주소를 확인하지 못했어요."))?;
     let claim_address = claim_listener.local_addr().map_err(|_| ApiError::new("HUB_BIND_FAILED", "열린 주소를 확인하지 못했어요."))?;
     eprintln!("hub start bind={address} claim-bind={claim_address} access-check={access_check} version={}", env!("CARGO_PKG_VERSION"));
@@ -197,6 +283,11 @@ fn serve(paths: &Paths, port: u16, claim_port: u16, access_check: bool) -> Resul
         .name("hub-claims".into())
         .spawn(move || claims.serve_claims(claim_listener))
         .map_err(|_| ApiError::new("HUB_BIND_FAILED", "승인 요청 listener를 시작하지 못했어요."))?;
+    #[cfg(unix)]
+    if let Some(link) = link {
+        link.follow(Arc::new(Member(Arc::clone(&hub))));
+        link.active();
+    }
     hub.serve(listener);
     Ok(())
 }
@@ -351,7 +442,8 @@ fn main() {
         .map_err(|_| ApiError::new("PATHS_UNAVAILABLE", "앱 폴더를 확인하지 못했어요."))
         .and_then(|paths| match cli.command {
             Action::Setup { url, access_client_id } => setup(&paths, &url, &access_client_id),
-            Action::Serve { port, claim_port, no_access_check } => serve(&paths, port, claim_port, !no_access_check),
+            Action::Serve { port, claim_port, no_access_check, worker } => serve(&paths, port, claim_port, !no_access_check, worker),
+            Action::Reload { port } => reload(port),
             Action::Pair { name_hint, json } => pair(&paths, name_hint.as_deref(), json),
             Action::Info { json } => info(&paths, json),
             Action::Approvals { json } => approvals(&paths, json),

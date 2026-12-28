@@ -23,11 +23,12 @@ const BATCH_ROWS: usize = 4000;
 /// 한 회차가 올리는 최대 묶음 수. 남은 행은 다음 회차에 올린다.
 const MAX_BATCHES: usize = 60;
 
-pub(crate) fn start(paths: Paths) {
+pub(crate) fn start(service: std::sync::Arc<crate::Service>) {
     let spawned = std::thread::Builder::new().name("ojak-usage-sync".into()).spawn(move || {
         std::thread::sleep(FIRST_DELAY);
         loop {
-            run_cycle(&paths);
+            // 교대로 물러난 서비스는 새로 시작하지 않는다. 겹쳐 돌아도 색인은 자체 잠금이, 전송은 덮어쓰기가 지킨다.
+            if !service.quiesce.stopped() { run_cycle(&service.paths); }
             std::thread::sleep(INTERVAL);
         }
     });

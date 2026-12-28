@@ -31,6 +31,7 @@
 - `access_value`: Cloudflare Access 서비스 토큰 값으로 쓸 수 있는 글자(영문·숫자·`._-`, 256자 이하). 요청 헤더에 그대로 들어가므로 여기서 거른다.
 - 헤더 이름: `MARKER_HEADER`(`x-ojak-hub`, 허브가 만든 응답 표시), `ACCESS_ID_HEADER`·`ACCESS_SECRET_HEADER`.
 - 허브 응답 형식(0.37.0): `GET /hub/v1/accounts`는 `{accounts, apiAccounts}`이고 `apiAccounts`는 `{id,provider,accountKey}` 배열이다(없으면 빈 목록으로 읽는다). `api/` 경로의 오류는 `{error:{code,message,submitted}}`이며 `x-ojak-hub`가 붙은 `submitted:false`만 "공급자에 보내지 않았다"는 보장이다. 규칙의 정본은 [hub](hub.md)·[omp-bridge](omp-bridge.md). 이 크레이트에 새 타입은 없다(허브·서비스가 각자 읽는다).
+- `handoff`(Unix, `handoff.rs`): 무중단 버전 교대. `Supervisor`(launchd·systemd가 띄운 프로세스)는 listening 소켓과 단일 실행 잠금만 쥐고 요청을 읽지 않는다. 작업자는 `Link`로 소켓을 물려받고 `Generation{drain,resume,idle}`을 구현한다. 순서는 ready → drain/drained(`busy`면 3초 간격 20회 재시도) → activate/active → 10초 시험 기간 → retire이며, 어느 단계든 실패하면 예전 작업자가 `resume`한다. 끝나면 관리자도 같은 PID로 새 실행 파일을 exec한다. 연결 받기는 `Gate`를 거쳐야 하고, 두 작업자가 동시에 받지 않는다. 관리자가 죽으면 작업자도 끝난다.
 - `secure::read_secret_line(prompt)`: 비밀 한 줄을 표준 입력에서 읽는다(터미널이면 화면에 보이지 않게). API 키 등록, `aam-hub setup`, `aam hub join`이 쓴다.
 
 ## 주요 엔티티

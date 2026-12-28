@@ -29,6 +29,8 @@ use std::{
 
 /// 이 `aam`(앱에 묶인 launcher)의 버전. `aam-service`와 같은 workspace 버전이다.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 준비(허브 조회 포함)와 예전 서비스의 배경 작업이 끝나기를 기다리는 시간까지 넉넉히 둔다.
+const HANDOFF_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,6 +314,8 @@ pub trait RestartHost {
     fn info(&mut self) -> Result<ServiceInfo, ApiError>;
     /// 버전이 같아도 자동 실행을 다시 등록해야 하는지.
     fn registration_stale(&mut self) -> bool;
+    /// 무중단 교대를 시작한다. 이 서비스가 할 수 없으면(예전 버전·Windows) 거짓이고 아무것도 바꾸지 않는다.
+    fn handoff(&mut self) -> Result<bool, ApiError>;
     /// 재시작이 끊을 작업을 읽는다(읽기 전용).
     fn busy(&mut self) -> Result<BusyReport, ApiError>;
     /// 새 배정을 닫는다. `interrupt`가 아니면 점유 lease가 없음도 함께 확인하고, 있으면 `SESSION_BUSY`(아무것도 바꾸지 않음).
@@ -333,6 +337,10 @@ pub fn restart_checked(host: &mut dyn RestartHost, app_version: &str, wait: Dura
     }
     if state == ServiceVersion::Newer {
         return Ok(RestartReport::unchanged("서비스가 앱보다 새 버전이라 다시 시작하지 않았어요. 앱을 최신 버전으로 설치해 주세요.".into()));
+    }
+    // 등록을 다시 해야 하면 관리자까지 내려야 하므로 무중단으로 할 수 없다.
+    if !host.registration_stale() && host.handoff()? {
+        return await_handoff(host, app_version, &before);
     }
     let preview = host.busy()?;
     if !force && preview.needs_consent() {
@@ -403,6 +411,49 @@ pub fn restart_checked(host: &mut dyn RestartHost, app_version: &str, wait: Dura
     })
 }
 
+/// 교대한 새 서비스가 응답할 때까지 기다린다. 예전 서비스가 바쁘면 관리자가 스스로 다시 시도한다. 끝내 바뀌지 않아도 예전 서비스가
+/// 계속 일하므로 끊긴 작업은 없다.
+fn await_handoff(host: &mut dyn RestartHost, app_version: &str, before: &ServiceInfo) -> Result<RestartReport, ApiError> {
+    let deadline = Instant::now() + HANDOFF_WAIT;
+    loop {
+        if let Ok(info) = host.info() {
+            if info.started_at != before.started_at {
+                if compare(app_version, info.version.as_deref()) != ServiceVersion::Current {
+                    return Err(ApiError::new("SERVICE_VERSION_STALE", "서비스를 바꿨지만 아직 예전 버전이에요. 자동 실행이 다른 위치의 앱을 가리킬 수 있어요. `aam service uninstall` 뒤 이 앱의 `aam service install`을 실행해 주세요."));
+                }
+                return Ok(RestartReport {
+                    status: RestartStatus::Restarted,
+                    message: format!("작업을 끊지 않고 서비스를 버전 {app_version}으로 바꿨어요. 진행 중이던 응답은 예전 서비스가 끝까지 전달해요."),
+                    busy: BusyReport::idle(),
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ApiError::new("SERVICE_HANDOFF_PENDING", "새 서비스로 바꾸지 못해 예전 서비스가 그대로 일하고 있어요. 끊긴 작업은 없어요. 잠시 뒤 다시 시도해 주세요."));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 앱 업데이트 뒤 서비스를 새 실행 파일로 바꾼다. 무중단으로 할 수 없는 서비스만 다시 시작한다.
+#[cfg(unix)]
+pub fn reload(paths: &Paths) -> Result<(), ApiError> {
+    let mut host = SystemHost(paths);
+    if let Ok(before) = host.info() {
+        if !host.registration_stale() && host.handoff()? {
+            let deadline = Instant::now() + HANDOFF_WAIT;
+            while Instant::now() < deadline {
+                if host.info().is_ok_and(|info| info.started_at != before.started_at) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return Err(ApiError::new("SERVICE_HANDOFF_PENDING", "새 서비스로 바꾸지 못해 예전 서비스가 그대로 일하고 있어요. 끊긴 작업은 없어요. 잠시 뒤 다시 시도해 주세요."));
+        }
+    }
+    crate::install::service_kickstart(paths)
+}
+
 /// 실제 서비스를 대상으로 하는 단계. 점유 lease 검사는 서비스의 `service.prepareUninstall`이 한 트랜잭션으로 한다.
 struct SystemHost<'a>(&'a Paths);
 
@@ -412,6 +463,13 @@ impl RestartHost for SystemHost<'_> {
     }
     fn registration_stale(&mut self) -> bool {
         registration_stale(self.0)
+    }
+    fn handoff(&mut self) -> Result<bool, ApiError> {
+        match aam_protocol::call(self.0, "service.handoff", json!({})) {
+            Ok(_) => Ok(true),
+            Err(error) if matches!(error.code.as_str(), "METHOD_NOT_FOUND" | "HANDOFF_UNSUPPORTED") => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     fn busy(&mut self) -> Result<BusyReport, ApiError> {
         busy_preview(self.0)
@@ -588,6 +646,8 @@ mod tests {
         restart_fails: bool,
         /// 자동 실행이 예전 우선순위로 등록돼 있다.
         stale: bool,
+        /// 무중단 교대를 할 수 있는 서비스.
+        seamless: bool,
         /// 재시작 뒤 서비스가 알리는 버전.
         new_version: Option<&'static str>,
         before: Option<&'static str>,
@@ -605,6 +665,7 @@ mod tests {
                 old_service: false,
                 restart_fails: false,
                 stale: false,
+                seamless: false,
                 new_version: Some("0.2.0"),
                 before,
                 restarted: false,
@@ -626,6 +687,13 @@ mod tests {
         }
         fn registration_stale(&mut self) -> bool {
             self.stale
+        }
+        fn handoff(&mut self) -> Result<bool, ApiError> {
+            if self.seamless {
+                self.calls.push("handoff");
+                self.restarted = true;
+            }
+            Ok(self.seamless)
         }
         fn busy(&mut self) -> Result<BusyReport, ApiError> {
             Ok(if self.reads.len() > 1 { self.reads.remove(0) } else { self.reads[0].clone() })
@@ -656,6 +724,19 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn a_seamless_service_is_swapped_without_asking_even_while_work_is_running() {
+        let busy = busy_with(vec![], omp(3, 0));
+        let mut host = Fake { seamless: true, ..Fake::with_busy(OLD, busy.clone()) };
+        let report = restart_checked(&mut host, "0.2.0", SHORT, false).unwrap();
+        assert_eq!((report.status, report.busy), (RestartStatus::Restarted, BusyReport::idle()));
+        assert_eq!(host.calls, ["handoff"], "배정을 닫지도 다시 시작하지도 않는다");
+        // 자동 실행 등록을 바꿔야 하면 관리자까지 내려야 하므로 평소처럼 동의를 받는다.
+        let mut host = Fake { seamless: true, stale: true, ..Fake::with_busy(OLD, busy) };
+        assert_eq!(restart_checked(&mut host, "0.2.0", SHORT, false).unwrap().status, RestartStatus::Busy);
+        assert!(host.calls.is_empty());
+    }
 
     #[test]
     fn a_stale_registration_restarts_a_current_service_but_never_a_newer_one() {

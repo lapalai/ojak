@@ -101,7 +101,46 @@ impl Drop for ConnectionSlot {
     }
 }
 
+/// launchd·systemd가 띄운 관리자. 단일 실행 잠금과 RPC 소켓을 쥐고 같은 실행 파일의 작업자(`--worker`)를 돌린다. 돌아오지 않는다.
+#[cfg(unix)]
+pub fn supervise(paths: Paths) -> Result<(), ApiError> {
+    use aam_protocol::handoff::{into_fd, Supervisor};
+    Supervisor::new("--worker", || {
+        prepare_directories(&paths)?;
+        let lock = service_lifetime_lock(&paths)?;
+        remove_stale_socket(&paths)?;
+        let listener = aam_protocol::LocalListener::bind(&paths.socket).map_err(io_error)?;
+        Ok((Some(lock), std::iter::once(("rpc".to_owned(), into_fd(listener))).collect()))
+    })?
+    .run()
+}
+
 pub fn run(paths: Paths) -> Result<(), ApiError> {
+    prepare_directories(&paths)?;
+    // 관리자가 띄운 작업자는 관리자가 쥔 잠금 아래에서 돈다.
+    #[cfg(unix)]
+    let link = aam_protocol::handoff::Link::from_env()?;
+    #[cfg(unix)]
+    let _lock = link.is_none().then(|| service_lifetime_lock(&paths)).transpose()?;
+    #[cfg(not(unix))]
+    let _lock = service_lifetime_lock(&paths)?;
+    // 진단은 부가 기능이다. 로그 경로를 준비하지 못해도 서비스는 시작한다(상태에는 압박 여부가 unknown으로 드러난다).
+    if let Err(error) = crate::runtime_health::start(&paths) {
+        eprintln!("{}: {}", error.code, error.message);
+    }
+    // 수명 잠금을 쥔 동안에만 실행 표식을 정리한다. 다른 서비스가 이미 실행 중이면 위에서 돌아가 이 표식을 건드리지 않는다.
+    #[cfg(unix)]
+    let result = serve(&paths, link);
+    #[cfg(not(unix))]
+    let result = serve(&paths);
+    match &result {
+        Ok(()) => crate::runtime_health::finish_clean(&paths),
+        Err(error) => crate::runtime_health::finish_error(&paths, error),
+    }
+    result
+}
+
+fn prepare_directories(paths: &Paths) -> Result<(), ApiError> {
     if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         return Err(ApiError::new(
             "PLATFORM_UNSUPPORTED",
@@ -125,28 +164,10 @@ pub fn run(paths: Paths) -> Result<(), ApiError> {
             ));
         }
     }
-    let _lock = service_lifetime_lock(&paths)?;
-    // 진단은 부가 기능이다. 로그 경로를 준비하지 못해도 서비스는 시작한다(상태에는 압박 여부가 unknown으로 드러난다).
-    if let Err(error) = crate::runtime_health::start(&paths) {
-        eprintln!("{}: {}", error.code, error.message);
-    }
-    // 수명 잠금을 쥔 동안에만 실행 표식을 정리한다. 다른 서비스가 이미 실행 중이면 위에서 돌아가 이 표식을 건드리지 않는다.
-    let result = serve(&paths);
-    match &result {
-        Ok(()) => crate::runtime_health::finish_clean(&paths),
-        Err(error) => crate::runtime_health::finish_error(&paths, error),
-    }
-    result
+    Ok(())
 }
 
-fn serve(paths: &Paths) -> Result<(), ApiError> {
-    let _database_file = private_file(&paths.database)?;
-    for suffix in ["-wal", "-shm"] {
-        let path = std::path::PathBuf::from(format!("{}{suffix}", paths.database.display()));
-        if path.try_exists().map_err(io_error)? {
-            let _ = private_file(&path)?;
-        }
-    }
+fn remove_stale_socket(paths: &Paths) -> Result<(), ApiError> {
     #[cfg(unix)]
     match std::fs::symlink_metadata(&paths.socket) {
         Ok(metadata)
@@ -163,15 +184,63 @@ fn serve(paths: &Paths) -> Result<(), ApiError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(io_error(error)),
     }
+    #[cfg(not(unix))]
+    let _ = paths;
+    Ok(())
+}
+
+fn serve(paths: &Paths, #[cfg(unix)] link: Option<Arc<aam_protocol::handoff::Link>>) -> Result<(), ApiError> {
+    let _database_file = private_file(&paths.database)?;
+    for suffix in ["-wal", "-shm"] {
+        let path = std::path::PathBuf::from(format!("{}{suffix}", paths.database.display()));
+        if path.try_exists().map_err(io_error)? {
+            let _ = private_file(&path)?;
+        }
+    }
     let service = Service::open(paths.clone())?;
+    // 관리자가 있으면 예전 작업자가 물러난 뒤에야 상태를 바꾸고 요청을 받는다.
+    #[cfg(unix)]
+    let inherited = match &link {
+        Some(link) => {
+            let _ = service.link.set(Arc::clone(link));
+            service.bridge.get_or_init(|| crate::bridge::Bridge::prepare(&service)).warm_up();
+            link.wait_activation()?;
+            Some(link.take("rpc").ok_or_else(|| ApiError::new("SERVICE_HANDOFF_FAILED", "물려받을 서비스 소켓이 없어요."))?)
+        }
+        None => None,
+    };
     // 재시작 시 프로세스 identity를 먼저 조정한 뒤에 신규 배정을 받습니다.
     service.reconcile(true)?;
     // Unix는 0600 socket, Windows는 소유자 전용 보안 설명자의 named pipe(첫 인스턴스 독점)로 연다.
-    let listener = aam_protocol::LocalListener::bind(&paths.socket).map_err(io_error)?;
+    #[cfg(unix)]
+    let listener = match inherited {
+        Some(fd) => aam_protocol::LocalListener::from(fd),
+        None => {
+            remove_stale_socket(paths)?;
+            aam_protocol::LocalListener::bind(&paths.socket).map_err(io_error)?
+        }
+    };
+    #[cfg(unix)]
+    listener.set_nonblocking(true).map_err(io_error)?;
+    #[cfg(not(unix))]
+    let listener = {
+        remove_stale_socket(paths)?;
+        aam_protocol::LocalListener::bind(&paths.socket).map_err(io_error)?
+    };
     service.start_background();
     let connections = Arc::new(AtomicUsize::new(0));
+    #[cfg(unix)]
+    if let Some(link) = &link {
+        service.bridge.get().expect("위에서 만들었다").wait_listening(std::time::Duration::from_secs(10));
+        link.follow(Arc::new(crate::generation::Member { service: Arc::clone(&service), rpc: Arc::clone(&connections) }));
+        link.active();
+    }
     eprintln!("Ojak 서비스 준비 완료");
-    for stream in listener.incoming() {
+    loop {
+        #[cfg(unix)]
+        let stream = service.gate.accept_local(&listener);
+        #[cfg(not(unix))]
+        let stream = listener.accept();
         let mut stream = match stream {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -233,5 +302,4 @@ fn serve(paths: &Paths) -> Result<(), ApiError> {
             let _ = aam_protocol::write_frame(&mut stream, &response);
         });
     }
-    Ok(())
 }

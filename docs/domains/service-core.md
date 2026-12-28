@@ -9,7 +9,9 @@
 - 이 기기에는 API 키를 저장하지 않는다(`account.apiKeyAdd`는 `PLATFORM_UNSUPPORTED`, 문구는 허브의 키를 쓰라고 안내한다). 허브가 중계하는 키(`apiAccounts`)는 기기 쪽 후보로 그대로 쓴다.
 
 ## 진입점
-- `main.rs` — Windows 기본 실행/`--supervise`는 독립 감독 프로세스, `--worker`는 그 자식 서비스다. `--foreground`는 감독 없는 개발 실행이며 macOS의 기존 실행 방식은 유지한다.
+- `main.rs` — 기본 실행은 모든 OS에서 감독 프로세스이고 `--worker`는 그 자식 서비스다. Windows는 `supervisor.rs`, Unix는 `server::supervise`(`aam_protocol::handoff::Supervisor`)다. `--foreground`는 감독 없는 개발 실행이다.
+- 버전 교대(Unix, `generation.rs`): `service.handoff` RPC나 관리자에게 보낸 SIGHUP으로 시작한다. 예전 작업자는 배경 작업(`Quiesce`)이 끝나기를 요청을 받으면서 기다리고, 연결 받기를 멈춘 뒤 로그인 갱신이 없는 것을 확인하고 권한(`retired`)을 놓는다. 그 뒤에는 갱신을 시작하지 않는다. 같은 구독을 두 프로세스가 함께 갱신하면 로그인이 풀릴 수 있기 때문이다. **배경 작업을 새로 만들면 `quiesce.begin()`을 거쳐야 한다.** 새 작업자는 허브 목록·과금 정책만 미리 읽고(`warm_up`) 권한을 받은 뒤에 요청을 받는다. 저장 형식은 바로 앞 버전도 읽을 수 있게 추가만 한다. 시험은 `crates/service/tests/handoff.rs`(실제 실행 파일).
+- API 키 요청의 과금(`api_credit_requests`): 보내기 전에 계정·풀을 저장하고(`open_api_request`, 실패하면 보내지 않는다) 끝날 때 한 트랜잭션으로 한 번만 확정한다(`settle_api_request`). 소유 프로세스가 죽은 행은 `settle_dead_requests`가 '금액 미확인'으로 확정한다.
 - `server::run` (`server.rs:104`) — `service.lock` 단일 인스턴스(`service_lifetime_lock` `server.rs:90-94`, 호출 `server.rs:126`), peer uid == euid 검사(`aam_protocol::peer_is_self`; Unix는 연결 직후 `server.rs:181`, Windows는 요청 프레임을 읽은 뒤 `server.rs:206`), 연결 최대 64개(`server.rs:184`)
 - `Service::dispatch` (`crates/service/src/lib.rs:446`) — RPC 분기
 - `Service::start_background` (`crates/service/src/lib.rs:1864`) — reconcile 2초 주기, quota refresh 225–375초(지터), 브릿지 시작, 설치된 CLI 최신 버전 확인(시작 직후 + 6시간마다)

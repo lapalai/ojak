@@ -3,26 +3,23 @@
 use aam_protocol::{ApiError, Paths};
 
 /// 이 프로세스가 맡는 역할.
-/// - `Worker`: 서비스를 직접 돈다. macOS(launchd가 감독)의 기본이다.
 /// - `Foreground`: 감독 없이 서비스를 직접 돈다(개발·진단용). 모든 OS에서 같다.
-/// - `Supervise`: Windows 기본. 같은 실행 파일을 `--worker`로 띄워 감독한다.
-/// - `SupervisedWorker`: 감독 프로세스가 띄운 서비스(Windows).
+/// - `Supervise`: 기본. 같은 실행 파일을 `--worker`로 띄운다. Unix에서는 연결 자리를 쥐고 무중단으로 버전을 바꾼다.
+/// - `SupervisedWorker`: 감독 프로세스가 띄운 서비스.
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
-    Worker,
     Foreground,
     Supervise,
     SupervisedWorker,
 }
 
-/// 인자 하나(또는 없음)만 받는다. Windows가 아니면 `--supervise`·`--worker`는 없는 옵션이다.
+/// 인자 하나(또는 없음)만 받는다.
 fn mode(args: &[String]) -> Option<Mode> {
     match args {
-        [] if cfg!(windows) => Some(Mode::Supervise),
-        [] => Some(Mode::Worker),
+        [] => Some(Mode::Supervise),
         [arg] if arg == "--foreground" => Some(Mode::Foreground),
         [arg] if cfg!(windows) && arg == "--supervise" => Some(Mode::Supervise),
-        [arg] if cfg!(windows) && arg == "--worker" => Some(Mode::SupervisedWorker),
+        [arg] if arg == "--worker" => Some(Mode::SupervisedWorker),
         _ => None,
     }
 }
@@ -49,11 +46,8 @@ fn supervise(paths: Paths) -> Result<(), ApiError> {
 }
 
 #[cfg(not(windows))]
-fn supervise(_: Paths) -> Result<(), ApiError> {
-    Err(ApiError::new(
-        "PLATFORM_UNSUPPORTED",
-        "서비스 감독 프로세스는 Windows에서만 쓸 수 있어요.",
-    ))
+fn supervise(paths: Paths) -> Result<(), ApiError> {
+    aam_service::supervise(paths)
 }
 
 fn main() {
@@ -62,7 +56,7 @@ fn main() {
         if cfg!(windows) {
             println!("aam-service [--foreground | --supervise]\n이 사용자만 쓰는 AI 계정 관리 서비스예요. 로그인하거나 서비스를 설치하지는 않아요.\n옵션이 없으면 감독 프로세스로 실행해 서비스가 충돌해도 다시 띄워요. --foreground는 감독 없이 이 창에서 직접 실행해요.");
         } else {
-            println!("aam-service [--foreground]\n이 사용자만 쓰는 AI 계정 관리 서비스예요. 로그인하거나 서비스를 설치하지는 않아요.");
+            println!("aam-service [--foreground]\n이 사용자만 쓰는 AI 계정 관리 서비스예요. 로그인하거나 서비스를 설치하지는 않아요.\n옵션이 없으면 연결 자리를 쥔 관리자로 실행해 서비스를 끊김 없이 새 버전으로 바꿀 수 있어요. --foreground는 관리자 없이 이 창에서 직접 실행해요.");
         }
         return;
     }
@@ -88,7 +82,7 @@ fn main() {
         std::process::exit(1);
     }
     let result = match mode {
-        Mode::Worker | Mode::Foreground | Mode::SupervisedWorker => aam_service::run(paths),
+        Mode::Foreground | Mode::SupervisedWorker => aam_service::run(paths),
         Mode::Supervise => supervise(paths),
     };
     if let Err(error) = result {
@@ -111,21 +105,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_mode_is_supervision_only_on_windows() {
-        let expected = if cfg!(windows) { Mode::Supervise } else { Mode::Worker };
-        assert_eq!(mode(&[]), Some(expected));
-    }
-
-    #[test]
-    fn supervisor_and_worker_flags_exist_only_on_windows() {
-        let supervise = mode(&args(&["--supervise"]));
-        let worker = mode(&args(&["--worker"]));
-        if cfg!(windows) {
-            assert_eq!(supervise, Some(Mode::Supervise));
-            assert_eq!(worker, Some(Mode::SupervisedWorker));
-        } else {
-            assert_eq!((supervise, worker), (None, None));
-        }
+    fn the_default_mode_supervises_a_worker() {
+        assert_eq!(mode(&[]), Some(Mode::Supervise));
+        assert_eq!(mode(&args(&["--worker"])), Some(Mode::SupervisedWorker));
+        assert_eq!(mode(&args(&["--supervise"])), cfg!(windows).then_some(Mode::Supervise));
     }
 
     #[test]
@@ -142,7 +125,6 @@ mod tests {
         let supervisor_existing = ApiError::new("SUPERVISOR_ALREADY_RUNNING", "x");
         let other = ApiError::new("SERVICE_IO_ERROR", "x");
         assert_eq!(exit_status(&Mode::Foreground, &existing), 1);
-        assert_eq!(exit_status(&Mode::Worker, &existing), 1);
         assert_eq!(exit_status(&Mode::SupervisedWorker, &other), 1);
         if cfg!(windows) {
             assert_eq!(exit_status(&Mode::SupervisedWorker, &existing), 73);

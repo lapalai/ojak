@@ -174,8 +174,6 @@ fn app_info(app: tauri::AppHandle) -> Result<AppInfo, ApiError> {
 const UPDATER_PUBKEY_PLACEHOLDER: &str = "REPLACE_WITH_TAURI_UPDATER_PUBKEY";
 const UPDATE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 #[cfg(unix)]
-const LAUNCHCTL: &str = "/bin/launchctl";
-#[cfg(unix)]
 const SERVICE_LABEL: &str = "ai.aam.service";
 
 #[derive(Clone, serde::Serialize)]
@@ -268,47 +266,12 @@ fn store_update(available: Option<UpdateOffer>) {
 }
 
 #[cfg(unix)]
-fn service_kickstart_target(uid: u32) -> String {
-    format!("gui/{uid}/{SERVICE_LABEL}")
-}
-
-#[cfg(unix)]
 fn launch_agent_plist() -> Result<PathBuf, ApiError> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| ApiError::new("HOME_MISSING", "사용자 HOME 절대 경로가 필요합니다."))?;
     Ok(home.join("Library/LaunchAgents").join(format!("{SERVICE_LABEL}.plist")))
-}
-
-#[cfg(unix)]
-/// 절대 경로의 launchctl만 호출한다. 셸을 거치지 않는다.
-fn run_launchctl(args: &[&str]) -> Result<(), ApiError> {
-    let mut child = Command::new(LAUNCHCTL)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ApiError::new("LAUNCHCTL_FAILED", "launchctl을 시작하지 못했습니다."))?;
-    let until = Instant::now() + Duration::from_secs(15);
-    loop {
-        match child.try_wait().map_err(|_| ApiError::new("LAUNCHCTL_FAILED", "launchctl 상태를 확인하지 못했습니다."))? {
-            Some(status) if status.success() => return Ok(()),
-            Some(_) => {
-                return Err(ApiError::new(
-                    "SERVICE_RESTART_FAILED",
-                    "관리 서비스를 다시 시작하지 못했습니다. 앱 파일은 이미 바뀌었을 수 있습니다. 서비스 재시작을 다시 시도하세요.",
-                ));
-            }
-            None if Instant::now() >= until => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ApiError::new("LAUNCHCTL_TIMEOUT", "launchctl 응답 시간이 초과되었습니다."));
-            }
-            None => thread::sleep(Duration::from_millis(40)),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -322,8 +285,8 @@ fn kickstart_managed_service_sync() -> Result<(), ApiError> {
     if plist.symlink_metadata().is_err() {
         return Ok(());
     }
-    let target = service_kickstart_target(unsafe { libc::geteuid() });
-    run_launchctl(&["kickstart", "-k", &target])
+    // 서비스가 무중단 교대를 할 수 있으면 진행 중인 응답을 끊지 않는다.
+    aam_launcher::service_version::reload(&paths()?)
 }
 
 async fn kickstart_managed_service() -> Result<(), ApiError> {
@@ -1947,18 +1910,6 @@ sys.stdout.write(out.decode("utf-8","replace"))
         assert!(!updater_configured("   "));
         assert!(updater_configured("RWTtExamplePublicKey"));
         assert_eq!(UPDATE_INTERVAL_MS, 24 * 60 * 60 * 1000);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn service_restart_uses_absolute_launchctl_without_a_shell() {
-        assert_eq!(LAUNCHCTL, "/bin/launchctl");
-        assert!(!LAUNCHCTL.contains(' '));
-        let target = service_kickstart_target(501);
-        assert_eq!(target, "gui/501/ai.aam.service");
-        let args = ["kickstart", "-k", target.as_str()];
-        assert_eq!(args, ["kickstart", "-k", "gui/501/ai.aam.service"]);
-        assert!(args.iter().all(|arg| !arg.contains([' ', ';', '|', '&', '$', '`'])));
     }
 
     #[test]

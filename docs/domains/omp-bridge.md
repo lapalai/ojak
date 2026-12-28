@@ -167,6 +167,9 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - `hub.status`에 `apiAccounts`(숫자, 허브가 이 기기에 내주는 API 키 수)가 더해진다. `aam hub status`는 "허브 API 키: N개 (Anthropic a, OpenAI b)" 한 줄을 더한다(예전 허브면 줄이 없다).
 - 알려진 한계: 허브 API 키의 요청별 사용 줄(`bridge.log`)은 기기에도 남는다(`api-credit`, 계정 칸은 `hub-api:<accountKey>`의 해시). 금액은 허브의 `api_credit_usage`에만 쌓인다. `/relay` 요청은 허브 로그에 기기 구분 없이 `session=-`로 남는다.
 
+### 재시작·교대에도 남는 상태 (0.45.0)
+- 대화별 계정 고정(`bridge_sessions` 표), 차단(metadata `bridgeBlocks`), 떠 있는 gateway(`bridgeGateways`: 포트·PID·시작 시각, 토큰 없음)를 저장한다(`save_runtime`, 바뀐 것만 2초마다). 새 작업자는 PID와 시작 시각이 맞는 gateway를 이어 쓴다(`GatewayProcess::Adopted`). 내부 listener 포트도 물려받으므로 gateway를 다시 띄우지 않는다.
+
 ### 허브 우선과 로컬 대체 (0.36.0, `bridge_failover.rs`)
 - `Bridge::sync`는 허브를 먼저 묻는다(`sync_hub`가 허브 원천 목록을 돌려준다). 허브가 내주는 키와 같은 이 기기 로그인(broker 키·공식 CLI 프로필)은 **쉬게 둔다**: `desired`에 넣지 않고, 공식 CLI 계정은 `native::Source`도 만들지 않는다. 쉬는 로그인은 gateway 프로세스(실측 계정당 약 137MB)도, `source.ready()`의 공식 CLI 인증 조회도 만들지 않는다. 쉬는 수는 `State.shadowed`다.
 - 쉬게 할 계정은 지금 받은 허브 목록과, 허브가 성공으로 답했을 때 저장해 둔 목록(서비스 metadata `hubCoveredAccounts`, 바뀔 때만 씀)의 합이다. 메모리의 `hub_known`은 서비스 재시작·허브 주소 변경으로 사라지므로, 그것만 보면 장애 중에 이 기기 로그인이 묻지 않고 넘어간다. 저장한 목록은 허브가 이 기기를 폐기했거나(`unauthorized`) `hub-client.json`이 없어지면 지운다. 이 기기에서 끈 허브 계정(`hubDisabledAccounts`)은 쉬게 하지 않는다.

@@ -1,5 +1,6 @@
 mod api_keys;
 mod bridge;
+mod generation;
 mod diagnostics;
 mod managed_sessions;
 mod process;
@@ -24,6 +25,8 @@ use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use server::run;
+#[cfg(unix)]
+pub use server::supervise;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -158,6 +161,13 @@ pub struct Service {
     bridge: OnceLock<Arc<bridge::Bridge>>,
     /// API 키 추가와 계정 삭제를 직렬화해 재등록 시 같은 Keychain 항목의 쓰기·정리가 겹치지 않게 한다.
     api_key_add_gate: parking_lot::Mutex<()>,
+    /// 버전 교대 때 배경 작업을 멈춘다.
+    quiesce: generation::Quiesce,
+    /// 연결 받기 스위치와 관리자와의 연결(버전 교대, Unix).
+    #[cfg(unix)]
+    gate: aam_protocol::handoff::Gate,
+    #[cfg(unix)]
+    link: OnceLock<Arc<aam_protocol::handoff::Link>>,
     /// 테스트에서만 API 키 확인 요청을 공급자별 로컬 서버로 돌린다. 릴리스에는 필드 자체가 없어 사용자가 바꿀 수 없다.
     #[cfg(test)]
     api_base_override: parking_lot::Mutex<std::collections::HashMap<String, String>>,
@@ -567,6 +577,11 @@ impl Service {
             suspect_ms: config_ms("AAM_SUSPECT_THRESHOLD_MS", 45_000, 10_000, 600_000),
             bridge: OnceLock::new(),
             api_key_add_gate: parking_lot::Mutex::new(()),
+            quiesce: Default::default(),
+            #[cfg(unix)]
+            gate: Default::default(),
+            #[cfg(unix)]
+            link: OnceLock::new(),
             #[cfg(test)]
             api_base_override: parking_lot::Mutex::new(Default::default()),
             #[cfg(test)]
@@ -574,6 +589,14 @@ impl Service {
             #[cfg(windows)]
             jobs: Mutex::new(std::collections::HashMap::new()),
         }))
+    }
+    /// 저장소의 다른 소유자가 연 채 남은 API 요청 가운데, 그 프로세스가 이미 끝난 것을 확정한다.
+    pub(crate) fn settle_dead_requests(&self) {
+        let own = self.instance_owner();
+        let alive = |owner: &str| owner == own || owner.split(':').next().and_then(|pid| pid.parse().ok()).is_some_and(generation::overlapping);
+        if let Err(error) = self.lock().and_then(|mut store| store::settle_abandoned_api_requests(&mut store.connection, &alive, now_ms())) {
+            eprintln!("{}: {}", error.code, error.message);
+        }
     }
     /// 이 서비스 프로세스의 이름. API 요청을 연 프로세스가 아직 살아 있는지 가르는 데 쓴다.
     pub(crate) fn instance_owner(&self) -> String {
@@ -771,6 +794,7 @@ impl Service {
             "takeover.release" => self.release_takeover(parse(params)?),
             "lease.validate-child" => value(self.validate_child(parse(params)?)?),
             "policy.update" => value(self.update_policy(parse(params)?)?),
+            "service.handoff" => self.request_handoff(),
             "bridge.status" => value(bridge::status_or_inactive(self.bridge.get())?),
             "hub.accounts" => Ok(bridge::hub_accounts_or_empty(self.bridge.get())),
             "hub.status" => Ok(bridge::hub_status(self.bridge.get(), &self.paths)),
@@ -2270,6 +2294,10 @@ impl Service {
         }
         let service = Arc::clone(self);
         std::thread::spawn(move || {
+            let Some(_work) = service.quiesce.begin() else {
+                service.refreshing.store(false, Ordering::Release);
+                return;
+            };
             let result = service.refresh_inner(force);
             if result.is_err() {
                 if let Ok(store) = service.lock() {
@@ -2557,19 +2585,15 @@ impl Service {
     }
     pub fn start_background(self: &Arc<Self>) {
         self.start_refresh();
-        // 수명 잠금을 쥐었으므로 이 프로세스가 아닌 소유자는 모두 죽었다. 새 요청을 받기 전에 확정한다.
-        let owner = self.instance_owner();
-        let settled = self.lock().and_then(|mut store| store::settle_abandoned_api_requests(&mut store.connection, &|other| other == owner, now_ms()));
-        if let Err(error) = settled {
-            eprintln!("{}: {}", error.code, error.message);
-        }
-        let _ = self.bridge.set(bridge::Bridge::start(self));
-        usage_sync::start(self.paths.clone());
+        self.settle_dead_requests();
+        self.bridge.get_or_init(|| bridge::Bridge::prepare(self)).start();
+        usage_sync::start(Arc::clone(self));
         let resets = Arc::clone(self);
         std::thread::spawn(move || {
             let mut auto = reset_credits::auto::Auto::default();
             loop {
                 std::thread::sleep(Duration::from_millis(reset_credits::auto::TICK_MS));
+                let Some(_work) = resets.quiesce.begin() else { continue };
                 resets.reset_auto_tick(&mut auto);
             }
         });
@@ -2582,6 +2606,7 @@ impl Service {
             let mut versions_at = 0;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
+                let Some(_work) = service.quiesce.begin() else { continue };
                 let _ = service.reconcile(false);
                 let _ = service.reset_web_tick();
                 let now = aam_protocol::now_ms();
@@ -2601,6 +2626,7 @@ impl Service {
                     });
                 }
                 if now >= refresh_at {
+                    service.settle_dead_requests();
                     service.start_refresh();
                     refresh_at = now + refresh_interval_ms();
                 }

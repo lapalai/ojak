@@ -1022,7 +1022,7 @@ struct Gateway {
     /// 이 기기에 로그인이 없고 기기 허브가 access token을 내주는 계정. spawn할 때의 허브 연결을 담는다.
     hub: Option<HubBinding>,
     port: u16,
-    child: Option<(Child, GatewayJob)>,
+    child: Option<GatewayProcess>,
     spawned_at: i64,
     unhealthy_until: i64,
     /// 이 gateway(계정 플랜)가 실제로 내주는 모델 ID(공급자 접두사 제외). sync가 gateway의 `/v1/models`로 채운다.
@@ -1030,31 +1030,119 @@ struct Gateway {
     /// 모르는 계정에 보내면 `Unknown model`이나 공급자 거절이 난다.
     models: Option<BTreeSet<String>>,
 }
+/// 떠 있는 gateway 프로세스. 버전 교대나 작업자 재시작 뒤에는 이전 서비스가 띄운 것을 이어 쓴다.
+enum GatewayProcess {
+    Owned(Child, GatewayJob),
+    Adopted(aam_protocol::ProcessIdentity),
+}
+
+/// 다음 서비스가 이어 쓰는 데 필요한 gateway 기록. 토큰은 담지 않는다.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct GatewayRecord {
+    provider: String,
+    identity: String,
+    native_account: Option<String>,
+    api_credit: bool,
+    native_port: u16,
+    hub: Option<HubBinding>,
+    port: u16,
+    process: aam_protocol::ProcessIdentity,
+    models: Option<BTreeSet<String>>,
+}
+impl GatewayRecord {
+    /// 기록한 프로세스(PID와 시작 시각)가 지금도 그대로 살아 있을 때만 이어받는다.
+    fn adopt(self) -> Option<Gateway> {
+        if crate::process::inspect(&self.process) != crate::process::Liveness::Alive {
+            return None;
+        }
+        let (email, org) = parse_identity(&self.identity);
+        Some(Gateway {
+            provider: self.provider,
+            identity: self.identity,
+            email,
+            org,
+            native_account: self.native_account,
+            api_credit: self.api_credit,
+            native_port: self.native_port,
+            hub: self.hub,
+            port: self.port,
+            child: Some(GatewayProcess::Adopted(self.process)),
+            spawned_at: 0,
+            unhealthy_until: 0,
+            models: self.models,
+        })
+    }
+}
+
 impl Gateway {
+    /// 실행 중일 때만 기록한다.
+    fn record(&mut self) -> Option<GatewayRecord> {
+        if !self.running() {
+            return None;
+        }
+        let process = match self.child.as_ref()? {
+            GatewayProcess::Owned(child, _) => aam_protocol::process_identity(child.id()).ok()?,
+            GatewayProcess::Adopted(process) => process.clone(),
+        };
+        Some(GatewayRecord {
+            provider: self.provider.clone(),
+            identity: self.identity.clone(),
+            native_account: self.native_account.clone(),
+            api_credit: self.api_credit,
+            native_port: self.native_port,
+            hub: self.hub.clone(),
+            port: self.port,
+            process,
+            models: self.models.clone(),
+        })
+    }
     fn key(&self) -> String {
         format!("{}|{}", self.provider, self.identity)
     }
     fn running(&mut self) -> bool {
-        match self.child.as_mut().map(|(child, _)| child.try_wait()) {
-            Some(Ok(None)) => true,
-            Some(_) => {
-                self.child = None;
-                false
-            }
-            None => false,
+        let alive = match self.child.as_mut() {
+            Some(GatewayProcess::Owned(child, _)) => matches!(child.try_wait(), Ok(None)),
+            // 확인하지 못한 것은 살아 있는 것으로 둔다. 같은 포트에 하나를 더 띄우지 않는다.
+            Some(GatewayProcess::Adopted(process)) => crate::process::inspect(process) != crate::process::Liveness::Dead,
+            None => return false,
+        };
+        if !alive {
+            self.child = None;
         }
+        alive
     }
     fn stop(&mut self) {
         // job은 child를 끝낸 뒤 함께 버려진다(Windows: kill-on-close Job 핸들을 닫는다).
-        if let Some((mut child, _job)) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        match self.child.take() {
+            Some(GatewayProcess::Owned(mut child, _job)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // 내 자식이 아니라 거둘 수 없다. 포트를 다시 쓸 수 있게 끝날 때까지 잠깐 기다린다.
+            Some(GatewayProcess::Adopted(process)) => {
+                #[cfg(unix)]
+                if crate::process::inspect(&process) == crate::process::Liveness::Alive {
+                    // SAFETY: 시작 시각까지 확인한 이 사용자의 gateway 프로세스다.
+                    unsafe {
+                        libc::kill(process.pid as libc::pid_t, libc::SIGKILL);
+                    }
+                    for _ in 0..100 {
+                        if port_free(self.port) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = process;
+            }
+            None => {}
         }
     }
 }
 
 /// 허브가 내주는 계정 하나에 묶인 gateway의 연결 정보. 허브 주소·기기·계정이 바뀌면 gateway를 다시 띄운다.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HubBinding {
     url: String,
     device_id: String,
@@ -1083,8 +1171,12 @@ const HUB_DISABLED_KEY: &str = "hubDisabledAccounts";
 const HUB_COVERED_KEY: &str = "hubCoveredAccounts";
 /// 한도·속도 제한 차단. 서비스가 다시 시작해도 막힌 계정을 다시 두드리지 않게 저장한다.
 const BLOCKS_KEY: &str = "bridgeBlocks";
+/// 떠 있는 gateway 프로세스. 다음 서비스가 이어 쓴다.
+const GATEWAYS_KEY: &str = "bridgeGateways";
 /// 계정은 그대로이고 마지막 사용 시각만 바뀐 대화는 이 간격으로만 다시 쓴다.
 const SESSION_SAVE_MS: i64 = 10_000;
+/// 막 켜진 서비스가 계정 연결을 기다리는 최대 시간. 지나면 되는 계정만으로 답한다.
+const STARTING_MAX: Duration = Duration::from_secs(30);
 
 /// gateway가 로그인을 받는 곳. 같은 (공급자, identity)는 하나의 원천만 가진다.
 #[derive(Clone, PartialEq, Eq)]
@@ -1158,6 +1250,7 @@ struct State {
     /// 저장소에 있는 `sessions`·`blocks`의 사본. 바뀐 것만 쓰는 데 쓴다.
     saved_sessions: HashMap<String, Sticky>,
     saved_blocks: Vec<Block>,
+    saved_gateways: Vec<GatewayRecord>,
 }
 
 /// 보내기 전에 저장소에 열어 둔 API 키 요청. 결과를 정하지 않고 사라지면(조기 반환·패닉) '금액 미확인'으로 확정한다.
@@ -1376,6 +1469,10 @@ pub struct Bridge {
     listening: AtomicBool,
     /// 내부 native broker listener(loopback, OS 할당 포트)가 열려 있는지와 그 포트.
     native_listening: AtomicBool,
+    /// 감독 스레드가 listener를 한 번이라도 맞췄는지.
+    ticked: AtomicBool,
+    /// 막 켜져 계정 연결을 아직 만들지 못했다. 이 동안의 모델 요청은 "계정 없음"이 아니라 "잠시 대기"로 답한다.
+    starting: AtomicBool,
     native_port: AtomicU16,
     admission: Arc<admission::Admission>,
     refresh_budget: Arc<native::RefreshBudget>,
@@ -1390,15 +1487,81 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn start(service: &Arc<Service>) -> Arc<Self> {
-        let bridge = Self::with_guard(service, REQUEST_TIMEOUT, admission::Config::from_env(), user_home().map(|home| home.join(".omp/auth-gateway.token")), runtime_health::shared_guard());
-        let worker = Arc::clone(&bridge);
+    pub fn prepare(service: &Arc<Service>) -> Arc<Self> {
+        Self::with_guard(service, REQUEST_TIMEOUT, admission::Config::from_env(), user_home().map(|home| home.join(".omp/auth-gateway.token")), runtime_health::shared_guard())
+    }
+
+    /// 상태를 이어받고 감독 스레드를 띄운다.
+    pub fn start(self: &Arc<Self>) {
+        self.reload_runtime();
+        // 이어받은 gateway가 없으면 첫 동기화가 계정 연결을 만들 때까지 요청을 기다리게 한다.
+        self.starting.store(self.state().gateways.is_empty(), Ordering::SeqCst);
+        let worker = Arc::clone(self);
+        let started = Instant::now();
         std::thread::spawn(move || loop {
-            worker.tick();
-            worker.save_runtime();
-            std::thread::sleep(Duration::from_secs(2));
+            if let Some(_work) = worker.service.quiesce.begin() {
+                worker.tick();
+                if worker.starting.load(Ordering::SeqCst) && (started.elapsed() >= STARTING_MAX || worker.gateways_reachable()) {
+                    worker.starting.store(false, Ordering::SeqCst);
+                }
+                worker.save_runtime(false);
+            }
+            std::thread::sleep(if worker.starting.load(Ordering::SeqCst) { Duration::from_millis(200) } else { Duration::from_secs(2) });
         });
-        bridge
+    }
+
+    /// 띄운 gateway가 모두 연결을 받는지. 막 띄운 프로세스는 포트를 열기까지 몇 초 걸린다.
+    fn gateways_reachable(&self) -> bool {
+        let ports: Vec<u16> = self.state().gateways.iter_mut().filter_map(|gateway| gateway.running().then_some(gateway.port)).collect();
+        ports.into_iter().all(|port| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok())
+    }
+
+    /// 교대 준비: 권한을 받기 전에 허브 목록과 과금 정책만 읽어 둔다. 첫 요청이 허브 정책을 모른 채 판단하지 않게 한다. 로그인은 건드리지 않는다.
+    #[cfg(unix)]
+    pub(crate) fn warm_up(&self) {
+        let _ = self.sync_hub(&mut Vec::new());
+    }
+
+    /// 연결을 받기 시작할 때까지 기다린다. 브릿지가 꺼져 있으면 바로 돌아온다.
+    #[cfg(unix)]
+    pub(crate) fn wait_listening(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        while Instant::now() < until && !self.ticked.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 진행 중인 로그인 갱신과 그 결과를 기다리는 짧은 내부 인증 요청이 없는지. 오래 기다리는 long-poll은 세지 않는다.
+    #[cfg(unix)]
+    pub(crate) fn refreshes_idle(&self) -> bool {
+        let counts = self.admission.snapshot().counts;
+        counts.native <= counts.polls && self.refresh_budget.active() == 0
+    }
+
+    /// 이미 받은 모델 응답과 내부 인증 요청을 모두 마쳤는지.
+    #[cfg(unix)]
+    pub(crate) fn connections_idle(&self) -> bool {
+        let counts = self.admission.snapshot().counts;
+        counts.public == 0 && counts.native == 0
+    }
+
+    /// 저장소에 있는 대화·차단·gateway로 되돌린다. 다른 서비스가 마지막으로 저장한 상태를 이어받을 때 쓴다.
+    pub(crate) fn reload_runtime(&self) {
+        let restored = restored_state(&self.service, now_ms());
+        let mut state = self.state();
+        state.sessions = restored.sessions;
+        state.blocks = restored.blocks;
+        state.saved_sessions = restored.saved_sessions;
+        state.saved_blocks = restored.saved_blocks;
+        // 내가 띄운 프로세스는 그대로 두고, 기록에만 있는 것을 더한다. 기록에 없는 내 것은 다른 서비스가 끝낸 것이라 running()이 거른다.
+        for gateway in restored.gateways {
+            state.gateways.retain_mut(|own| own.key() != gateway.key() || own.running());
+            if !state.gateways.iter().any(|own| own.key() == gateway.key()) {
+                state.gateways.push(gateway);
+            }
+        }
+        state.saved_gateways = restored.saved_gateways;
+        state.synced_at = 0;
     }
 
     #[cfg(test)]
@@ -1417,6 +1580,8 @@ impl Bridge {
             hub_only: AtomicBool::new(false),
             listening: AtomicBool::new(false),
             native_listening: AtomicBool::new(false),
+            ticked: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
             native_port: AtomicU16::new(0),
             admission: admission::Admission::with_guard(config, guard),
             refresh_budget: Arc::new(native::RefreshBudget::new(admission::REFRESH_PARALLELISM)),
@@ -1429,29 +1594,35 @@ impl Bridge {
     }
 
     /// 대화별 계정 고정과 차단을 저장한다. 바뀐 것이 없으면 디스크에 쓰지 않는다. 상태 잠금과 DB 잠금을 함께 잡지 않는다.
-    fn save_runtime(&self) {
+    /// `all`이면 마지막 사용 시각만 바뀐 대화도 쓴다(교대 직전).
+    pub(crate) fn save_runtime(&self, all: bool) {
         let now = now_ms();
-        let (changed, removed, blocks) = {
-            let state = self.state();
+        let (changed, removed, blocks, gateways) = {
+            let mut state = self.state();
+            let gateways: Vec<GatewayRecord> = state.gateways.iter_mut().filter_map(Gateway::record).collect();
+            let gateways = (gateways != state.saved_gateways).then_some(gateways);
             let changed: Vec<(String, Sticky)> = state
                 .sessions
                 .iter()
                 .filter(|(id, sticky)| {
-                    state.saved_sessions.get(*id).is_none_or(|saved| saved.key != sticky.key || saved.model != sticky.model || sticky.last_used - saved.last_used >= SESSION_SAVE_MS)
+                    state.saved_sessions.get(*id).is_none_or(|saved| saved.key != sticky.key || saved.model != sticky.model || sticky.last_used - saved.last_used >= if all { 1 } else { SESSION_SAVE_MS })
                 })
                 .map(|(id, sticky)| (id.clone(), sticky.clone()))
                 .collect();
             let removed: Vec<String> = state.saved_sessions.keys().filter(|id| !state.sessions.contains_key(*id)).cloned().collect();
             let blocks: Vec<Block> = state.blocks.iter().filter(|block| block.until > now).cloned().collect();
             let blocks = (blocks != state.saved_blocks).then_some(blocks);
-            (changed, removed, blocks)
+            (changed, removed, blocks, gateways)
         };
-        if changed.is_empty() && removed.is_empty() && blocks.is_none() {
+        if changed.is_empty() && removed.is_empty() && blocks.is_none() && gateways.is_none() {
             return;
         }
         let saved = self.service.lock().and_then(|mut store| {
             if let Some(blocks) = &blocks {
                 set_metadata(&store.connection, BLOCKS_KEY, blocks)?;
+            }
+            if let Some(gateways) = &gateways {
+                set_metadata(&store.connection, GATEWAYS_KEY, gateways)?;
             }
             crate::store::save_bridge_sessions(&mut store.connection, &changed, &removed)
         });
@@ -1465,6 +1636,9 @@ impl Bridge {
         state.saved_sessions.extend(changed);
         if let Some(blocks) = blocks {
             state.saved_blocks = blocks;
+        }
+        if let Some(gateways) = gateways {
+            state.saved_gateways = gateways;
         }
     }
 
@@ -1592,15 +1766,15 @@ impl Bridge {
         }
         let bridge = Arc::clone(self);
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            loop {
+                #[cfg(unix)]
+                let stream = bridge.service.gate.accept_tcp(&listener);
+                #[cfg(not(unix))]
+                let stream = listener.accept().map(|(stream, _)| stream);
                 match stream {
                     Ok(stream) => bridge.accept(stream, scope),
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
-            }
-            match scope {
-                admission::Scope::Public => bridge.listening.store(false, Ordering::SeqCst),
-                admission::Scope::Native => bridge.native_listening.store(false, Ordering::SeqCst),
             }
         });
     }
@@ -1755,7 +1929,39 @@ impl Bridge {
         false
     }
 
+    /// listening 소켓. 관리자가 있으면 이전 서비스가 열어 둔 것을 물려받는다.
+    fn listener(&self, scope: admission::Scope, port: u16) -> io::Result<TcpListener> {
+        #[cfg(unix)]
+        return aam_protocol::handoff::tcp_listener(self.service.link.get().map(Arc::as_ref), scope.name(), port);
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            TcpListener::bind(("127.0.0.1", port))
+        }
+    }
+
     fn tick(self: &Arc<Self>) {
+        self.supervise();
+        self.ticked.store(true, Ordering::SeqCst);
+        let now = now_ms();
+        if !self.enabled.load(Ordering::SeqCst) || !self.native_listening.load(Ordering::SeqCst) {
+            return;
+        }
+        let refreshed = self.service.lock().and_then(|store| accounts(&store.connection)).ok();
+        let due = {
+            let mut state = self.state();
+            let State { blocks, gateways, .. } = &mut *state;
+            retain_quota_blocks(blocks, gateways, refreshed.as_deref(), now);
+            retain_sessions(&mut state.sessions, now);
+            now - state.synced_at >= SYNC_MS || state.gateways.iter_mut().any(|gateway| !gateway.running())
+        };
+        if due {
+            self.sync(now);
+        }
+    }
+
+    /// 설정에 맞춰 listener를 연다. 로그인 확인처럼 오래 걸리는 일은 하지 않는다.
+    fn supervise(self: &Arc<Self>) {
         self.release_fence(now_ms());
         // broker 감독은 브릿지가 꺼져 있어도 돈다. 첫 연결은 broker가 떠야 브릿지 설정까지 진행되기 때문이다.
         #[cfg(windows)]
@@ -1793,7 +1999,7 @@ impl Bridge {
         }
         if !self.native_listening.load(Ordering::SeqCst) {
             // 내부 인증 broker는 loopback의 OS 할당 포트를 쓴다. gateway는 이 포트를 URL에 받는다.
-            match TcpListener::bind(("127.0.0.1", 0)) {
+            match self.listener(admission::Scope::Native, 0) {
                 Ok(listener) => self.serve(listener, admission::Scope::Native),
                 Err(error) => {
                     self.state().error = Some(format!("Ojak 내부 인증 연결을 열지 못했어요: {error}"));
@@ -1803,25 +2009,12 @@ impl Bridge {
         }
         if !hub_only && !self.listening.load(Ordering::SeqCst) {
             let port = ports().bridge;
-            match TcpListener::bind(("127.0.0.1", port)) {
+            match self.listener(admission::Scope::Public, port) {
                 Ok(listener) => self.serve(listener, admission::Scope::Public),
                 Err(error) => {
                     self.state().error = Some(format!("Ojak 연결 포트 {port}를 열지 못했어요: {error}"));
-                    return;
                 }
             }
-        }
-        let now = now_ms();
-        let refreshed = self.service.lock().and_then(|store| accounts(&store.connection)).ok();
-        let due = {
-            let mut state = self.state();
-            let State { blocks, gateways, .. } = &mut *state;
-            retain_quota_blocks(blocks, gateways, refreshed.as_deref(), now);
-            retain_sessions(&mut state.sessions, now);
-            now - state.synced_at >= SYNC_MS || state.gateways.iter_mut().any(|gateway| !gateway.running())
-        };
-        if due {
-            self.sync(now);
         }
     }
 
@@ -2032,7 +2225,7 @@ impl Bridge {
             }
             gateway.spawned_at = now;
             match spawn_gateway(&self.paths, gateway, &providers) {
-                Ok(child) => gateway.child = Some(child),
+                Ok((child, job)) => gateway.child = Some(GatewayProcess::Owned(child, job)),
                 Err(message) => failures.push(message),
             }
         }
@@ -2268,6 +2461,8 @@ impl Bridge {
                 "resource_pressure"
             } else if resources.platform_supported && resources.state != "normal" {
                 "resource_unknown"
+            } else if self.starting.load(Ordering::SeqCst) {
+                "starting"
             } else if snapshot.counts.models >= snapshot.limits.models || snapshot.counts.waiting > 0 {
                 "model_capacity"
             } else {
@@ -2434,7 +2629,7 @@ impl Bridge {
             if request.header("if-none-match").is_some() {
                 let until = started + budget.saturating_sub(HUB_POLL_FETCH);
                 while Instant::now() < until {
-                    if native::client_gone(client) || !self.enabled.load(Ordering::SeqCst) {
+                    if native::client_gone(client) || !self.enabled.load(Ordering::SeqCst) || self.service.quiesce.retired() {
                         return;
                     }
                     std::thread::sleep(until.saturating_duration_since(Instant::now()).min(HUB_POLL_SLICE));
@@ -2687,6 +2882,15 @@ impl Bridge {
                 "retryable": false
             }}));
         };
+        if self.starting.load(Ordering::SeqCst) {
+            // 설치된 omp 확장이 이미 기다렸다 다시 보내는 코드를 쓴다.
+            return respond(client, 503, &json!({ "error": {
+                "type": "admission_wait",
+                "code": admission::Scope::Public.busy_code(),
+                "message": "Ojak을 준비하고 있어요. 요청은 보내지 않았어요. 잠시 뒤 이어서 보낼게요.",
+                "submitted": false
+            }}));
+        }
         let dry_run = request.header("x-ojak-dry-run") == Some("1");
         let mut raw = std::mem::take(&mut request.body);
         let body: Value = match parse_client_json(&mut raw) {
@@ -3046,7 +3250,7 @@ impl Bridge {
         blocks.retain(|block| !(block.reason == CREDIT_EXHAUSTED_REASON && keys.contains(&block.key)));
         drop(state);
         // 푼 차단이 저장소에 남아 재시작 뒤 되살아나지 않게 바로 쓴다.
-        self.save_runtime();
+        self.save_runtime(false);
     }
 
     /// 이 gateway 키(`provider|identity`)가 가리키는 API 키 계정 ID.
@@ -3797,12 +4001,13 @@ fn parse_usage_line(line: &str) -> Option<(i64, &str, &str, &str, &str, bool)> {
 
 /// 이전 서비스가 저장한 대화별 계정 고정과 아직 끝나지 않은 차단. 읽지 못하면 빈 상태로 시작한다.
 fn restored_state(service: &Service, now: i64) -> State {
-    let (mut sessions, blocks) = service
+    let (mut sessions, blocks, saved_gateways) = service
         .lock()
         .and_then(|store| {
             Ok((
                 crate::store::bridge_sessions::<Sticky>(&store.connection)?.into_iter().collect::<HashMap<_, _>>(),
                 metadata::<Vec<Block>>(&store.connection, BLOCKS_KEY)?.unwrap_or_default(),
+                metadata::<Vec<GatewayRecord>>(&store.connection, GATEWAYS_KEY).ok().flatten().unwrap_or_default(),
             ))
         })
         .unwrap_or_default();
@@ -3810,7 +4015,8 @@ fn restored_state(service: &Service, now: i64) -> State {
     retain_sessions(&mut sessions, now);
     let saved_blocks = blocks.clone();
     let blocks = blocks.into_iter().filter(|block| block.until > now).collect();
-    State { sessions, blocks, saved_sessions, saved_blocks, ..State::default() }
+    let gateways = saved_gateways.iter().cloned().filter_map(GatewayRecord::adopt).collect();
+    State { sessions, blocks, gateways, saved_sessions, saved_blocks, saved_gateways, ..State::default() }
 }
 
 fn retain_sessions(sessions: &mut HashMap<String, Sticky>, now: i64) {
@@ -7124,7 +7330,7 @@ mod tests {
         };
         h.bridge.state().gateways.push(Gateway {
             provider: "anthropic".into(), identity: format!("email:synthetic-{port}@example.test|org:o"), email: format!("synthetic-{port}@example.test"),
-            org: "o".into(), native_account: None, api_credit: false, native_port: 0, hub: None, port, child: Some(child), spawned_at: 0, unhealthy_until: 0, models: None,
+            org: "o".into(), native_account: None, api_credit: false, native_port: 0, hub: None, port, child: Some(GatewayProcess::Owned(child.0, child.1)), spawned_at: 0, unhealthy_until: 0, models: None,
         });
         Synthetic { release, held, served }
     }
@@ -7153,7 +7359,7 @@ mod tests {
             command.args(["-n", "601", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             aam_protocol::spawn_in_job(&mut command, true, true, false).unwrap()
         };
-        h.bridge.state().gateways.push(Gateway { child: Some(child), ..gateway });
+        h.bridge.state().gateways.push(Gateway { child: Some(GatewayProcess::Owned(child.0, child.1)), ..gateway });
         served
     }
 
@@ -7549,12 +7755,12 @@ mod tests {
             state.sessions.insert("gone".into(), sticky("acct-a", now));
             state.blocks = vec![blocked("acct-a", now + 60_000, "한도"), blocked("acct-c", now - 1, "끝남")];
         }
-        h.bridge.save_runtime();
+        h.bridge.save_runtime(false);
         h.bridge.state().sessions.remove("gone");
-        h.bridge.save_runtime();
+        h.bridge.save_runtime(false);
         let changes = || h.bridge.service.lock().unwrap().connection.total_changes();
         let before = changes();
-        h.bridge.save_runtime();
+        h.bridge.save_runtime(false);
         assert_eq!(changes(), before, "바뀐 것이 없으면 디스크에 쓰지 않는다");
         // 같은 저장소로 새 브릿지를 만든다.
         let next = Bridge::with_config(&h.bridge.service, Duration::from_secs(5), admission::Config::default(), None);

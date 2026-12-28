@@ -547,6 +547,11 @@ impl Source {
         }
     }
 
+    /// 이 서비스가 버전 교대로 연결 받기를 멈췄는지.
+    fn retired(&self) -> bool {
+        self.owner.upgrade().is_some_and(|service| service.quiesce.retired())
+    }
+
     /// 최신 access를 보장한다. 신선하면 즉시, 아니면 공유 job에 합류하거나 시작한다.
     /// 시작할 때 전역 갱신 자리가 없으면 상태 잠금 밖에서 순서대로 기다린다(프로필마다 대기자는 하나).
     fn ensure(self: &Arc<Self>, force: bool, deadline: Instant, cancel: &dyn Fn() -> bool) -> Result<(), ApiError> {
@@ -579,6 +584,10 @@ impl Source {
                     continue;
                 }
                 return outcome;
+            }
+            // 물러나는 서비스는 새 갱신을 시작하지 않는다. 같은 로그인을 두 서비스가 함께 갱신하면 로그인이 풀릴 수 있다.
+            if self.retired() {
+                return Err(busy_error());
             }
             if let Some(failure) = &state.failed {
                 if Instant::now() < failure.until {
@@ -856,7 +865,8 @@ impl Source {
             let sleep = [Some(left), next_block, Some(recheck), Some(POLL_SLICE)].into_iter().flatten().min().unwrap_or(left);
             let _ = self.changed.wait_for(&mut state, sleep);
             drop(state);
-            if client_gone(client) {
+            // 물러나는 서비스는 기다리는 연결을 닫는다. gateway가 곧바로 다시 물어 새 서비스에 붙는다.
+            if client_gone(client) || self.retired() {
                 return;
             }
         }

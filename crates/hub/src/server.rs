@@ -122,6 +122,8 @@ pub struct Hub {
     claim_open: AtomicUsize,
     /// `api/` 경로를 처리 중인 연결 수.
     api_open: AtomicUsize,
+    #[cfg(unix)]
+    gate: aam_protocol::handoff::Gate,
 }
 
 struct Request {
@@ -325,7 +327,19 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 impl Hub {
     pub fn new(store: Store, backend: Box<dyn Backend>, access_check: bool) -> Self {
-        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0), api_open: AtomicUsize::new(0) }
+        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0), api_open: AtomicUsize::new(0), #[cfg(unix)] gate: Default::default() }
+    }
+
+    /// 버전 교대 때 연결 받기를 멈추는 스위치.
+    #[cfg(unix)]
+    pub fn gate(&self) -> &aam_protocol::handoff::Gate {
+        &self.gate
+    }
+
+    /// 받은 요청을 모두 마쳤는지.
+    #[cfg(unix)]
+    pub fn idle(&self) -> bool {
+        self.open.load(Ordering::SeqCst) == 0 && self.claim_open.load(Ordering::SeqCst) == 0
     }
 
     /// 기기용 연결을 받는 루프(Access + 기기 키). 돌려주지 않아요.
@@ -339,7 +353,11 @@ impl Hub {
     }
 
     fn accept_loop(self: &Arc<Self>, listener: TcpListener, claims: bool) {
-        for incoming in listener.incoming() {
+        loop {
+            #[cfg(unix)]
+            let incoming = self.gate.accept_tcp(&listener);
+            #[cfg(not(unix))]
+            let incoming = listener.accept().map(|(stream, _)| stream);
             let Ok(mut stream) = incoming else { continue };
             let open = if claims { &self.claim_open } else { &self.open };
             if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -377,7 +395,7 @@ impl Hub {
             return respond_error(&mut stream, 404, "HUB_NOT_FOUND", "없는 주소예요.");
         };
         match (request.method.as_str(), route.as_str()) {
-            ("GET", "healthz") => return respond(&mut stream, 200, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})),
+            ("GET", "healthz") => return respond(&mut stream, 200, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "worker": if cfg!(unix) { Some(std::process::id()) } else { None }})),
             (_, "healthz") => return respond_error(&mut stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 GET만 받아요."),
             _ => {}
         }
@@ -961,7 +979,7 @@ mod tests {
         let fixture = start(Ok(Listing { native_port: 0, accounts: vec![], api_accounts: vec![], billing: None }), None);
         let reply = get(fixture.addr, "/hub/v1/healthz", None);
         assert_eq!(reply.status, 200);
-        assert_eq!(reply.json(), json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
+        assert_eq!((&reply.json()["ok"], &reply.json()["version"]), (&json!(true), &json!(env!("CARGO_PKG_VERSION"))));
         let reply = get(fixture.addr, "/hub/v1/accounts", None);
         assert_eq!(reply.status, 401);
         assert_eq!(reply.json()["error"]["code"], "HUB_DEVICE_UNAUTHORIZED");

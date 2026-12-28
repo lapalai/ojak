@@ -104,6 +104,22 @@ mod sys {
             self.inner.accept().map(|(inner, _)| LocalStream { inner })
         }
     }
+
+    impl std::os::fd::AsRawFd for LocalListener {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.inner.as_raw_fd()
+        }
+    }
+    impl std::os::fd::IntoRawFd for LocalListener {
+        fn into_raw_fd(self) -> std::os::fd::RawFd {
+            self.inner.into_raw_fd()
+        }
+    }
+    impl From<std::os::fd::OwnedFd> for LocalListener {
+        fn from(fd: std::os::fd::OwnedFd) -> Self {
+            Self { inner: UnixListener::from(fd) }
+        }
+    }
 }
 
 #[cfg(windows)]
