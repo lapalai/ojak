@@ -168,7 +168,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - 알려진 한계: 허브 API 키의 요청별 사용 줄(`bridge.log`)은 기기에도 남는다(`api-credit`, 계정 칸은 `hub-api:<accountKey>`의 해시). 금액은 허브의 `api_credit_usage`에만 쌓인다. `/relay` 요청은 허브 로그에 기기 구분 없이 `session=-`로 남는다.
 
 ### 재시작·교대에도 남는 상태 (0.45.0)
-- 대화별 계정 고정(`bridge_sessions` 표), 차단(metadata `bridgeBlocks`), 떠 있는 gateway(`bridgeGateways`: 포트·PID·시작 시각, 토큰 없음)를 저장한다(`save_runtime`, 바뀐 것만 2초마다). 새 작업자는 PID와 시작 시각이 맞는 gateway를 이어 쓴다(`GatewayProcess::Adopted`). 내부 listener 포트도 물려받으므로 gateway를 다시 띄우지 않는다.
+- 대화별 계정 고정(`bridge_sessions` 표), 차단(metadata `bridgeBlocks`), 떠 있는 gateway(`bridgeGateways`: 포트·PID·시작 시각, 토큰 없음)를 저장한다(`save_runtime`, 바뀐 것만 2초마다). 새 작업자는 PID와 시작 시각이 맞는 gateway를 이어 쓴다(`GatewayProcess::Adopted`). 내부 listener 포트도 물려받으므로 gateway를 다시 띄우지 않는다. 창구(공식 CLI·API 키)를 연 계정 ID(`bridgeSources`)도 저장해 연결을 받기 전에 되살린다(`restore_sources`). 비워 두면 첫 동기화까지 gateway는 404를, 허브의 다른 기기는 빈 계정 목록을 받는다. 배포 전 시험은 `scripts/handoff-e2e.py`(서비스와 허브를 함께 교대).
 
 ### 허브 우선과 로컬 대체 (0.36.0, `bridge_failover.rs`)
 - `Bridge::sync`는 허브를 먼저 묻는다(`sync_hub`가 허브 원천 목록을 돌려준다). 허브가 내주는 키와 같은 이 기기 로그인(broker 키·공식 CLI 프로필)은 **쉬게 둔다**: `desired`에 넣지 않고, 공식 CLI 계정은 `native::Source`도 만들지 않는다. 쉬는 로그인은 gateway 프로세스(실측 계정당 약 137MB)도, `source.ready()`의 공식 CLI 인증 조회도 만들지 않는다. 쉬는 수는 `State.shadowed`다.

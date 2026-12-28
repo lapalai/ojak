@@ -18,7 +18,7 @@ use std::{
 
 /// omp 대역. `auth-gateway serve`는 응답을 흘려보내는 계정 중계, `broker <port>`는 로그인 목록이다.
 const FAKE_OMP: &str = r#"#!/usr/bin/env python3
-import http.server, json, os, sys, time
+import http.server, json, os, sys, threading, time, urllib.error, urllib.request
 broker = sys.argv[1] == "broker"
 port = int(sys.argv[2]) if broker else int(next(a for a in sys.argv if a.startswith("--bind=")).rsplit(":", 1)[1])
 class H(http.server.BaseHTTPRequestHandler):
@@ -38,7 +38,22 @@ class H(http.server.BaseHTTPRequestHandler):
         for i in range(60 if long else 1):
             self.wfile.write(b'data: {"type":"text_delta","delta":"%d-%d"}\n\n' % (os.getpid(), i)); self.wfile.flush()
             if long: time.sleep(0.05)
-        self.wfile.write(b'data: {"type":"done"}\n\n')
+        self.wfile.write(b'data: {"type":"done","message":{"usage":{"input":1000,"output":100,"cacheRead":0,"cacheWrite":0}}}\n\n')
+def follow(url, token):
+    # 실제 gateway처럼 로그인 목록을 long-poll한다. 끊기면 바로 다시 묻고, 오류 답은 기록한다.
+    tag = None
+    while True:
+        try:
+            headers = {"Authorization": "Bearer " + token, **({"If-None-Match": tag} if tag else {})}
+            with urllib.request.urlopen(urllib.request.Request(url + "/v1/snapshot?wait=5000", headers=headers), timeout=40) as reply:
+                tag = reply.headers.get("ETag"); reply.read()
+        except urllib.error.HTTPError as error:
+            if error.code != 304:
+                with open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "poll-errors"), "a") as log: log.write(f"{time.time():.2f} {error.code} {error.read()[:200]!r}\n")
+            time.sleep(0.1)
+        except Exception: time.sleep(0.05)
+url = os.environ.get("OMP_AUTH_BROKER_URL", "")
+if "/native/" in url: threading.Thread(target=follow, args=(url, os.environ["OMP_AUTH_BROKER_TOKEN"]), daemon=True).start()
 class S(http.server.ThreadingHTTPServer):
     request_queue_size = 256
 S(("127.0.0.1", port), H).serve_forever()

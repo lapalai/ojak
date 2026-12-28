@@ -1173,8 +1173,12 @@ const HUB_COVERED_KEY: &str = "hubCoveredAccounts";
 const BLOCKS_KEY: &str = "bridgeBlocks";
 /// 떠 있는 gateway 프로세스. 다음 서비스가 이어 쓴다.
 const GATEWAYS_KEY: &str = "bridgeGateways";
+/// 창구(공식 CLI·API 키)를 연 계정 ID. 다음 서비스가 첫 동기화 전에 되살린다.
+const SOURCES_KEY: &str = "bridgeSources";
 /// 계정은 그대로이고 마지막 사용 시각만 바뀐 대화는 이 간격으로만 다시 쓴다.
 const SESSION_SAVE_MS: i64 = 10_000;
+/// 내부 인증 연결 자리가 날 때까지 기다리는 시간. 로그인 확인이 멈춘 상황까지 기다리지는 않는다.
+const NATIVE_ADMIT_WAIT: Duration = Duration::from_secs(3);
 /// 막 켜진 서비스가 계정 연결을 기다리는 최대 시간. 지나면 되는 계정만으로 답한다.
 const STARTING_MAX: Duration = Duration::from_secs(30);
 
@@ -1251,6 +1255,7 @@ struct State {
     saved_sessions: HashMap<String, Sticky>,
     saved_blocks: Vec<Block>,
     saved_gateways: Vec<GatewayRecord>,
+    saved_sources: BTreeSet<String>,
 }
 
 /// 보내기 전에 저장소에 열어 둔 API 키 요청. 결과를 정하지 않고 사라지면(조기 반환·패닉) '금액 미확인'으로 확정한다.
@@ -1562,6 +1567,8 @@ impl Bridge {
         }
         state.saved_gateways = restored.saved_gateways;
         state.synced_at = 0;
+        drop(state);
+        self.restore_sources();
     }
 
     #[cfg(test)]
@@ -1597,8 +1604,11 @@ impl Bridge {
     /// `all`이면 마지막 사용 시각만 바뀐 대화도 쓴다(교대 직전).
     pub(crate) fn save_runtime(&self, all: bool) {
         let now = now_ms();
-        let (changed, removed, blocks, gateways) = {
+        let sources = self.source_ids();
+        let (changed, removed, blocks, gateways, sources) = {
             let mut state = self.state();
+            // 아직 한 번도 동기화하지 않았으면 이전 기록을 지우지 않는다.
+            let sources = (state.synced_at > 0 && sources != state.saved_sources).then_some(sources);
             let gateways: Vec<GatewayRecord> = state.gateways.iter_mut().filter_map(Gateway::record).collect();
             let gateways = (gateways != state.saved_gateways).then_some(gateways);
             let changed: Vec<(String, Sticky)> = state
@@ -1612,9 +1622,9 @@ impl Bridge {
             let removed: Vec<String> = state.saved_sessions.keys().filter(|id| !state.sessions.contains_key(*id)).cloned().collect();
             let blocks: Vec<Block> = state.blocks.iter().filter(|block| block.until > now).cloned().collect();
             let blocks = (blocks != state.saved_blocks).then_some(blocks);
-            (changed, removed, blocks, gateways)
+            (changed, removed, blocks, gateways, sources)
         };
-        if changed.is_empty() && removed.is_empty() && blocks.is_none() && gateways.is_none() {
+        if changed.is_empty() && removed.is_empty() && blocks.is_none() && gateways.is_none() && sources.is_none() {
             return;
         }
         let saved = self.service.lock().and_then(|mut store| {
@@ -1623,6 +1633,9 @@ impl Bridge {
             }
             if let Some(gateways) = &gateways {
                 set_metadata(&store.connection, GATEWAYS_KEY, gateways)?;
+            }
+            if let Some(sources) = &sources {
+                set_metadata(&store.connection, SOURCES_KEY, sources)?;
             }
             crate::store::save_bridge_sessions(&mut store.connection, &changed, &removed)
         });
@@ -1639,6 +1652,9 @@ impl Bridge {
         }
         if let Some(gateways) = gateways {
             state.saved_gateways = gateways;
+        }
+        if let Some(sources) = sources {
+            state.saved_sources = sources;
         }
     }
 
@@ -1782,6 +1798,12 @@ impl Bridge {
     /// 인증 전 자원 소모를 막는다: 연결 종류별 예산, 요청 수신 전체 마감, 스레드 생성 실패 시 panic 없이 그 연결만 거절.
     /// 예산은 신규 admission에만 적용하며 이미 받은 연결을 끊지 않는다.
     fn accept(self: &Arc<Self>, mut stream: TcpStream, scope: admission::Scope) {
+        // 내부 인증 요청은 대개 수 ms에 끝난다. 한꺼번에 몰려 자리가 찬 순간에는 거절하지 않고 잠깐 기다린다.
+        // 그동안 다음 연결은 커널 대기열에 선다. 오래 걸리는 long-poll은 따로 한도가 있어 이 자리를 다 쓰지 못한다.
+        let patience = Instant::now() + NATIVE_ADMIT_WAIT;
+        while scope == admission::Scope::Native && self.admission.native_full() && Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let permit = match self.admission.admit(scope) {
             Ok(permit) => permit,
             Err(overload) => {
@@ -2018,6 +2040,63 @@ impl Bridge {
         }
     }
 
+    /// 이 계정의 공식 CLI 창구. 없거나 연결이 바뀌었으면 새로 만든다(CLI는 부르지 않는다). 둘째 값은 연결이 바뀌었는지다.
+    fn native_source(&self, account: Account, provider: &'static str, identity: String) -> (Arc<native::Source>, bool) {
+        let mut sources = self.native_sources.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = sources.get(&account.id).is_some_and(|old| old.account.identity_key != account.identity_key
+            || old.account.profile_path != account.profile_path || old.account.binary_path != account.binary_path);
+        if changed {
+            sources.remove(&account.id);
+        }
+        let source = Arc::clone(sources.entry(account.id.clone()).or_insert_with(|| {
+            Arc::new(native::Source::new(account, provider, identity, Arc::downgrade(&self.service), Arc::clone(&self.refresh_budget)).with_log(self.native_log_sink()))
+        }));
+        (source, changed)
+    }
+
+    /// 이 API 키 계정의 창구. 키는 읽지 않는다.
+    fn api_source(&self, id: &str, provider: aam_adapters::api_credit::ApiProvider, identity: &str) -> Arc<api_key::ApiKeySource> {
+        let mut sources = self.api_sources.lock().unwrap_or_else(|e| e.into_inner());
+        if sources.get(id).is_some_and(|old| old.identity != identity || old.provider != provider) {
+            sources.remove(id);
+        }
+        Arc::clone(sources.entry(id.to_owned()).or_insert_with(|| {
+            Arc::new(api_key::ApiKeySource::new(id.to_owned(), provider, identity.to_owned(), Arc::downgrade(&self.service)))
+        }))
+    }
+
+    /// 지금 창구가 있는 계정 ID.
+    fn source_ids(&self) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = self.native_sources.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        ids.extend(self.api_sources.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned());
+        ids
+    }
+
+    /// 이전 서비스가 맡던 계정의 창구를 연결을 받기 전에 되살린다. 비워 두면 첫 동기화까지 gateway는 "없는 계정"을, 허브의 다른 기기는
+    /// 빈 계정 목록을 받아 멀쩡한 연결을 내린다. 로그인 확인은 첫 요청이나 동기화가 한다.
+    fn restore_sources(&self) {
+        let Ok((ids, registered)) = self.service.lock().and_then(|store| {
+            Ok((metadata::<BTreeSet<String>>(&store.connection, SOURCES_KEY)?.unwrap_or_default(), accounts(&store.connection)?))
+        }) else { return };
+        for account in registered.into_iter().filter(|account| ids.contains(&account.id) && account.enabled && account.auth_status == "authenticated") {
+            if account.tool == aam_adapters::api_credit::API_TOOL {
+                if let (Some(provider), Some(identity)) = (aam_adapters::api_credit::ApiProvider::of(&account.provider), account.identity_key.as_deref()) {
+                    self.api_source(&account.id, provider, identity);
+                }
+            } else if let Some((provider, identity)) = native::identity(&account) {
+                self.native_source(account, provider, identity);
+            }
+        }
+        let restored = self.source_ids();
+        let hub_gateways = {
+            let mut state = self.state();
+            state.saved_sources = ids;
+            state.gateways.iter().filter(|gateway| gateway.hub.is_some()).count()
+        };
+        // 연결 한도는 계정 수에서 나온다. 0으로 두면 교대 직후 한꺼번에 다시 붙는 gateway를 거절한다.
+        self.admission.set_native_profiles(restored.len() + hub_gateways);
+    }
+
     /// Combine broker accounts with native profiles without transferring refresh ownership.
     fn sync(&self, now: i64) {
         let native_port = self.native_port();
@@ -2072,15 +2151,7 @@ impl Bridge {
                 let Some(api_provider) = aam_adapters::api_credit::ApiProvider::of(&account.provider) else { continue };
                 let Some(identity) = account.identity_key.clone().filter(|_| account.enabled && account.auth_status == "authenticated") else { continue };
                 let id = account.id.clone();
-                let source = {
-                    let mut sources = self.api_sources.lock().unwrap_or_else(|e| e.into_inner());
-                    if sources.get(&id).is_some_and(|old| old.identity != identity || old.provider != api_provider) {
-                        sources.remove(&id);
-                    }
-                    Arc::clone(sources.entry(id.clone()).or_insert_with(|| {
-                        Arc::new(api_key::ApiKeySource::new(id.clone(), api_provider, identity.clone(), Arc::downgrade(&self.service)))
-                    }))
-                };
+                let source = self.api_source(&id, api_provider, &identity);
                 match source.ready() {
                     Ok(()) => {
                         api_ids.insert(id.clone());
@@ -2124,18 +2195,7 @@ impl Bridge {
                 continue;
             }
             let id = account.id.clone();
-            let (source, binding_changed) = {
-                let mut sources = self.native_sources.lock().unwrap_or_else(|e| e.into_inner());
-                let changed = sources.get(&id).is_some_and(|old| old.account.identity_key != account.identity_key
-                    || old.account.profile_path != account.profile_path || old.account.binary_path != account.binary_path);
-                if changed {
-                    sources.remove(&id);
-                }
-                let source = Arc::clone(sources.entry(id.clone()).or_insert_with(|| {
-                    Arc::new(native::Source::new(account, provider, identity, Arc::downgrade(&self.service), Arc::clone(&self.refresh_budget)).with_log(self.native_log_sink()))
-                }));
-                (source, changed)
-            };
+            let (source, binding_changed) = self.native_source(account, provider, identity);
             native_ids.insert(id.clone());
             match source.ready() {
                 Ok(()) => {
@@ -7740,6 +7800,21 @@ mod tests {
         let state = crate::store::account(&h.bridge.service.lock().unwrap().connection, "api-e").unwrap().api_credit.unwrap();
         assert!((state.used_usd - 6.40).abs() < 1e-9, "{}", state.used_usd);
         assert_eq!(state.unmetered_requests, 0);
+    }
+
+    /// 내부 인증 연결이 한꺼번에 몰려 자리가 차도, 곧 비면 거절하지 않는다.
+    #[test]
+    fn a_burst_of_native_connections_waits_for_a_slot_instead_of_being_refused() {
+        let h = harness(Duration::from_secs(10));
+        let mut held = Vec::new();
+        while let Ok(permit) = h.bridge.admission.admit(admission::Scope::Native) {
+            held.push(permit);
+        }
+        let native = h.native;
+        let reply = std::thread::spawn(move || exchange(native, "GET /native/none/v1/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        assert!(reply.join().unwrap().starts_with("HTTP/1.1 200 "));
     }
 
     /// 서비스가 다시 시작해도 대화는 쓰던 계정을 이어 쓰고, 아직 안 끝난 차단만 남는다. 바뀐 것이 없으면 쓰지 않는다.

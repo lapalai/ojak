@@ -314,6 +314,12 @@ impl Admission {
         Overload { scope, class, active, limit }
     }
 
+    /// 내부 인증 연결 자리가 지금 없는지. 거절로 세지 않는다.
+    pub(super) fn native_full(&self) -> bool {
+        let limits = self.limits();
+        self.inner.lock().counts.native >= limits.native
+    }
+
     pub(super) fn admit(self: &Arc<Self>, scope: Scope) -> Result<Permit, Overload> {
         let limits = self.limits();
         let mut inner = self.inner.lock();
