@@ -58,7 +58,7 @@ flowchart LR
 - 기기 쪽 `hub-client.json`은 launcher(`aam hub join`)와 `aam-service`가 다룬다([launcher](launcher.md), [omp-bridge](omp-bridge.md)).
 - `hub.accounts` RPC(`aam-service`)가 허브에 계정 목록과 내부 포트를 준다. 허브는 2초만 캐시한다. 옛 서비스(`METHOD_NOT_FOUND`)나 연결 실패는 503 `HUB_SERVICE_UNAVAILABLE`이고, 옛 서비스일 때는 Ojak 업데이트를 안내한다. 계정마다 `auth`(`ok`·`unknown`·`failing`, 서비스가 안 주면 `unknown`)가 있고 `GET /hub/v1/accounts`에 그대로 실린다. 서비스는 표시용 `email`도 주지만 허브는 읽지 않는다. 기기 쪽(`bridge_hub.rs`)은 `auth`가 없거나 모르는 값이면 `unknown`으로 읽고 목록 전체를 실패로 보지 않는다.
 
-- `POST /hub/v1/load`(기기 키): 본문 `{"active":{"<계정 별칭 12 hex>":대화 수}}`. 허브는 기기별 마지막 값을 메모리에만 75초 두고, 전체 합을 `hub.load` RPC로 이 기기 서비스에 넘겨 허브 기기의 대화 수를 받은 뒤, 요청한 기기를 뺀 합계를 같은 모양으로 돌려준다. 서비스가 답하지 않으면 나머지 기기 합계만 준다.
+- `POST /hub/v1/load`(기기 키): 본문 `{"active":{"<계정 별칭 12 hex>":대화 수}}`. 허브는 기기별 마지막 값을 메모리에만 75초 두고, 전체 합을 `hub.load` RPC로 이 기기 서비스에 넘겨 허브 기기의 대화 수를 받은 뒤, 요청한 기기를 뺀 합계를 같은 모양으로 돌려준다. 허브가 내주는 구독 계정(`hub.accounts`)만 세어 합집합이 상한(256)을 넘지 않는다. 계정 목록을 모르면 503이고, `hub.load`만 실패하면 나머지 기기 합계만 준다.
 
 ## HTTP (`/hub/v1`)
 허브 프로세스는 평문 HTTP다. 전송 암호화는 기기↔Cloudflare(TLS)와 Cloudflare↔cloudflared(터널)가 맡는다. 오류는 `{"error":{"code","message"}}`(한국어).

@@ -116,9 +116,11 @@ pub trait Backend: Send + Sync {
 pub type Load = std::collections::BTreeMap<String, u32>;
 /// 이보다 오래 소식이 없는 기기의 대화 수는 빼요(기기는 10~30초마다 알려요).
 const LOAD_TTL: Duration = Duration::from_secs(75);
+/// 한 번에 주고받는 계정 수. 서비스와 기기도 이보다 많으면 받지 않아요.
+const LOAD_KEYS: usize = 256;
 
 fn parse_load(value: &Value) -> Option<Load> {
-    let rows = value.get("active")?.as_object().filter(|rows| rows.len() <= 256)?;
+    let rows = value.get("active")?.as_object().filter(|rows| rows.len() <= LOAD_KEYS)?;
     rows.iter()
         .map(|(key, count)| {
             let known = key.len() == 12 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -613,9 +615,15 @@ impl Hub {
             Err(Refusal::Reply(status, code, message)) => return respond_error(stream, status, code, message),
             Err(Refusal::Drop) => return,
         };
-        let Some(own) = serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(parse_load) else {
+        let Some(mut own) = serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(parse_load) else {
             return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"active\":{\"계정 별칭\":대화 수}} 형식이어야 해요.");
         };
+        // 허브가 내주는 구독 계정만 세요. 기기들의 합집합이 상한을 넘으면 받는 쪽이 합계 전체를 버려요.
+        let shared: std::collections::BTreeSet<String> = match self.listing() {
+            Ok(listing) => listing.accounts.into_iter().map(|account| account.account_key).take(LOAD_KEYS).collect(),
+            Err((status, code, message)) => return respond_error(stream, status, code, &message),
+        };
+        own.retain(|key, _| shared.contains(key));
         let (devices, mut others) = {
             let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
             loads.insert(device.to_owned(), (Instant::now(), own));
@@ -627,12 +635,15 @@ impl Hub {
                     add_load(&mut others, load);
                 }
             }
+            devices.retain(|key, _| shared.contains(key));
             (devices, others)
         };
         // 서비스가 답하지 않거나 예전 버전이면 다른 기기의 합계만 돌려줘요.
         if let Ok(host) = self.backend.exchange_load(&devices) {
             add_load(&mut others, &host);
         }
+        // 그사이 허브에서 빠진 계정과 허브 기기만 쓰는 계정도 빼요.
+        others.retain(|key, _| shared.contains(key));
         respond(stream, 200, &json!({"active": others}))
     }
 
@@ -1043,7 +1054,9 @@ mod tests {
     /// 각 기기는 자기 것을 뺀 나머지 기기와 허브 기기의 합계를 받는다. 같은 기기가 다시 알리면 더하지 않고 바꾼다.
     #[test]
     fn load_returns_every_other_device_and_the_host_but_never_the_caller() {
-        let fixture = start(Err("METHOD_NOT_FOUND"), None);
+        let shared = |key: &str| HubAccount { account_key: key.into(), ..account("a") };
+        let listing = Listing { native_port: 1, accounts: ["0123456789ab", "aaaaaaaaaaaa", "ffffffffffff"].map(shared).to_vec(), api_accounts: vec![], billing: None };
+        let fixture = start(Ok(listing), None);
         let ((_, first), (_, second)) = (pair_device(&fixture), pair_device(&fixture));
         let post = |key: Option<&str>, body: &str| {
             let auth = key.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
@@ -1056,6 +1069,19 @@ mod tests {
         for bad in [r#"{"active":{"a@b.c":1}}"#, r#"{"active":{"0123456789ab":-1}}"#, "[]", "x"] {
             assert_eq!(post(Some(&first), bad).status, 400);
         }
+        // 두 기기가 각각 상한까지 서로 다른 계정을 알려도, 허브가 내주는 계정만 남아 합계가 상한을 넘지 않는다.
+        let full = |start: usize, count: u32| {
+            let mut load: Load = (start..start + LOAD_KEYS - 1).map(|index| (format!("{index:012x}"), 1)).collect();
+            load.insert("0123456789ab".into(), count);
+            json!({"active": load}).to_string()
+        };
+        assert_eq!(post(Some(&first), &full(0, 4)).status, 200);
+        assert_eq!(post(Some(&second), &full(1000, 5)).json(), json!({"active": {"0123456789ab": 4, "ffffffffffff": 9}}));
+        // 계정 목록을 모르면 거절하고, 기기는 자기 대화만 보고 고른다.
+        let down = start(Err("IPC_ERROR"), None);
+        let (_, key) = pair_device(&down);
+        let body = r#"{"active":{}}"#;
+        assert_eq!(send(down.addr, &format!("POST /hub/v1/load HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).status, 503);
     }
 
     #[test]
