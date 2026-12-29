@@ -797,6 +797,7 @@ impl Service {
             "service.handoff" => self.request_handoff(),
             "bridge.status" => value(bridge::status_or_inactive(self.bridge.get())?),
             "hub.accounts" => Ok(bridge::hub_accounts_or_empty(self.bridge.get())),
+            "hub.load" => bridge::hub_load(self.bridge.get(), &params),
             "hub.status" => Ok(bridge::hub_status(self.bridge.get(), &self.paths)),
             "hub.approvals" => bridge::hub_approvals_rpc(&self.paths),
             "hub.approve" => {

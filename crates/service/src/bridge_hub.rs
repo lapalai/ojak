@@ -189,6 +189,25 @@ pub(crate) fn hub_post_usage(hub: &HubClient, body: &Value) -> Result<(), ApiErr
     hub_call_within(hub, Method::POST, "/hub/v1/usage", Some(body), Duration::from_secs(60)).map(|_| ())
 }
 
+/// 이 기기에서 진행 중인 계정별 대화 수를 알리고, 나머지 기기의 합계를 받는다(`POST /hub/v1/load`). 계정 별칭과 숫자만 오간다.
+pub(super) fn hub_exchange_load(hub: &HubClient, active: &Load) -> Option<Load> {
+    parse_load(hub_call(hub, Method::POST, "/hub/v1/load", Some(&json!({"active": active}))).ok()?.get("active")?)
+}
+
+/// 계정 별칭(`account_key`)별 진행 중 대화 수.
+pub(super) type Load = std::collections::BTreeMap<String, u32>;
+
+/// 형식이 틀리면 전체를 버린다.
+pub(super) fn parse_load(value: &Value) -> Option<Load> {
+    let rows = value.as_object().filter(|rows| rows.len() <= 256)?;
+    rows.iter()
+        .map(|(key, count)| {
+            let known = key.len() == 12 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+            Some((key.clone(), count.as_u64().filter(|count| known && *count <= 10_000)? as u32))
+        })
+        .collect()
+}
+
 fn hub_call_within(hub: &HubClient, method: Method, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, ApiError> {
     let unreachable = || ApiError::new("HUB_UNREACHABLE", "허브에 닿지 못했어요. 이 기기의 인터넷 연결과 허브 기기의 aam-hub serve, cloudflared가 켜져 있는지 확인해 주세요.");
     let mut request = hub_request(hub, method, path).ok_or_else(unreachable)?.timeout(timeout);

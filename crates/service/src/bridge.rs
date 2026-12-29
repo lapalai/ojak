@@ -16,7 +16,7 @@ pub(crate) mod hub;
 mod failover;
 
 use crate::{scheduler, store::{accounts, metadata, policy, set_metadata}, Service};
-use hub::{hub_accounts, read_hub_client, HubAccount, HubApiAccount, HubBilling, HubClient, HubFailure};
+use hub::{hub_accounts, hub_exchange_load, parse_load, read_hub_client, Load, HubAccount, HubApiAccount, HubBilling, HubClient, HubFailure};
 use crate::runtime_health::{self, ResourceGuard, ResourceStatus};
 use aam_protocol::{now_ms, Account, ApiError, Paths, QuotaBucket};
 use serde::{Deserialize, Serialize};
@@ -120,6 +120,13 @@ const STICKY_MOVE_IDLE_MS: i64 = 5 * 60_000;
 const ACTIVE_MS: i64 = 15 * 60_000;
 /// omp와 같은 기준: 5시간 한도를 이만큼 쓴 계정은 뒤로 미룬다.
 const HOT_PRIMARY_PERCENT: f64 = 85.0;
+/// 한도 여유(`weekly_pace`)가 다른 계정의 몇 배까지 새 대화를 더 받게 할지. 리셋 직전에는 여유가 수십 배로 커져 상한이 없으면 한 계정에 몰린다.
+const PACE_SHARE_MAX: f64 = 4.0;
+/// 다른 기기의 대화 수를 허브와 주고받는 간격. 이 기기에 진행 중인 대화가 없으면 뜸하게 묻는다.
+const LOAD_EXCHANGE_BUSY: Duration = Duration::from_secs(10);
+const LOAD_EXCHANGE_IDLE: Duration = Duration::from_secs(30);
+/// 이보다 오래된 다른 기기의 대화 수는 쓰지 않는다. 허브가 끊기면 이 기기 대화만 보고 고른다.
+const LOAD_FRESH_MS: i64 = 75_000;
 const SYNC_MS: i64 = 60_000;
 const RESPAWN_BACKOFF_MS: i64 = 10_000;
 /// gateway 재시작 뒤 새 모델 요청을 닫아 두는 최대 시간. omp gateway는 Windows 첫 기동에 1분 넘게 걸릴 수 있다.
@@ -222,6 +229,9 @@ pub(crate) struct Candidate {
     pub parallel: bool,
     /// 이 계정에서 곧 만료되는 초기화권의 만료 시각(`codexAutoReset`). 있으면 만료 전에 한도를 쓰도록 새 대화를 먼저 받는다.
     pub coupon_expires_at: Option<i64>,
+    /// 다른 기기에서 이 구독 계정으로 진행 중인 대화 수. 구독 계정끼리 비교할 때만 쓴다. API 키에는 이 값이 없어, 구독과 유료 경로를
+    /// 비교하는 데 쓰면 구독만 바빠 보여 돈이 드는 쪽으로 샌다.
+    pub elsewhere: usize,
 }
 
 /// 초기화권 만료가 이 시간 안이면 그 계정을 먼저 쓴다(주간 한도 한 주기).
@@ -749,6 +759,7 @@ fn claude_api_reasons(accounts: &[Account], paid: &PaidPolicy, candidates: &[(Ca
 
 /// 요청에 쓸 계정을 고른다. 고를 수 없으면 `None`.
 /// 순서: 세션 고정 → 안전 여유량이 남은 계정 우선 → (5시간 과열 여부, 동시 사용 세션 수, 주간 소진 급한 정도, 5시간 사용률).
+/// 소비 균형에서는 동시 사용 수를 따로 보지 않고 `한도 여유 ÷ (진행 중 대화 + 1)`이 큰 계정부터 준다. 대화 수에는 허브가 알려 준 다른 기기의 대화도 넣는다.
 /// 여유량 안쪽 계정은 여유 있는 계정이 하나도 없을 때만 새 세션을 받는다. 이미 고정된 세션은 소진 전까지 유지한다.
 /// 예외: 고정 계정이 구독 계정이고 안전 여유량 안쪽이며(리셋 전 사용 후보 제외) 다른 구독 계정이 여유 있고,
 /// 대화가 `STICKY_MOVE_IDLE_MS` 이상 쉬었을 때만 새 선택으로 옮긴다. 보조 요청(`turn == false`)은 옮기지 않고 고정 계정을 따른다.
@@ -894,6 +905,7 @@ pub(crate) fn choose(
             .filter(|(id, sticky)| Some(id.as_str()) != session && sticky.key == key && now - sticky.last_used < ACTIVE_MS)
             .count()
     };
+    let busy = |candidate: &Candidate| active(&candidate.key) + candidate.elsewhere;
     let pool = if roomy.is_empty() { eligible } else { roomy };
     // 공급자 수동 배정: 진행 중인 대화(위 sticky)는 그대로 두고, 새 대화는 고정 계정이 받을 수 있으면 그 계정으로.
     // 고정 계정이 소진·차단·여유량 부족이면 pool에 없으므로 아래 자동 선택으로 넘어간다.
@@ -951,13 +963,14 @@ pub(crate) fn choose(
         // 리셋 전 사용 후보가 먼저, 그중 리셋이 가장 이른 순서. 해당 없는 후보끼리는 기존 순서 그대로다.
         let urgent = |index: usize| rush(index).map_or((1, 0), |reset| (0, reset));
         let hot = |candidate: &Candidate| primary_used(&candidate.buckets, model) >= HOT_PRIMARY_PERCENT;
-        let pace = |candidate: &Candidate| weekly_pace(&candidate.buckets, model, now).unwrap_or(0.0);
+        // 여유가 큰 계정에 새 대화를 더 주되, 이미 받은 대화만큼 순서를 양보한다. 여유가 두 배면 대화도 두 배쯤 받는다.
+        let share = |candidate: &Candidate| weekly_pace(&candidate.buckets, model, now).unwrap_or(0.0).min(PACE_SHARE_MAX) / (busy(candidate) + 1) as f64;
         let head = hot(left).cmp(&hot(right));
-        // 소비 균형: 일정보다 덜 쓴(pace가 큰) 계정을 동시 사용 수보다 먼저 본다. 그 밖의 모드는 기존 순서 그대로다.
+        // 소비 균형: 진행 중인 대화에 견줘 여유가 큰 계정부터. 그 밖의 모드는 대화 수를 먼저 본다.
         let ordering = if balanced {
-            urgent(*a).cmp(&urgent(*b)).then(head).then(pace(right).total_cmp(&pace(left))).then(active(&left.key).cmp(&active(&right.key)))
+            urgent(*a).cmp(&urgent(*b)).then(head).then(share(right).total_cmp(&share(left))).then(busy(left).cmp(&busy(right)))
         } else {
-            head.then(active(&left.key).cmp(&active(&right.key)))
+            head.then(busy(left).cmp(&busy(right)))
                 .then(weekly_drain(&right.buckets, model, now).total_cmp(&weekly_drain(&left.buckets, model, now)))
         };
         let ordering = if spread { active(&left.key).cmp(&active(&right.key)).then(tier(*a).cmp(&tier(*b))).then(ordering) } else { ordering };
@@ -1229,6 +1242,8 @@ struct State {
     hub_billing: Option<HubBilling>,
     /// 방금 보내지 못했거나 허브가 거절한 허브 API 키 후보를 잠깐 뺀다(gateway가 없어 `Gateway::unhealthy_until`을 쓸 수 없다).
     hub_api_unhealthy: BTreeMap<String, i64>,
+    /// 다른 기기에서 진행 중인 계정별 대화 수와 받은 시각. 오래되면 쓰지 않는다(`LOAD_FRESH_MS`).
+    elsewhere: (i64, Load),
     /// 마지막 허브 조회 결과. `hub-client.json`이 없어지면 지운다.
     hub_probe: Option<HubProbe>,
     /// 허브 우선·로컬 대체 결정(`bridge_failover.rs`).
@@ -1513,6 +1528,36 @@ impl Bridge {
             }
             std::thread::sleep(if worker.starting.load(Ordering::SeqCst) { Duration::from_millis(200) } else { Duration::from_secs(2) });
         });
+        // 허브가 느려도 계정 동기화와 요청을 붙잡지 않게 따로 돈다.
+        let worker = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            // 물러나는 서비스는 알리지 않는다(새 서비스가 이어서 센다). 허브를 기다리는 동안 교대를 막지 않게 작업으로 잡아 두지는 않는다.
+            if worker.enabled.load(Ordering::SeqCst) && worker.service.quiesce.begin().is_some() {
+                worker.exchange_load();
+            }
+            std::thread::sleep(if worker.own_load(now_ms()).is_empty() { LOAD_EXCHANGE_IDLE } else { LOAD_EXCHANGE_BUSY });
+        });
+    }
+
+    /// 이 기기에서 진행 중인 구독 계정별 대화 수. 허브에 올리는 값이라 계정은 별칭으로만 적는다.
+    fn own_load(&self, now: i64) -> Load {
+        let state = self.state();
+        let subscriptions: BTreeMap<String, String> = state.gateways.iter().filter(|gateway| !gateway.api_credit).map(|gateway| (gateway.key(), account_key(&gateway.identity))).collect();
+        let mut load = Load::new();
+        for sticky in state.sessions.values().filter(|sticky| now - sticky.last_used < ACTIVE_MS) {
+            if let Some(key) = subscriptions.get(&sticky.key) {
+                *load.entry(key.clone()).or_default() += 1;
+            }
+        }
+        load
+    }
+
+    /// 허브와 대화 수를 한 번 주고받는다. 허브에 붙지 않았거나 예전 허브이거나 닿지 못하면 이 기기 대화만 보고 고른다.
+    fn exchange_load(&self) {
+        let Some(client) = read_hub_client(&self.paths) else { return };
+        if let Some(load) = hub_exchange_load(&client, &self.own_load(now_ms())) {
+            self.state().elsewhere = (now_ms(), load);
+        }
     }
 
     /// 띄운 gateway가 모두 연결을 받는지. 막 띄운 프로세스는 포트를 열기까지 몇 초 걸린다.
@@ -2858,6 +2903,7 @@ impl Bridge {
         let state = &mut *state;
         let hub_known = state.hub_known.as_ref().map(|(_, accounts)| accounts);
         let coupons = &state.coupons;
+        let elsewhere = Some(&state.elsewhere).filter(|(at, _)| now - at < LOAD_FRESH_MS).map(|(_, load)| load);
         // 허브 계정의 추가 과금(크레딧·API 키)은 그 계정을 가진 허브의 정책을 따른다. 예전 허브면 이 기기 정책을 쓴다.
         let hub_billing = state.hub_billing;
         let mut found: Vec<(Candidate, u16)> = state
@@ -2882,7 +2928,7 @@ impl Bridge {
                         .filter(|(_, view)| balance && usable && view.state == scheduler::GrantState::Active && view.unmetered == 0)
                         .map(|(pool, view)| Proactive { pool, pace: view.pace(now), remaining_usd: view.remaining });
                     let parallel = usable && api == ApiProvider::OpenAi && paid.openai_api_parallel;
-                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel, coupon_expires_at: None }
+                    Candidate { key: gateway.key(), buckets: Vec::new(), healthy, enabled: usable, pinned: false, paid_fallback: usable.then_some(paid.api_fresh_ms), api_credit: true, api_used: gate.used, api_pool, proactive, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel, coupon_expires_at: None, elsewhere: 0 }
                 } else {
                     let (buckets, enabled, pinned, paid_fallback) = account_view(gateway, accounts, pin, paid, now);
                     // 허브 Codex 계정의 크레딧은 허브 정책만 본다(이 기기의 같은 계정 관측·정책으로 열거나 닫지 않는다).
@@ -2898,7 +2944,7 @@ impl Bridge {
                         None => gateway.native_account.as_ref().and_then(|id| coupons.get(id)).copied(),
                     };
                     let parallel = credits_parallel && gateway.provider == "openai-codex" && paid_fallback.is_some();
-                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel, coupon_expires_at }
+                    Candidate { key: gateway.key(), buckets, healthy, enabled: enabled && serves, pinned, paid_fallback, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: paid.use_before_reset_ms, parallel, coupon_expires_at, elsewhere: elsewhere.and_then(|load| load.get(&account_key(&gateway.identity))).map_or(0, |count| *count as usize) }
                 };
                 (candidate, gateway.port)
             })
@@ -2923,7 +2969,7 @@ impl Bridge {
                 };
                 let healthy = reached && state.hub_api_unhealthy.get(&key).is_none_or(|until| *until <= now);
                 found.push((
-                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && openai_parallel, coupon_expires_at: None },
+                    Candidate { key, buckets: Vec::new(), healthy, enabled, pinned: false, paid_fallback: enabled.then_some(paid.api_fresh_ms), api_credit: true, api_used: 0.0, api_pool: None, proactive: None, balanced: paid.balanced_mode, use_before_reset_ms: 0, parallel: enabled && api == ApiProvider::OpenAi && openai_parallel, coupon_expires_at: None, elsewhere: 0 },
                     0,
                 ));
             }
@@ -5043,6 +5089,15 @@ pub(crate) fn hub_accounts_or_empty(bridge: Option<&Arc<Bridge>>) -> Value {
     json!({"nativePort": bridge.native_port(), "accounts": accounts, "apiAccounts": api_accounts, "billing": billing})
 }
 
+/// `hub.load {active}`: 허브가 모은 다른 기기들의 계정별 대화 수를 받아 두고, 이 기기(허브)의 대화 수를 돌려준다.
+pub(crate) fn hub_load(bridge: Option<&Arc<Bridge>>, params: &Value) -> Result<Value, ApiError> {
+    let load = params.get("active").and_then(parse_load).ok_or_else(|| ApiError::new("INVALID_PARAMS", "대화 수 형식이 맞지 않아요."))?;
+    let Some(bridge) = bridge.filter(|bridge| bridge.enabled.load(Ordering::SeqCst)) else { return Ok(json!({"active": {}})) };
+    let now = now_ms();
+    bridge.state().elsewhere = (now, load);
+    Ok(json!({"active": bridge.own_load(now)}))
+}
+
 /// 허브 정책 중 받는 기기가 허브 계정에 적용할 추가 과금 옵트인(`bridge_hub::parse_hub_billing`이 읽는다). 정책을 못 읽었으면(`None`) 모두 꺼짐.
 fn hub_billing_json(policy: Option<&aam_protocol::Policy>) -> Value {
     let on = |flag: fn(&aam_protocol::Policy) -> bool| policy.is_some_and(flag);
@@ -5265,7 +5320,7 @@ mod tests {
         }
     }
     fn candidate(key: &str, buckets: Vec<QuotaBucket>) -> Candidate {
-        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0, parallel: false, coupon_expires_at: None }
+        Candidate { key: key.into(), buckets, healthy: true, enabled: true, pinned: false, paid_fallback: None, api_credit: false, api_used: 0.0, api_pool: None, proactive: None, balanced: false, use_before_reset_ms: 0, parallel: false, coupon_expires_at: None, elsewhere: 0 }
     }
     const DAY: i64 = 86_400_000;
 
@@ -5928,6 +5983,83 @@ mod tests {
         // 보조 요청(turn=false)은 옮기지 않고 고정 계정을 따른다. 같은 조건의 turn 요청은 옮긴다.
         assert_eq!(choose(&pool, "anthropic", model, Some("s"), false, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(0));
         assert_eq!(choose(&pool, "anthropic", model, Some("s"), true, &sticky("tight", 30 * 60_000), &[], &[], 10.0, now), Some(1));
+    }
+
+    /// 소비 균형: 새 대화를 여유가 가장 큰 계정 하나에 몰지 않고 여유에 비례해 나눈다. 다른 기기의 대화도 함께 센다.
+    #[test]
+    fn balanced_choice_shares_new_conversations_by_headroom_and_counts_other_devices() {
+        let now = 1_000_000_000_000;
+        let model = "claude-opus-5-5";
+        // 리셋까지 3.5일(주기의 절반): 여유 1.6, 0.8, 0.8.
+        let account = |key: &str, used: f64, elsewhere: usize| Candidate { balanced: true, elsewhere, ..candidate(key, vec![bucket("7d", None, used, 7 * DAY / 2, now)]) };
+        let spread = |pool: &[Candidate], count: usize| {
+            let mut stickies = HashMap::new();
+            let mut got = vec![0; pool.len()];
+            for id in 0..count {
+                let session = format!("s{id}");
+                let index = choose(pool, "anthropic", model, Some(&session), true, &stickies, &[], &[], 5.0, now).unwrap();
+                got[index] += 1;
+                stickies.insert(session, Sticky { key: pool[index].key.clone(), model: model.into(), cwd: None, last_used: now, requests: 1 });
+            }
+            got
+        };
+        assert_eq!(spread(&[account("a", 20.0, 0), account("b", 60.0, 0), account("c", 60.0, 0)], 20), [10, 5, 5]);
+        // 다른 기기가 a를 이미 8개 쓰고 있으면 이 기기는 나머지를 먼저 채운다.
+        assert_eq!(spread(&[account("a", 20.0, 8), account("b", 60.0, 0), account("c", 60.0, 0)], 8), [0, 4, 4]);
+        // 리셋이 1시간 남아 여유가 수십 배여도 모두 몰아주지 않는다.
+        let last_hour = Candidate { balanced: true, ..candidate("a", vec![bucket("7d", None, 40.0, 3_600_000, now)]) };
+        assert_eq!(spread(&[last_hour, account("b", 50.0, 0)], 10), [8, 2]);
+        // 진행 중인 대화는 다른 기기가 몰려도 옮기지 않는다.
+        let stickies = HashMap::from([("s".to_owned(), Sticky { key: "a".into(), model: model.into(), cwd: None, last_used: now, requests: 1 })]);
+        assert_eq!(choose(&[account("a", 60.0, 50), account("b", 20.0, 0)], "anthropic", model, Some("s"), true, &stickies, &[], &[], 5.0, now), Some(0));
+    }
+
+    /// 다른 기기의 대화 수 때문에 구독 대신 돈이 드는 경로(크레딧·API 키)를 고르지 않는다. 초기화권 계정의 우선 배정도 그대로다.
+    #[test]
+    fn other_devices_never_push_work_onto_paid_routes_or_off_coupon_accounts() {
+        let now = 1_000_000_000_000;
+        let model = "gpt-6-astra";
+        let none = HashMap::new();
+        for balanced in [false, true] {
+            let plan = Candidate { balanced, elsewhere: 40, ..candidate("plan", vec![bucket("7d", None, 20.0, 5 * DAY, now)]) };
+            let credits = Candidate { balanced, paid_fallback: Some(300_000), parallel: true, ..candidate("credit", vec![bucket("7d", None, 100.0, DAY, now)]) };
+            let key = Candidate { balanced, parallel: true, ..api_key_candidate("openai|openai-apikey:aaaaaaaaaaaa", Some(300_000)) };
+            assert_eq!(choose(&[key, credits, plan.clone()], "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(2));
+            let coupon = Candidate { balanced, elsewhere: 40, coupon_expires_at: Some(now + DAY), ..candidate("coupon", vec![bucket("7d", None, 60.0, 5 * DAY, now)]) };
+            assert_eq!(choose(&[Candidate { elsewhere: 0, ..plan }, coupon], "openai-codex", model, None, true, &none, &[], &[], 5.0, now), Some(1));
+        }
+    }
+
+    /// 허브와 주고받은 대화 수가 후보에 실리고, 오래되면 쓰지 않는다. 보낸 본문에는 계정 별칭과 숫자만 있다.
+    #[test]
+    fn load_from_other_devices_reaches_candidates_only_while_fresh_and_carries_no_identity() {
+        let h = harness(Duration::from_secs(10));
+        let probe = hub_gateway("http://x", "acc-9", 1);
+        let (key, identity) = (probe.key(), probe.identity.clone());
+        let reply = json!({"active": {account_key(&identity): 7}}).to_string();
+        let (url, served) = fake_hub(vec![format!("HTTP/1.1 200 OK\r\nx-ojak-hub: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())]);
+        write_hub_client(&h.bridge.paths.home, &url);
+        let gateway = hub_gateway(&url, "acc-9", 1);
+        let now = now_ms();
+        {
+            let mut state = h.bridge.state();
+            for (id, idle) in [("a", 0), ("b", 60_000), ("old", ACTIVE_MS)] {
+                state.sessions.insert(id.into(), Sticky { key: key.clone(), model: "m".into(), cwd: Some("/secret".into()), last_used: now - idle, requests: 1 });
+            }
+            state.gateways = vec![gateway];
+        }
+        h.bridge.exchange_load();
+        let sent = served.join().unwrap().remove(0);
+        assert!(sent.starts_with("POST /hub/v1/load "));
+        let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body, json!({"active": {account_key(&identity): 2}}));
+        let elsewhere = |now: i64| {
+            let paid = PaidPolicy::of(&Default::default(), Default::default());
+            h.bridge.candidates("anthropic", "claude-opus-5-5", &[], &BTreeMap::new(), &paid, now).into_iter().find(|(candidate, _)| candidate.key == key).unwrap().0.elsewhere
+        };
+        assert_eq!(elsewhere(now_ms()), 7);
+        assert_eq!(elsewhere(now_ms() + LOAD_FRESH_MS), 0);
+        assert!(hub_load(Some(&h.bridge), &json!({"active": {"someone@example.test": 1}})).is_err());
     }
 
     #[test]

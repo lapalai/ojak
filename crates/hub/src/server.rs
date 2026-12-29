@@ -108,6 +108,30 @@ pub trait Backend: Send + Sync {
     fn listing(&self) -> Result<Listing, ApiError>;
     /// `bridge-native.token` 내용. 요청마다 읽고 오래 들고 있지 않아요.
     fn native_token(&self) -> Option<String>;
+    /// 다른 기기들의 계정별 대화 수를 이 기기 서비스에 알리고, 이 기기의 대화 수를 받아요.
+    fn exchange_load(&self, others: &Load) -> Result<Load, ApiError>;
+}
+
+/// 계정 별칭별 진행 중 대화 수. 누가 무슨 대화를 하는지는 담지 않아요.
+pub type Load = std::collections::BTreeMap<String, u32>;
+/// 이보다 오래 소식이 없는 기기의 대화 수는 빼요(기기는 10~30초마다 알려요).
+const LOAD_TTL: Duration = Duration::from_secs(75);
+
+fn parse_load(value: &Value) -> Option<Load> {
+    let rows = value.get("active")?.as_object().filter(|rows| rows.len() <= 256)?;
+    rows.iter()
+        .map(|(key, count)| {
+            let known = key.len() == 12 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+            Some((key.clone(), count.as_u64().filter(|count| known && *count <= 10_000)? as u32))
+        })
+        .collect()
+}
+
+fn add_load(total: &mut Load, load: &Load) {
+    for (key, count) in load {
+        let sum = total.entry(key.clone()).or_default();
+        *sum = sum.saturating_add(*count).min(10_000);
+    }
 }
 
 pub struct Hub {
@@ -116,6 +140,8 @@ pub struct Hub {
     /// Cloudflare Access를 거친 요청만 받을지. 시험에서만 끈다.
     access_check: bool,
     failures: Mutex<HashMap<IpAddr, Vec<i64>>>,
+    /// 기기별로 마지막에 알려 준 대화 수. 허브가 다시 켜지면 기기들이 곧 다시 채워요.
+    loads: Mutex<HashMap<String, (Instant, Load)>>,
     last_auth_log: AtomicI64,
     open: AtomicUsize,
     /// 승인 요청 listener의 연결 수. 인터넷에서 오는 연결이 기기용 listener의 한도를 쓰지 못하게 따로 세요.
@@ -327,7 +353,7 @@ const FORWARDED: [&str; 4] = ["accept", "content-type", "if-none-match", "omp-au
 
 impl Hub {
     pub fn new(store: Store, backend: Box<dyn Backend>, access_check: bool) -> Self {
-        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0), api_open: AtomicUsize::new(0), #[cfg(unix)] gate: Default::default() }
+        Self { store, backend, access_check, failures: Mutex::new(HashMap::new()), loads: Mutex::new(HashMap::new()), last_auth_log: AtomicI64::new(0), open: AtomicUsize::new(0), claim_open: AtomicUsize::new(0), api_open: AtomicUsize::new(0), #[cfg(unix)] gate: Default::default() }
     }
 
     /// 버전 교대 때 연결 받기를 멈추는 스위치.
@@ -419,6 +445,9 @@ impl Hub {
         }
         if route == "usage" {
             return self.usage(&mut stream, &mut request, &device, deadline);
+        }
+        if route == "load" {
+            return self.load(&mut stream, &mut request, &device, deadline);
         }
         if route == "accounts" {
             if request.method != "GET" {
@@ -572,6 +601,39 @@ impl Hub {
             Ok(stored) => respond(stream, 200, &json!({"ok": true, "stored": stored})),
             Err(failure) => respond_error(stream, 503, &failure.code, &failure.message),
         }
+    }
+
+    /// `POST load`: 이 기기의 계정별 대화 수를 적어 두고, 허브 기기와 나머지 기기의 합계를 돌려줘요.
+    fn load(&self, stream: &mut TcpStream, request: &mut Request, device: &str, deadline: Instant) {
+        if request.method != "POST" {
+            return respond_error(stream, 405, "HUB_METHOD_NOT_ALLOWED", "이 주소는 POST만 받아요.");
+        }
+        let body = match read_body(stream, request, deadline) {
+            Ok(body) => body,
+            Err(Refusal::Reply(status, code, message)) => return respond_error(stream, status, code, message),
+            Err(Refusal::Drop) => return,
+        };
+        let Some(own) = serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(parse_load) else {
+            return respond_error(stream, 400, "HUB_BAD_REQUEST", "요청 본문은 {\"active\":{\"계정 별칭\":대화 수}} 형식이어야 해요.");
+        };
+        let (devices, mut others) = {
+            let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+            loads.insert(device.to_owned(), (Instant::now(), own));
+            loads.retain(|_, (at, _)| at.elapsed() < LOAD_TTL);
+            let (mut devices, mut others) = (Load::new(), Load::new());
+            for (id, (_, load)) in loads.iter() {
+                add_load(&mut devices, load);
+                if id != device {
+                    add_load(&mut others, load);
+                }
+            }
+            (devices, others)
+        };
+        // 서비스가 답하지 않거나 예전 버전이면 다른 기기의 합계만 돌려줘요.
+        if let Ok(host) = self.backend.exchange_load(&devices) {
+            add_load(&mut others, &host);
+        }
+        respond(stream, 200, &json!({"active": others}))
     }
 
     fn authenticate(&self, request: &Request) -> Result<String, (u16, &'static str, String)> {
@@ -900,6 +962,10 @@ mod tests {
         fn native_token(&self) -> Option<String> {
             self.token.clone()
         }
+        fn exchange_load(&self, others: &Load) -> Result<Load, ApiError> {
+            // 받은 합계를 그대로 확인할 수 있게, 허브 기기는 별칭 ffffffffffff에 받은 총 대화 수를 적어 준다.
+            Ok(Load::from([("ffffffffffff".to_string(), others.values().sum())]))
+        }
     }
 
     fn account(id: &str) -> HubAccount {
@@ -972,6 +1038,24 @@ mod tests {
         assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
         let body = reply.json();
         (body["deviceId"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    /// 각 기기는 자기 것을 뺀 나머지 기기와 허브 기기의 합계를 받는다. 같은 기기가 다시 알리면 더하지 않고 바꾼다.
+    #[test]
+    fn load_returns_every_other_device_and_the_host_but_never_the_caller() {
+        let fixture = start(Err("METHOD_NOT_FOUND"), None);
+        let ((_, first), (_, second)) = (pair_device(&fixture), pair_device(&fixture));
+        let post = |key: Option<&str>, body: &str| {
+            let auth = key.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
+            send(fixture.addr, &format!("POST /hub/v1/load HTTP/1.1\r\nHost: hub\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+        };
+        assert_eq!(post(None, r#"{"active":{}}"#).status, 401);
+        assert_eq!(post(Some(&first), r#"{"active":{"0123456789ab":9}}"#).json(), json!({"active": {"ffffffffffff": 9}}));
+        assert_eq!(post(Some(&first), r#"{"active":{"0123456789ab":3}}"#).json(), json!({"active": {"ffffffffffff": 3}}));
+        assert_eq!(post(Some(&second), r#"{"active":{"0123456789ab":1,"aaaaaaaaaaaa":2}}"#).json(), json!({"active": {"0123456789ab": 3, "ffffffffffff": 6}}));
+        for bad in [r#"{"active":{"a@b.c":1}}"#, r#"{"active":{"0123456789ab":-1}}"#, "[]", "x"] {
+            assert_eq!(post(Some(&first), bad).status, 400);
+        }
     }
 
     #[test]

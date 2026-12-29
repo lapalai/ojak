@@ -136,6 +136,11 @@ impl Backend for ServiceBackend {
         Ok(listing)
     }
 
+    fn exchange_load(&self, others: &server::Load) -> Result<server::Load, ApiError> {
+        let value = call(&self.paths, "hub.load", json!({"active": others}))?;
+        serde_json::from_value(value["active"].clone()).map_err(|_| ApiError::new("IPC_ERROR", "대화 수 응답 형식이 맞지 않아요."))
+    }
+
     fn native_token(&self) -> Option<String> {
         std::fs::read_to_string(self.paths.home.join("bridge-native.token")).ok().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
     }
