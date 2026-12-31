@@ -3,13 +3,12 @@
 //! `claude.exe` 복사본은 Defender가 위장 실행 파일로 보고 격리했다(`Behavior:Win32/Execution.A!ml`).
 //! 사용자 파일은 교체하지 않는다. 앱이 기록한 이름·값만 만들고 지운다.
 use super::{
-    atomic_write, call, error, io_error, native_program, private_dir, read_owned, save, ApiError, Integration,
+    atomic_write, call, error, integration_plan, io_error, private_dir, read_owned, save, ApiError, Integration,
     Paths, Snapshot, INTEGRATION_VERSION, OWNER, TOOLS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     fs,
     ffi::OsString,
     os::windows::{ffi::OsStringExt, fs::{MetadataExt, OpenOptionsExt}, io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle}},
@@ -295,39 +294,19 @@ pub fn integration_install(paths: &Paths) -> Result<String, ApiError> {
     }
     let launcher = launcher()?;
     let snapshot = refreshed_snapshot(paths)?;
-    let mut native_binaries = BTreeMap::new();
-    for tool in TOOLS {
-        let ready = snapshot.accounts.iter().any(|a| a.tool == tool && a.enabled && a.can_launch);
-        let Some(found) = snapshot
-            .tools
-            .iter()
-            .find(|t| t.id == tool && t.installed)
-            .and_then(|t| t.binary_path.as_ref())
-            .map(PathBuf::from)
-            .filter(|path| ready && path.is_absolute() && !path.starts_with(&bin))
-        else {
-            continue;
-        };
-        if native_program(&found).is_ok_and(|resolved| resolved != launcher && !resolved.starts_with(&bin)) {
-            native_binaries.insert(tool.to_owned(), found.to_string_lossy().into_owned());
-        }
-    }
+    let (native_binaries, shims) = integration_plan(paths, &launcher, previous.as_ref(), Some(&snapshot));
     let owned: Vec<String> = previous.as_ref().map(|p| p.shims.clone()).unwrap_or_default();
     // 모든 충돌을 먼저 검사한다. 앱이 만든 적 없는 파일은 교체하지 않는다.
-    let mut planned = vec!["aam".to_owned()];
-    planned.extend(native_binaries.keys().cloned());
-    for tool in &planned {
+    for tool in &shims {
         let occupied = shim_file(&bin, tool).exists() || legacy_shim(&bin, tool).exists();
         if occupied && !owned.iter().any(|name| name == tool) {
             return Err(error("SHIM_CONFLICT", "shim 경로에 사용자 파일이 있습니다. 기존 파일은 보존했습니다."));
         }
     }
-    let mut shims = Vec::new();
-    for tool in &planned {
+    for tool in &shims {
         place_shim(&launcher, &bin, tool)?;
-        shims.push(tool.clone());
     }
-    // 이번에 등록하지 않은 도구의 앱 소유 shim은 지운다(원본으로 바로 가게). aam은 항상 남긴다.
+    // 더 이상 지원하지 않는 앱 소유 shim만 지운다.
     for tool in owned.iter().filter(|name| !shims.contains(name)) {
         remove_shim(&bin, tool)?;
     }

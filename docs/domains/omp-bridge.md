@@ -21,6 +21,7 @@ Claude·Codex는 Ojak에 등록된 기존 공식 CLI 로그인과 omp의 원래 
 - 갱신 소유권: Claude의 공식 `/usage` 무추론 명령, Codex app-server의 `account/read {refreshToken:true}`가 원래 저장소와 잠금 규칙으로 갱신한다. Ojak은 refresh token을 복사·저장·재발급하지 않으며 access token과 실제 만료 시각만 메모리에서 중개한다.
 - omp 확장: `integrations/omp/aam-accounts.js` (설치 위치 `${PI_CODING_AGENT_DIR:-~/.omp/agent}/extensions/aam-accounts`)
 - 모델 목록(`aam-accounts.js`, 테스트 `node --test integrations/omp/aam-accounts.test.mjs`): ① `fetchDynamicModels`가 브릿지 `GET /v1/models`에서 해당 원래 공급자(`owned_by`) 행만 받아 `provider/` 접두어를 떼고 Ojak 공급자 목록으로 쓴다. omp가 `models.db`에 24시간 캐시하므로 다음 실행부터 시작 즉시 보인다. ② `modifyModels`는 원래 공급자 행이 있으면 같은 id를 그 정보(thinking 단계·비용)로 덮어쓰고, 없으면 ①의 행을 남긴다. 예전에는 ②만 있어서 새 omp 시작 직후 원래 공급자 채팅 모델이 오기 전에 복사돼 이미지·TTS 모델만 보이는 일이 있었다(2026-10-03).
+- `openai-codex`의 GPT-6.2/6.3 Astra: gateway가 수준을 생략하면 브릿지가 Codex의 `low`, `medium`, `high`, `xhigh`, `max`를 보충한다(`ultra`는 omp 19.1 전송 미지원). 기기마다 `aam omp-bridge connect`로 확장을 갱신하고 `omp models refresh`로 캐시를 바꾼 뒤 새 대화에서 확인한다. 갱신 전 `reasoning: false` 캐시는 새 확장이 메모리에서 보정한다. omp 19.1의 단수 `--model <id>:high`는 확장 등록 전에 거절될 수 있어 인쇄 모드 검증은 `--models ojak-codex/gpt-6.3-astra:high`를 쓴다.
 
 ## HTTP
 | Listener / 경로 | 인증 |

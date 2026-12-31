@@ -7,6 +7,7 @@ mod observed;
 mod observed_metadata;
 pub use observed::{discover_sessions, open_jsonl_writers, ObservedScan};
 mod process;
+pub use process::replacement_cli;
 mod profiles;
 mod quota;
 mod safety;

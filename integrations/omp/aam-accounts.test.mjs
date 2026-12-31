@@ -36,6 +36,26 @@ test('bridge rows become the Ojak provider roster without the upstream prefix', 
   assert.deepEqual(bridgedModels(null, 'openai-codex'), []);
 });
 
+test('Astra keeps selectable Codex efforts without a bundled model, including after a cache upgrade', () => {
+  for (const id of ['gpt-6.2-astra', 'gpt-6.3-astra']) {
+    const [fresh] = bridgedModels([{
+      owned_by: 'openai-codex', id: `openai-codex/${id}`,
+      supported_reasoning_levels: ['low', 'high', 'ultra'], default_reasoning_level: 'low',
+    }], 'openai-codex');
+    assert.equal(fresh.reasoning, true);
+    assert.deepEqual(fresh.thinking.efforts, ['low', 'high']);
+    assert.equal(fresh.thinking.defaultLevel, 'low');
+    for (const row of [fresh, { id, reasoning: false }]) {
+      const [projected] = projectModels([{ ...row, provider: 'ojak-codex' }], 'ojak-codex', 'openai-codex');
+      assert.equal(projected.thinking.mode, 'effort');
+      assert.ok(projected.thinking.efforts.includes('high'));
+      assert.ok(!projected.thinking.efforts.includes('ultra'));
+      if (row === fresh) assert.deepEqual(projected.thinking, fresh.thinking);
+    }
+  }
+  assert.equal(bridgedModels(rows, 'openai-codex')[1].reasoning, false);
+});
+
 test('upstream catalog rows win when present, and bridge rows survive when upstream has not loaded yet', () => {
   const bridged = bridgedModels(rows, 'openai-codex').map(model => ({ ...model, provider: 'ojak-codex' }));
   // 시작 직후: 원래 공급자에는 이미지 모델뿐. 채팅 모델은 브릿지 목록으로 남아야 한다(이번 버그).

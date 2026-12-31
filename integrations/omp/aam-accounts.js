@@ -526,8 +526,24 @@ export async function fetchBridgeModels(token, upstream, fetchImpl = fetch) {
   return bridgedModels(body?.data, upstream);
 }
 
+// omp 19.1 Codex transport does not accept ultra. Older models.db rows have
+// no ladder, so repair only the two known Astra IDs until discovery refreshes.
+const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+function codexThinking(id, row) {
+  const levels = row.supported_reasoning_levels;
+  let efforts;
+  if (Array.isArray(levels)) {
+    efforts = CODEX_EFFORTS.filter(level => levels.some(item => (item?.effort ?? item) === level));
+  } else if (id === 'gpt-6.2-astra' || id === 'gpt-6.3-astra') {
+    efforts = CODEX_EFFORTS;
+  }
+  if (!efforts?.length) return undefined;
+  const defaultLevel = efforts.includes(row.default_reasoning_level) ? row.default_reasoning_level
+    : efforts.includes('medium') ? 'medium' : efforts[0];
+  return { mode: 'effort', efforts, requiresEffort: true, defaultLevel };
+}
+
 /// 브릿지 `/v1/models` 행 → 해당 Ojak 공급자의 모델. 원래 공급자 것만 고르고 `provider/` 접두어를 뗀다.
-/// 비용·thinking 단계는 브릿지가 모르므로 비워 두고, 원래 공급자 행이 있으면 modifyModels가 채운다.
 export function bridgedModels(rows, upstream) {
   const models = [];
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -535,10 +551,12 @@ export function bridgedModels(rows, upstream) {
     const id = row.id.startsWith(`${upstream}/`) ? row.id.slice(upstream.length + 1) : row.id;
     if (!id) continue;
     const input = Array.isArray(row.input_modalities) && row.input_modalities.includes('image') ? ['text', 'image'] : ['text'];
+    const thinking = upstream === 'openai-codex' && codexThinking(id, row);
     models.push({
       id,
       name: typeof row.display_name === 'string' && row.display_name ? row.display_name : id,
-      reasoning: false,
+      reasoning: Boolean(thinking),
+      ...(thinking && { thinking }),
       input,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: Number.isFinite(row.context_length) && row.context_length > 0 ? row.context_length : 128000,
@@ -556,7 +574,13 @@ export function projectModels(models, name, upstream) {
   const upstreamIds = new Set(upstreamRows.map(model => model.id));
   const bridged = upstreamRows.map(({ transport: _transport, ...model }) => ({ ...model, provider: name, baseUrl: BRIDGE, api: ADMISSION_API }));
   const own = models.filter(model => model.provider === name && model.id !== 'ojak-login-required' && !upstreamIds.has(model.id))
-    .map(({ transport: _transport, ...model }) => ({ ...model, baseUrl: BRIDGE, api: ADMISSION_API }));
+    .map(({ transport: _transport, ...model }) => {
+      if (upstream === 'openai-codex' && !model.thinking) {
+        const thinking = codexThinking(model.id, model);
+        if (thinking) Object.assign(model, { reasoning: true, thinking });
+      }
+      return { ...model, baseUrl: BRIDGE, api: ADMISSION_API };
+    });
   return [...models.filter(model => model.provider !== name), ...own, ...bridged];
 }
 

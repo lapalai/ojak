@@ -806,7 +806,7 @@ fn run_once(
         "lease.acquire",
         json!({"requestId":new_id(),"clientInstanceId":new_id(),"intent":intent,"parentCapability":std::env::var("AAM_PARENT_CAPABILITY").ok()}),
     );
-    let grant: LeaseGrant = match (acquired, &fallback) {
+    let mut grant: LeaseGrant = match (acquired, &fallback) {
         (Ok(value) , _) => decode(value)?,
         (Err(error), Some((tool, cwd, args))) if management_unavailable(&error.code) => {
             let error = fallback_notice(paths, tool, error, intent.resume_session_id.is_some() && !intent.continue_elsewhere);
@@ -861,7 +861,7 @@ fn run_once(
         }
         // 서비스 응답의 binary_path를 그대로 실행하지 않는다. 이 사용자가 `aam integration install`로
         // 기록한 원본 CLI(integration.json)와 같은 실행 파일일 때만 계획을 세우고 identity 확인을 한다.
-        let registered = install::registered_native(paths, &intent.tool)?;
+        let registered = install::registered_for_launch(paths, &intent.tool, grant.account.binary_path.as_mut())?;
         let bound = grant.account.binary_path.as_deref().ok_or_else(|| {
             ApiError::new("BINARY_UNVERIFIED", "이 계정의 확인된 공식 CLI가 없어요.")
         })?;

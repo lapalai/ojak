@@ -2862,11 +2862,12 @@ impl Bridge {
         let mut seen = BTreeSet::new();
         let mut data = Vec::new();
         for port in ports {
-            let Ok(body) = get_json(port, "/v1/models", &token) else { continue };
-            for model in body.get("data").and_then(Value::as_array).into_iter().flatten() {
+            let Ok(mut body) = get_json(port, "/v1/models", &token) else { continue };
+            for model in body.get_mut("data").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(id) = model.get("id").and_then(Value::as_str) {
                     if seen.insert(id.to_owned()) {
-                        data.push(model.clone());
+                        add_codex_efforts(model);
+                        data.push(model.take());
                     }
                 }
             }
@@ -4951,6 +4952,22 @@ pub(crate) fn disable_omp_logins(provider: &str, email: &str, workspace: &str) -
     ids.filter(|id| broker_post(&format!("/v1/credential/{id}/disable"), &token, &cause).is_ok()).count()
 }
 
+// omp 19.1 gateway omits Codex's supported_reasoning_levels. Only supplement
+// advertised models, never expand the account's roster or override newer gateways.
+fn add_codex_efforts(model: &mut Value) {
+    if model["owned_by"] != "openai-codex" || model.get("supported_reasoning_levels").is_some() {
+        return;
+    }
+    let Some(id) = model["id"].as_str() else { return };
+    match id.strip_prefix("openai-codex/").unwrap_or(id) {
+        "gpt-6.2-astra" | "gpt-6.3-astra" => {
+            // Codex models_cache.json (2026-12-31); omp 19.1 cannot send ultra.
+            model["supported_reasoning_levels"] = json!(["low", "medium", "high", "xhigh", "max"]);
+        }
+        _ => {}
+    }
+}
+
 /// gateway `/v1/models` 응답에서 그 gateway 공급자의 모델 ID만 접두사 없이 꺼낸다(`openai-codex/gpt-6.2-astra` → `gpt-6.2-astra`).
 fn gateway_models(body: &Value, provider: &str) -> BTreeSet<String> {
     let prefix = format!("{provider}/");
@@ -5912,6 +5929,13 @@ mod tests {
         assert_eq!(sent["options"]["sessionId"], "s-2");
         let codex = json!({"modelId": "gpt-6-astra", "options": {"model": {"id": "gpt-6-astra", "provider": "ojak-codex"}}});
         assert_eq!(request_target(&codex).unwrap().provider, "openai-codex");
+        let mut astra = json!({"id":"openai-codex/gpt-6.3-astra","owned_by":"openai-codex"});
+        add_codex_efforts(&mut astra);
+        assert!(astra["supported_reasoning_levels"].as_array().unwrap().contains(&json!("high")));
+        let sent: Value = serde_json::from_slice(&for_gateway(
+            json!({"options":{"reasoning":"high"}}), "openai-codex", "gpt-6.3-astra",
+        )).unwrap();
+        assert_eq!(sent["options"]["reasoning"], "high");
         // 이름을 바꾸기 전에 시작한 omp 세션의 요청도 같은 공급자로 보낸다.
         let legacy = json!({"modelId": "claude-opus-5-5", "options": {"model": {"id": "claude-opus-5-5", "provider": "aam-claude"}}});
         assert_eq!(request_target(&legacy).unwrap().provider, "anthropic");

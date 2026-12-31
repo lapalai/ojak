@@ -23,13 +23,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(50);
 
 pub(crate) fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let dirs = std::env::var_os("PATH")
         .map(|v| {
             std::env::split_paths(&v)
                 .filter(|p| p.is_absolute())
                 .collect()
         })
         .unwrap_or_default();
+    with_install_dirs(dirs)
+}
+
+fn with_install_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         // 공식 설치 위치(실측): claude.exe는 `.local\bin`, codex는 npm 전역(`%APPDATA%\npm`), omp는 `%LOCALAPPDATA%\omp`.
@@ -175,6 +179,19 @@ pub(crate) fn executable(path: &Path) -> Result<PathBuf, ApiError> {
     Ok(canonical)
 }
 
+/// 등록 경로가 사라져도 프로젝트가 주입한 PATH를 자동 재등록 대상으로 삼지 않는다.
+pub fn replacement_cli(paths: &Paths, tool: &str, launcher: &Path) -> Option<PathBuf> {
+    if !matches!(tool, "claude" | "codex") {
+        return None;
+    }
+    let bin = paths.home.join("bin");
+    let launcher = launcher.canonicalize().unwrap_or_else(|_| launcher.to_owned());
+    with_install_dirs(Vec::new()).into_iter()
+        .filter(|dir| dir.is_absolute() && !dir.starts_with(&bin))
+        .flat_map(|dir| tool_candidates(&dir, tool))
+        .find(|path| executable(path).is_ok_and(|resolved| resolved != launcher && !resolved.starts_with(&bin)))
+}
+
 /// 원본 CLI의 진입 경로(symlink 포함)를 반환합니다. 실행 대상은 쓸 때마다 다시 해석하므로
 /// 공식 CLI의 자체 업데이트가 버전별 경로를 바꿔도 그대로 따라갑니다.
 pub(crate) fn discover(paths: &Paths, tool: &str) -> Option<PathBuf> {
@@ -215,6 +232,10 @@ pub(crate) fn discover(paths: &Paths, tool: &str) -> Option<PathBuf> {
     {
         if let Some(path) = native(Path::new(path)) {
             return Some(path);
+        }
+        if matches!(tool, "claude" | "codex") && matches!(Path::new(path).try_exists(), Ok(false)) {
+            let launcher = manifest.as_ref()?.get("launcherPath")?.as_str()?;
+            return replacement_cli(paths, tool, Path::new(launcher));
         }
     }
     search_dirs()

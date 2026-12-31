@@ -251,6 +251,14 @@ pub(crate) fn shell_quote(path: &Path) -> String {
 }
 
 pub(crate) fn registered_native(paths: &Paths, tool: &str) -> Result<PathBuf, ApiError> {
+    registered_for_launch(paths, tool, None)
+}
+
+pub(crate) fn registered_for_launch(
+    paths: &Paths,
+    tool: &str,
+    bound: Option<&mut String>,
+) -> Result<PathBuf, ApiError> {
     let record: Integration =
         read_owned(&paths.home.join("integration.json"))?.ok_or_else(|| {
             error(
@@ -267,7 +275,7 @@ pub(crate) fn registered_native(paths: &Paths, tool: &str) -> Result<PathBuf, Ap
     let original = record
         .native_binaries
         .get(tool)
-        .map(PathBuf::from)
+        .map(Path::new)
         .ok_or_else(|| {
             error(
                 "BINARY_MISSING",
@@ -280,7 +288,20 @@ pub(crate) fn registered_native(paths: &Paths, tool: &str) -> Result<PathBuf, Ap
             "등록된 원래 CLI 경로가 절대 경로가 아니에요. 연결을 다시 설치해 주세요.",
         ));
     }
-    let verified = native_program(&original)?;
+    let mut replacement = None;
+    let verified = match native_program(original) {
+        Err(failure) if failure.code == "BINARY_MISSING"
+            && record.version == INTEGRATION_VERSION
+            && matches!(original.try_exists(), Ok(false)) =>
+        {
+            let entry = aam_adapters::replacement_cli(paths, tool, &record.launcher_path)
+                .ok_or(failure)?;
+            let verified = native_program(&entry)?;
+            replacement = Some(entry);
+            verified
+        }
+        result => result?,
+    };
     let bin = paths.home.join("bin");
     if original.starts_with(&bin)
         || verified == record.launcher_path
@@ -293,6 +314,13 @@ pub(crate) fn registered_native(paths: &Paths, tool: &str) -> Result<PathBuf, Ap
             "RECURSIVE_BINARY",
             "등록된 원래 CLI가 Ojak 명령을 가리켜요.",
         ));
+    }
+    // 서비스의 다음 신원 조회 전이면 grant에도 사라진 진입 경로가 남아 있다.
+    // 두 기록이 일치할 때만 이번 실행에서 바꾼다. 실행 계획·신원 검사는 그대로 거친다.
+    if let (Some(bound), Some(entry)) = (bound, replacement) {
+        if Path::new(bound.as_str()) == original {
+            *bound = entry.to_string_lossy().into_owned();
+        }
     }
     Ok(verified)
 }
@@ -317,6 +345,58 @@ pub(crate) fn shim_installed(paths: &Paths, tool: &str) -> Result<bool, ApiError
             .ok()
             .as_ref()
             == Some(&record.launcher_path))
+}
+
+// Keep previously managed shims even if the service has not refreshed after
+// a CLI move. Never start managing a new tool without a launchable account.
+fn integration_plan(
+    paths: &Paths,
+    launcher: &Path,
+    previous: Option<&Integration>,
+    snapshot: Option<&Snapshot>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let bin = paths.home.join("bin");
+    let mut binaries = BTreeMap::new();
+    let mut shims = vec!["aam".to_owned()];
+    for tool in TOOLS {
+        let managed = previous.is_some_and(|p| p.shims.iter().any(|name| name == tool));
+        let installed = snapshot.and_then(|s| s.tools.iter().find(|t| t.id == tool && t.installed));
+        let ready = installed.is_some() && snapshot.is_some_and(|s| {
+            s.accounts.iter().any(|a| a.tool == tool && a.enabled && a.can_launch)
+        });
+        if !managed && !ready {
+            continue;
+        }
+        let current = previous.is_none_or(|p| p.version == INTEGRATION_VERSION);
+        let prior = previous.filter(|_| current).and_then(|p| p.native_binaries.get(tool));
+        let observed = installed.filter(|_| current).and_then(|t| t.binary_path.as_ref());
+        let valid = |path: &Path| {
+            path.is_absolute() && !path.starts_with(&bin) && native_program(path).is_ok_and(|resolved| {
+                resolved != launcher && !resolved.starts_with(&bin)
+                    && resolved.file_name().is_none_or(|name| name != "aam")
+                    && previous.is_none_or(|p| resolved != p.launcher_path)
+            })
+        };
+        let found = observed.into_iter().chain(prior).map(PathBuf::from)
+            .find(|path| valid(path))
+            .or_else(|| aam_adapters::replacement_cli(paths, tool, launcher).filter(|path| valid(path)));
+        // 명시적인 Unix 연결 설치는 종전처럼 비표준 PATH의 설치본도 등록할 수 있다.
+        #[cfg(unix)]
+        let found = found.or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(tool))
+                .find(|path| valid(path))
+        });
+        if managed || found.is_some() {
+            shims.push(tool.to_owned());
+        }
+        if let Some(entry) = found {
+            binaries.insert(tool.to_owned(), entry.to_string_lossy().into_owned());
+        } else if let Some(original) = prior.filter(|_| managed) {
+            binaries.insert(tool.to_owned(), original.clone());
+        }
+    }
+    (binaries, shims)
 }
 
 #[cfg(unix)]
@@ -348,85 +428,10 @@ pub fn integration_install(paths: &Paths) -> Result<String, ApiError> {
     }
     let launcher =
         fs::canonicalize(std::env::current_exe().map_err(io_error)?).map_err(io_error)?;
-    let mut native_binaries = previous
-        .as_ref()
-        .map(|p| p.native_binaries.clone())
-        .unwrap_or_default();
-    for name in LEGACY_TOOLS {
-        native_binaries.remove(name);
-    }
     let snapshot = call(paths, "status.read", json!({}))
         .ok()
         .and_then(|v| serde_json::from_value::<Snapshot>(v).ok());
-    let mut search: Vec<PathBuf> =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-    search.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".local/bin"),
-    ]);
-    for tool in TOOLS {
-        let previously_managed = previous
-            .as_ref()
-            .is_some_and(|p| p.shims.iter().any(|name| name == tool));
-        let ready = snapshot.as_ref().is_some_and(|s| {
-            s.tools.iter().any(|t| t.id == tool && t.installed)
-                && s
-                    .accounts
-                    .iter()
-                    .any(|a| a.tool == tool && a.enabled && a.can_launch)
-        });
-        // 기존 관리 도구는 일시적 인증 실패에도 원본으로 우회하지 않습니다.
-        if !previously_managed && !ready {
-            native_binaries.remove(tool);
-            continue;
-        }
-        // 판이 없는 이전 기록과 그 기록을 읽은 이전 서비스의 관측은 해석된 버전별 경로라 다시 고정하지 않습니다.
-        let current = previous
-            .as_ref()
-            .is_none_or(|p| p.version == INTEGRATION_VERSION);
-        let observed = snapshot
-            .as_ref()
-            .filter(|_| current)
-            .and_then(|s| s.tools.iter().find(|t| t.id == tool))
-            .and_then(|t| t.binary_path.as_ref())
-            .map(PathBuf::from);
-        let prior = native_binaries
-            .get(tool)
-            .filter(|_| current)
-            .map(PathBuf::from);
-        let candidates = observed
-            .into_iter()
-            .chain(prior)
-            .chain(search.iter().filter(|d| **d != bin).map(|d| d.join(tool)));
-        // 진입 경로를 저장해야 공식 CLI 자체 업데이트 뒤에도 새 버전을 실행합니다.
-        if let Some(found) = candidates
-            .filter(|path| path.is_absolute() && !path.starts_with(&bin))
-            .find(|path| {
-                native_program(path).is_ok_and(|resolved| {
-                    resolved.file_name().is_none_or(|name| name != "aam")
-                        && previous.as_ref().is_none_or(|p| resolved != p.launcher_path)
-                        && !resolved.starts_with(&bin)
-                })
-            })
-        {
-            native_binaries.insert(tool.to_owned(), found.to_string_lossy().into_owned());
-        } else if !previously_managed {
-            native_binaries.remove(tool);
-        }
-    }
-    let mut shims = vec!["aam".to_owned()];
-    shims.extend(native_binaries.keys().cloned());
-    if let Some(previous) = &previous {
-        for name in &previous.shims {
-            if !shims.contains(name) && !LEGACY_TOOLS.contains(&name.as_str()) {
-                shims.push(name.clone());
-            }
-        }
-    }
+    let (native_binaries, shims) = integration_plan(paths, &launcher, previous.as_ref(), snapshot.as_ref());
     // 이전 판이 만든 legacy shim 링크는 앱 소유일 때만 지웁니다.
     if let Some(previous) = &previous {
         for name in previous.shims.iter().filter(|name| LEGACY_TOOLS.contains(&name.as_str())) {
@@ -1013,6 +1018,60 @@ pub use windows_install::{
     service_install, service_restart, service_status, service_stop, service_uninstall, shell_install,
     shell_uninstall,
 };
+
+#[test]
+fn registered_native_follows_moved_cli() {
+    // Run with private home and PATH so discovery cannot pick up the developer's CLI.
+    const CHILD: &str = "AAM_TEST_MOVED_CLI";
+    if std::env::var_os(CHILD).is_none() {
+        let root = std::env::temp_dir().join(format!("aam-move-{}", aam_protocol::new_id()));
+        fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["registered_native_follows_moved_cli", "--nocapture"])
+            .env(CHILD, &root).env("HOME", &root).env("USERPROFILE", &root)
+            .env("AAM_HOME", root.join("aam")).env("PATH", root.join("project"))
+            .env("APPDATA", root.join("roaming")).env("LOCALAPPDATA", root.join("local"))
+            .status().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let paths = Paths::discover().unwrap();
+    let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    assert_eq!(paths.home, root.join("aam"));
+    assert_eq!(aam_protocol::user_home().as_ref(), Some(&root));
+    private_dir(&paths.home).unwrap();
+    let bin = aam_protocol::user_home().unwrap().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let entry = bin.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+    #[cfg(unix)]
+    symlink("/bin/sh", &entry).unwrap();
+    #[cfg(windows)]
+    fs::copy(std::env::var_os("COMSPEC").unwrap(), &entry).unwrap();
+    let missing = paths.home.join("old/npm/claude.cmd");
+    let record = Integration {
+        owner: OWNER.into(), version: INTEGRATION_VERSION,
+        launcher_path: std::env::current_exe().unwrap(),
+        native_binaries: BTreeMap::from([("claude".into(), missing.to_string_lossy().into_owned())]),
+        shims: vec!["aam".into(), "claude".into()],
+    };
+    fs::create_dir(root.join("project")).unwrap();
+    fs::copy(&entry, root.join("project").join(entry.file_name().unwrap())).unwrap();
+    save(&paths.home.join("integration.json"), &record).unwrap();
+    assert_eq!(registered_native(&paths, "claude").unwrap(), entry.canonicalize().unwrap());
+    let mut bound = record.native_binaries["claude"].clone();
+    let verified = registered_for_launch(&paths, "claude", Some(&mut bound)).unwrap();
+    assert_eq!(Path::new(&bound), entry);
+    assert_eq!(native_program(Path::new(&bound)).unwrap(), verified);
+    let mut unrelated = String::from("different");
+    registered_for_launch(&paths, "claude", Some(&mut unrelated)).unwrap();
+    assert_eq!(unrelated, "different");
+    let (binaries, shims) = integration_plan(&paths, &record.launcher_path, Some(&record), None);
+    assert_eq!(shims, ["aam", "claude"]);
+    assert_eq!(Path::new(&binaries["claude"]), entry);
+    fs::create_dir_all(&missing).unwrap();
+    assert_eq!(registered_native(&paths, "claude").unwrap_err().code, "RECURSIVE_BINARY");
+}
 
 #[cfg(all(test, unix))]
 mod tests {
